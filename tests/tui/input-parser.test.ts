@@ -1,0 +1,138 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { visibleWidth } from '@earendil-works/pi-tui'
+import {
+  BUILTINS,
+  normalizeFileToken,
+  parseUserInput,
+} from '../../dist/tui/input-parser.js'
+import {
+  BannerHeader,
+  DEFAULT_LOGO_MATRIX,
+  renderLogoHalfBlocks,
+} from '../../dist/tui/banner.js'
+import {
+  editorTheme,
+  markdownTheme,
+  paint,
+  selectListTheme,
+  semantic,
+} from '../../dist/tui/theme.js'
+import type { RuntimeInitResult, StatusSnapshot } from '../../dist/protocol/types.js'
+
+const baseStatus: StatusSnapshot = {
+  provider: 'deepseek',
+  model: 'deepseek-chat',
+  effort: 'high',
+  routeSource: 'teatin-env',
+  permission: 'workspace-write',
+  planMode: false,
+  cwd: '/Users/tester/work/dsh-cli',
+  branch: 'main',
+}
+
+const baseInit: Pick<RuntimeInitResult, 'dshVersion' | 'routeSource'> = {
+  dshVersion: '0.3.0-rc.2',
+  routeSource: 'teatin-env',
+}
+
+test('BUILTINS contains the exact 12 builtin commands once', () => {
+  assert.equal(BUILTINS.length, 12)
+  assert.equal(new Set(BUILTINS).size, 12)
+  for (const name of ['models', 'effort', 'worktree', 'permission', 'new', 'clear', 'resume', 'compact', 'status', 'context', 'mcp', 'plan']) {
+    assert.ok(BUILTINS.includes(name as (typeof BUILTINS)[number]), `missing ${name}`)
+  }
+})
+
+test('parseUserInput classifies only standalone builtin commands at line start as command', () => {
+  const c1 = parseUserInput('/models')
+  assert.deepEqual(c1, { kind: 'command', name: 'models', args: '' })
+  const c2 = parseUserInput('  /permission workspace-write  ')
+  assert.deepEqual(c2, { kind: 'command', name: 'permission', args: 'workspace-write' })
+  const c3 = parseUserInput('/context')
+  assert.equal(c3.kind, 'command')
+
+  assert.equal(parseUserInput('帮我 /models 看看').kind, 'prompt')
+  assert.equal(parseUserInput('/modelsx').kind, 'prompt')
+  assert.equal(parseUserInput('/Users/tester/models').kind, 'prompt')
+  assert.equal(parseUserInput('/effort-high').kind, 'prompt')
+})
+
+test('parseUserInput extracts multiple inline skills and normalizes @files while ignoring paths and emails', () => {
+  const parsed = parseUserInput(
+    '/grill-me /go-spec 帮我看 @src/a.ts 和 @./docs/read.md 以及 ./src/b.ts',
+    ['go-spec', 'grill-me'],
+  )
+  assert.equal(parsed.kind, 'prompt')
+  if (parsed.kind === 'prompt') {
+    assert.deepEqual(parsed.skills, ['grill-me', 'go-spec'])
+    assert.deepEqual(parsed.files, ['src/a.ts', 'docs/read.md'])
+    assert.ok(parsed.text.includes('/grill-me /go-spec'))
+    assert.ok(parsed.text.includes('@src/a.ts'))
+  }
+
+  const pathsOnly = parseUserInput('查看 /Users/teatao/x 和 src/a/b 与 foo/bar/baz，联系 a@b.com')
+  assert.equal(pathsOnly.kind, 'prompt')
+  if (pathsOnly.kind === 'prompt') {
+    assert.deepEqual(pathsOnly.skills, [])
+    assert.deepEqual(pathsOnly.files, [])
+  }
+
+  const absFile = parseUserInput('看 @/tmp/mock-repo/src/index.ts', [], '/tmp/mock-repo')
+  assert.equal(absFile.kind, 'prompt')
+  if (absFile.kind === 'prompt') assert.deepEqual(absFile.files, ['src/index.ts'])
+
+  assert.equal(normalizeFileToken('./a/b.ts'), 'a/b.ts')
+  assert.equal(normalizeFileToken('../../etc/passwd'), null)
+})
+
+test('BannerHeader renders even-height half-block logo and respects width invariant at all widths', () => {
+  const halfBlocks = renderLogoHalfBlocks(DEFAULT_LOGO_MATRIX)
+  assert.equal(halfBlocks.length, 6)
+  assert.ok(halfBlocks.some((l) => l.includes('▀') || l.includes('█')))
+  assert.ok(halfBlocks.join('').includes('38;2;'), 'pixel logo uses truecolor ANSI')
+
+  const banner = new BannerHeader({ version: '0.1.0', status: baseStatus, init: baseInit, homeDir: '/Users/tester' })
+  assert.equal(banner.render(80).length, 6, 'default 12x6 logo produces 6 half-block rows')
+  const wideText = banner.render(100).map(stripAnsi).join('\n')
+  assert.ok(wideText.includes('dsh-cli'))
+  assert.ok(wideText.includes('0.1.0'))
+  assert.ok(wideText.includes('0.3.0-rc.2'))
+  assert.ok(wideText.includes('deepseek-chat'))
+  assert.ok(wideText.includes('teatin-env'))
+  assert.ok(wideText.includes('~/work/dsh-cli'))
+
+  for (const width of [1, 5, 10, 20, 39, 40, 60, 80, 120]) {
+    const lines = banner.render(width)
+    assert.ok(lines.length > 0)
+    for (const line of lines) {
+      assert.ok(visibleWidth(line) <= width, `banner overflow at width ${width}: ${visibleWidth(line)}`)
+    }
+    if (width < 40) {
+      assert.equal(lines.length, 3, 'narrow width degrades to compact single column')
+    }
+  }
+})
+
+test('theme helpers produce valid ANSI strings and never [object Object]', () => {
+  const samples: Array<[string, string]> = [
+    ['hi', paint('hi', { color: 6, bold: true })],
+    ['hi', paint('hi', { color: '#58a6ff' })],
+    ['a', semantic.accent('a')],
+    ['m', semantic.muted('m')],
+    ['e', semantic.error('e')],
+    ['---', editorTheme.borderColor('---')],
+    ['sel', selectListTheme.selectedText('sel')],
+    ['H1', markdownTheme.heading('H1')],
+    ['const x = 1', markdownTheme.code('const x = 1')],
+  ]
+  for (const [input, s] of samples) {
+    assert.ok(s.includes(input), `missing text ${input} in ${s}`)
+    assert.ok(!s.includes('[object Object]'), `bad styleText output: ${s}`)
+  }
+  assert.throws(() => paint('x', { color: 'cyan' }), /hex/)
+})
+
+function stripAnsi(s: string): string {
+  return s.replace(/\x1b\[[0-9;]*m/g, '')
+}
