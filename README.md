@@ -21,6 +21,10 @@
 
 如果你习惯常驻终端写代码，又想直接用上 DeepSeek Harness 的原生能力，`dsh-cli`（命令 `dst`）就是为这个场景准备的。它把 DSH 隔离在独立后台进程里，前台用轻量 Inline 终端承接对话——不破坏 Ghostty 的原生滚动与框选复制，不改写全局 `~/.dsh` 配置，退出时连同项目级 MCP 子进程一并清理干净。
 
+<p align="center">
+  <img src="./images/dsh-cli-launcher.png" alt="dsh-cli 启动界面预览" width="820" />
+</p>
+
 ## 快速开始
 
 ### 前置要求

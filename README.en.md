@@ -21,6 +21,10 @@
 
 If you live in your terminal and want direct access to DeepSeek Harness without giving up native terminal ergonomics, `dsh-cli` (`dst`) is built for that workflow. It runs `dsh` in an isolated background process group while keeping a flicker-free inline UI in front—preserving native scrollback and text selection, leaving global `~/.dsh` untouched, and cleanly reaping project MCP subprocesses on exit.
 
+<p align="center">
+  <img src="./images/dsh-cli-launcher.png" alt="dsh-cli launcher preview" width="820" />
+</p>
+
 ## Quick Start
 
 ### Prerequisites

@@ -152,11 +152,15 @@ export class BannerHeader implements Component {
     const w = Math.max(1, Math.floor(width))
     if (this.#cachedWidth === w) return this.#cachedLines
 
+    const padX = w >= 40 ? 2 : w >= 20 ? 1 : 0
+    const leftPad = ' '.repeat(padX)
+    const innerWidth = Math.max(1, w - padX * 2)
+
     let out: string[]
     if (w < 40) {
-      out = this.buildRightLines(w)
+      out = this.buildRightLines(innerWidth).map((l) => truncateToWidth(`${leftPad}${l}`, w, ''))
     } else {
-      const rightWidth = Math.max(1, w - this.#logoWidth - LOGO_GAP.length)
+      const rightWidth = Math.max(1, innerWidth - this.#logoWidth - LOGO_GAP.length)
       const right = this.buildRightLines(rightWidth)
       const padLogo = (l: string) => l + ' '.repeat(Math.max(0, this.#logoWidth - visibleWidth(l)))
       const rowCount = Math.max(this.#logoLines.length, right.length)
@@ -165,7 +169,7 @@ export class BannerHeader implements Component {
       for (let i = 0; i < rowCount; i++) {
         const l = this.#logoLines[i] ?? ''
         const r = right[i - rightOffset]
-        const combined = r !== undefined ? `${padLogo(l)}${LOGO_GAP}${r}` : l
+        const combined = r !== undefined ? `${leftPad}${padLogo(l)}${LOGO_GAP}${r}` : `${leftPad}${l}`
         out.push(truncateToWidth(combined, w, ''))
       }
     }

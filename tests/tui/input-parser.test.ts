@@ -108,11 +108,12 @@ test('BannerHeader renders even-height half-block logo and respects width invari
   assert.ok(wideText.includes('Directory:    ~/work/dsh-cli'))
   assert.ok(wideText.includes('Session:      sess-demo-01'))
 
-  // Adaptive wave divider fills available width and shrinks cleanly without overflow
+  // Adaptive wave divider fills available width (respecting symmetric horizontal padding) without overflow
   const wave100 = (stripAnsi(banner.render(100)[2] ?? '').match(/~+/g) ?? [''])[0]!
   const wave48 = (stripAnsi(banner.render(48)[2] ?? '').match(/~+/g) ?? [''])[0]!
-  assert.equal(wave100.length, 100 - 18, 'wave fills full right-column width at 100 cols')
-  assert.equal(wave48.length, 48 - 18, 'wave fills full right-column width at 48 cols')
+  assert.equal(wave100.length, 100 - 4 - 18, 'wave fills full right-column width inside 2-col padding at 100 cols')
+  assert.equal(wave48.length, 48 - 4 - 18, 'wave fills full right-column width inside 2-col padding at 48 cols')
+  assert.ok(stripAnsi(banner.render(100)[0] ?? '').startsWith('  '), 'wide banner has 2-col left breathing room')
 
   for (const width of [1, 5, 10, 20, 39, 40, 60, 80, 120]) {
     const lines = banner.render(width)
