@@ -1,0 +1,629 @@
+/**
+ * Pure in-memory MockEngine implementing ClientEngine for decoupled frontend
+ * development and deterministic ANSI/state-machine testing.
+ */
+
+import {
+  ProtocolError,
+  type ApprovalOutcome,
+  type ApprovalRespondParams,
+  type AskUserQuestionAnswer,
+  type AskUserQuestionItem,
+  type BridgeEvent,
+  type ClientEngine,
+  type ConfigSetEffortParams,
+  type ConfigSetModelParams,
+  type ConfigSetPermissionParams,
+  type ConfigSetPlanModeParams,
+  type DisconnectInfo,
+  type FileDiff,
+  type HistoryTurn,
+  type McpServerStatus,
+  type McpStatusParams,
+  type ProviderCatalogEntry,
+  type QuestionRespondParams,
+  type ReasoningEffortOption,
+  type RuntimeInitParams,
+  type RuntimeInitResult,
+  type SessionCompactParams,
+  type SessionCreateParams,
+  type SessionCreateResult,
+  type SessionListItem,
+  type SessionResumeParams,
+  type SessionResumeResult,
+  type StatusSnapshot,
+  type TurnCancelParams,
+  type TurnSendParams,
+  type WorktreeActionParams,
+  type WorktreeEntry,
+  type WorktreeListParams,
+} from './types.js'
+
+export interface MockTurnContext {
+  sessionId: string
+  turnId: string
+  params: TurnSendParams
+  signal: AbortSignal
+  emit: (event: BridgeEvent) => void
+  requestApproval: (req: {
+    toolName: string
+    callId?: string
+    reason?: string
+    displayReason?: string
+  }) => Promise<ApprovalOutcome>
+  requestQuestion: (questions: AskUserQuestionItem[]) => Promise<AskUserQuestionAnswer>
+}
+
+export type MockTurnDriver = (ctx: MockTurnContext) => Promise<void>
+
+export interface MockEngineOptions {
+  dshVersion?: string
+  routeSource?: string
+  providers?: ProviderCatalogEntry[]
+  skills?: Array<{ name: string; description: string }>
+  mcpServers?: McpServerStatus[]
+  initialStatus?: Partial<StatusSnapshot>
+  initialHistory?: Record<string, HistoryTurn[]>
+  onTurn?: MockTurnDriver
+}
+
+const DEFAULT_EFFORTS: ReasoningEffortOption[] = [
+  { id: 'low', name: 'Low' },
+  { id: 'medium', name: 'Medium' },
+  { id: 'high', name: 'High' },
+]
+
+const DEFAULT_PROVIDERS: ProviderCatalogEntry[] = [
+  {
+    id: 'mock-provider',
+    displayName: 'Mock Provider',
+    models: [
+      {
+        id: 'mock-pro',
+        name: 'Mock Pro',
+        contextWindow: 128_000,
+        reasoning: { efforts: DEFAULT_EFFORTS, defaultEffort: 'medium' },
+      },
+      {
+        id: 'mock-lite',
+        name: 'Mock Lite',
+        contextWindow: 64_000,
+      },
+    ],
+  },
+]
+
+export class MockEngine implements ClientEngine {
+  private seq = 0
+  private nextSessionNum = 0
+  private nextTurnNum = 0
+  private nextReqNum = 0
+  private readonly eventListeners = new Set<(event: BridgeEvent, seq: number) => void>()
+  private readonly disconnectListeners = new Set<(info: DisconnectInfo) => void>()
+  private readonly sessions = new Map<string, { status: StatusSnapshot; history: HistoryTurn[] }>()
+  private readonly worktrees = new Map<string, WorktreeEntry[]>()
+  private activeSessionId: string | null = null
+  private activeTurnAbort: AbortController | null = null
+  private activeTurnId: string | null = null
+  private pendingApproval: {
+    requestId: string
+    resolve: (outcome: ApprovalOutcome) => void
+  } | null = null
+  private pendingQuestion: {
+    requestId: string
+    resolve: (answer: AskUserQuestionAnswer) => void
+    reject: (err: Error) => void
+  } | null = null
+  private turnDriver: MockTurnDriver
+  private readonly initSnapshot: RuntimeInitResult
+  private readonly baseStatus: StatusSnapshot
+  private closed = false
+
+  readonly sentTurns: TurnSendParams[] = []
+
+  constructor(options: MockEngineOptions = {}) {
+    const providers = options.providers ?? DEFAULT_PROVIDERS
+    const firstProvider = providers[0]
+    const firstModel = firstProvider?.models[0]
+
+    this.baseStatus = {
+      provider: options.initialStatus?.provider ?? firstProvider?.id ?? 'mock-provider',
+      model: options.initialStatus?.model ?? firstModel?.id ?? 'mock-pro',
+      effort: options.initialStatus?.effort ?? firstModel?.reasoning?.defaultEffort ?? 'medium',
+      routeSource: options.routeSource ?? options.initialStatus?.routeSource ?? 'default',
+      permission: options.initialStatus?.permission ?? 'workspace-write',
+      planMode: options.initialStatus?.planMode ?? false,
+      cwd: options.initialStatus?.cwd ?? '/tmp/mock-repo',
+      branch: options.initialStatus?.branch ?? 'main',
+      contextTokens: options.initialStatus?.contextTokens,
+      contextWindow: options.initialStatus?.contextWindow ?? firstModel?.contextWindow,
+      contextPercent: options.initialStatus?.contextPercent,
+    }
+
+    this.initSnapshot = {
+      dshVersion: options.dshVersion ?? '0.3.0-rc.2',
+      routeSource: this.baseStatus.routeSource,
+      providers,
+      permissions: [
+        { name: 'read-only', label: 'Read Only' },
+        { name: 'workspace-write', label: 'Workspace Write' },
+        { name: 'auto', label: 'Auto Review' },
+        { name: 'danger-full-access', label: 'Full Access' },
+      ],
+      skills: options.skills ?? [
+        { name: 'go-spec', description: 'Layered spec planning' },
+        { name: 'grill-me', description: 'Stress-test design decisions' },
+      ],
+      mcpServers: options.mcpServers ?? [{ name: 'mock-mcp', status: 'connected', toolCount: 1 }],
+      capabilities: {
+        autoReview: true,
+        worktree: true,
+        mcp: true,
+        planMode: true,
+        compaction: true,
+      },
+    }
+
+    if (options.initialHistory) {
+      for (const [id, turns] of Object.entries(options.initialHistory)) {
+        this.sessions.set(id, { status: { ...this.baseStatus }, history: [...turns] })
+      }
+    }
+
+    this.turnDriver = options.onTurn ?? (async (ctx) => this.defaultTurnDriver(ctx))
+  }
+
+  setTurnDriver(driver: MockTurnDriver): void {
+    this.turnDriver = driver
+  }
+
+  emit(event: BridgeEvent): number {
+    this.seq += 1
+    const seq = this.seq
+    for (const listener of this.eventListeners) {
+      listener(event, seq)
+    }
+    return seq
+  }
+
+  simulateDisconnect(info: DisconnectInfo): void {
+    this.settlePendingOnCancel()
+    if (this.activeTurnAbort) {
+      this.activeTurnAbort.abort()
+      this.activeTurnAbort = null
+      this.activeTurnId = null
+    }
+    this.closed = true
+    for (const listener of this.disconnectListeners) {
+      listener(info)
+    }
+  }
+
+  async init(params: RuntimeInitParams = {}): Promise<RuntimeInitResult> {
+    this.assertOpen()
+    if (params.routeSource) {
+      this.initSnapshot.routeSource = params.routeSource
+      this.baseStatus.routeSource = params.routeSource
+    }
+    return structuredClone(this.initSnapshot)
+  }
+
+  async shutdown() {
+    this.settlePendingOnCancel()
+    this.closed = true
+    return { ok: true as const }
+  }
+
+  async createSession(params: SessionCreateParams): Promise<SessionCreateResult> {
+    this.assertOpen()
+    this.nextSessionNum += 1
+    const sessionId = `mock-session-${this.nextSessionNum}`
+    const status: StatusSnapshot = {
+      ...this.baseStatus,
+      cwd: params.cwd,
+      provider: params.initialSelection?.provider ?? this.baseStatus.provider,
+      model: params.initialSelection?.model ?? this.baseStatus.model,
+      effort: params.initialSelection?.effort ?? this.baseStatus.effort,
+      permission: params.initialPermission ?? this.baseStatus.permission,
+    }
+    this.sessions.set(sessionId, { status, history: [] })
+    this.worktrees.set(sessionId, [
+      { path: params.cwd, branch: status.branch ?? 'main', active: true, managed: false },
+    ])
+    this.activeSessionId = sessionId
+    return { sessionId, status: { ...status } }
+  }
+
+  async listSessions() {
+    this.assertOpen()
+    const items: SessionListItem[] = [...this.sessions.entries()].reverse().map(([id, s]) => ({
+      id,
+      title: s.history[0]?.userText.slice(0, 40) ?? id,
+      cwd: s.status.cwd,
+      live: id === this.activeSessionId,
+    }))
+    return { sessions: items }
+  }
+
+  async resumeSession(params: SessionResumeParams): Promise<SessionResumeResult> {
+    this.assertOpen()
+    const record = this.sessions.get(params.sessionId)
+    if (!record) {
+      throw new ProtocolError('SESSION_NOT_FOUND', `Session ${params.sessionId} not found`)
+    }
+    if (params.overrideSelection) {
+      if (params.overrideSelection.provider) record.status.provider = params.overrideSelection.provider
+      if (params.overrideSelection.model) record.status.model = params.overrideSelection.model
+      if (params.overrideSelection.effort !== undefined) record.status.effort = params.overrideSelection.effort
+    }
+    if (params.overridePermission) {
+      record.status.permission = params.overridePermission
+    }
+    this.activeSessionId = params.sessionId
+    const maxRecent = params.maxRecentTurns ?? 20
+    const totalTurns = record.history.length
+    const omittedTurns = Math.max(0, totalTurns - maxRecent)
+    const turns = record.history.slice(omittedTurns)
+    return {
+      sessionId: params.sessionId,
+      status: { ...record.status },
+      history: {
+        totalTurns,
+        omittedTurns,
+        turns: structuredClone(turns),
+      },
+    }
+  }
+
+  async compactSession(params: SessionCompactParams) {
+    this.assertOpen()
+    this.requireSession(params.sessionId)
+    if (this.activeTurnAbort) {
+      throw new ProtocolError('AGENT_BUSY', 'Cannot compact while turn is running')
+    }
+    return { compacted: true, summarySeq: 1, shadowedTokenCount: 256 }
+  }
+
+  async sendTurn(params: TurnSendParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    this.sentTurns.push(params)
+
+    this.nextTurnNum += 1
+    const turnId = `mock-turn-${this.nextTurnNum}`
+    const controller = new AbortController()
+    this.activeTurnAbort = controller
+    this.activeTurnId = turnId
+
+    this.emit({ kind: 'turn.started', sessionId: params.sessionId, turnId })
+
+    let assistantText = ''
+    let thinkingText = ''
+    const tools: HistoryTurn['tools'] = []
+
+    const turnCtx: MockTurnContext = {
+      sessionId: params.sessionId,
+      turnId,
+      params,
+      signal: controller.signal,
+      emit: (ev) => {
+        if (ev.kind === 'text.delta') {
+          if (ev.channel === 'assistant') assistantText += ev.text
+          else thinkingText += ev.text
+        } else if (ev.kind === 'tool.finished') {
+          tools.push({
+            callId: ev.callId,
+            name: ev.name,
+            ok: ev.ok,
+            summary: ev.summary,
+            diffs: ev.diffs,
+            error: ev.error,
+          })
+        }
+        this.emit(ev)
+      },
+      requestApproval: (req) => this.createApprovalPromise(req),
+      requestQuestion: (questions) => this.createQuestionPromise(questions),
+    }
+
+    void this.turnDriver(turnCtx)
+      .then(() => {
+        if (this.activeTurnId !== turnId) return
+        this.activeTurnAbort = null
+        this.activeTurnId = null
+        if (controller.signal.aborted) {
+          this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
+          return
+        }
+        record.history.push({
+          turnId,
+          userText: params.text,
+          thinkingText: thinkingText || undefined,
+          assistantText,
+          tools,
+        })
+        if (record.status.planPending) {
+          record.status.planMode = !record.status.planMode
+          record.status.planPending = false
+          this.emit({ kind: 'status.updated', status: { ...record.status } })
+        }
+        this.emit({ kind: 'turn.finished', turnId, reason: 'completed' })
+      })
+      .catch((err: unknown) => {
+        if (this.activeTurnId !== turnId) return
+        this.activeTurnAbort = null
+        this.activeTurnId = null
+        if (controller.signal.aborted) {
+          this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
+        } else {
+          this.emit({
+            kind: 'turn.finished',
+            turnId,
+            reason: 'error',
+            error: err instanceof Error ? err.message : String(err),
+          })
+        }
+      })
+
+    return { accepted: true as const }
+  }
+
+  async cancelTurn(params: TurnCancelParams) {
+    this.assertOpen()
+    this.requireSession(params.sessionId)
+    if (!this.activeTurnAbort || !this.activeTurnId) {
+      return { cancelled: false }
+    }
+    const turnId = this.activeTurnId
+    const abort = this.activeTurnAbort
+    this.activeTurnAbort = null
+    this.activeTurnId = null
+    abort.abort()
+    this.settlePendingOnCancel()
+    this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
+    return { cancelled: true }
+  }
+
+  async respondApproval(params: ApprovalRespondParams) {
+    this.assertOpen()
+    if (!this.pendingApproval || this.pendingApproval.requestId !== params.requestId) {
+      throw new ProtocolError('NO_PENDING_APPROVAL', `Unknown approval request ${params.requestId}`)
+    }
+    const pending = this.pendingApproval
+    this.pendingApproval = null
+    pending.resolve(params.outcome)
+    return { ok: true as const }
+  }
+
+  async respondQuestion(params: QuestionRespondParams) {
+    this.assertOpen()
+    if (!this.pendingQuestion || this.pendingQuestion.requestId !== params.requestId) {
+      throw new ProtocolError('NO_PENDING_QUESTION', `Unknown question request ${params.requestId}`)
+    }
+    const pending = this.pendingQuestion
+    this.pendingQuestion = null
+    pending.resolve(params.answer)
+    return { ok: true as const }
+  }
+
+  async setModel(params: ConfigSetModelParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    const modelMeta = this.findModelMeta(params.provider, params.model)
+    const efforts = modelMeta?.reasoning?.efforts ?? []
+    const defaultEffort = modelMeta?.reasoning?.defaultEffort
+    record.status.provider = params.provider
+    record.status.model = params.model
+    if (efforts.length === 0) {
+      record.status.effort = undefined
+    } else if (!record.status.effort || !efforts.some((e) => e.id === record.status.effort)) {
+      record.status.effort = defaultEffort ?? efforts[0]?.id
+    }
+    this.emit({ kind: 'status.updated', status: { ...record.status } })
+    return { status: { ...record.status }, efforts, defaultEffort }
+  }
+
+  async setEffort(params: ConfigSetEffortParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    record.status.effort = params.effort
+    this.emit({ kind: 'status.updated', status: { ...record.status } })
+    return { status: { ...record.status } }
+  }
+
+  async setPermission(params: ConfigSetPermissionParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    record.status.permission = params.preset
+    this.emit({ kind: 'status.updated', status: { ...record.status } })
+    return { status: { ...record.status } }
+  }
+
+  async setPlanMode(params: ConfigSetPlanModeParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    if (record.status.planMode === params.active && !record.status.planPending) {
+      return { result: 'noop' as const, status: { ...record.status } }
+    }
+    if (this.activeTurnAbort) {
+      record.status.planPending = true
+      this.emit({ kind: 'status.updated', status: { ...record.status } })
+      return { result: 'queued' as const, status: { ...record.status } }
+    }
+    record.status.planMode = params.active
+    record.status.planPending = false
+    this.emit({ kind: 'status.updated', status: { ...record.status } })
+    return { result: 'committed' as const, status: { ...record.status } }
+  }
+
+  async listWorktrees(params: WorktreeListParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    const items = this.worktrees.get(params.sessionId) ?? []
+    return {
+      isGitRepo: true,
+      repositoryRoot: items[0]?.path ?? record.status.cwd,
+      currentPath: record.status.cwd,
+      items: structuredClone(items),
+    }
+  }
+
+  async runWorktreeAction(params: WorktreeActionParams) {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    const items = this.worktrees.get(params.sessionId) ?? []
+    const rootPath = items[0]?.path ?? record.status.cwd
+
+    if (params.action === 'create') {
+      const name = params.name ?? `wt-${items.length}`
+      const wtPath = `${rootPath}/.agents/worktrees/${name}`
+      for (const item of items) item.active = false
+      items.push({ path: wtPath, branch: name, name, active: true, managed: true })
+      record.status.cwd = wtPath
+      record.status.branch = name
+      record.status.worktreePath = wtPath
+      this.emit({ kind: 'status.updated', status: { ...record.status } })
+      return { path: wtPath, branch: name, repositoryRoot: rootPath, status: { ...record.status } }
+    }
+    if (params.action === 'enter') {
+      const target = items.find((i) => i.name === params.name)
+      if (!target) {
+        throw new ProtocolError('WORKTREE_NOT_FOUND', `Worktree ${params.name} not found`)
+      }
+      for (const item of items) item.active = item === target
+      record.status.cwd = target.path
+      record.status.branch = target.branch
+      record.status.worktreePath = target.managed ? target.path : undefined
+      this.emit({ kind: 'status.updated', status: { ...record.status } })
+      return { path: target.path, branch: target.branch, repositoryRoot: rootPath, status: { ...record.status } }
+    }
+    // exit
+    const rootItem = items[0]
+    for (const item of items) item.active = item === rootItem
+    record.status.cwd = rootPath
+    record.status.branch = rootItem?.branch ?? 'main'
+    record.status.worktreePath = undefined
+    this.emit({ kind: 'status.updated', status: { ...record.status } })
+    return { path: rootPath, branch: record.status.branch, repositoryRoot: rootPath, status: { ...record.status } }
+  }
+
+  async getMcpStatus(params: McpStatusParams = {}) {
+    this.assertOpen()
+    if (params.restart) {
+      const target = this.initSnapshot.mcpServers.find((s) => s.name === params.restart)
+      if (target) {
+        target.status = 'connected'
+        target.lastError = undefined
+        this.emit({ kind: 'mcp.updated', servers: structuredClone(this.initSnapshot.mcpServers) })
+      }
+    }
+    return { servers: structuredClone(this.initSnapshot.mcpServers) }
+  }
+
+  onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void {
+    this.eventListeners.add(listener)
+    return () => {
+      this.eventListeners.delete(listener)
+    }
+  }
+
+  onDisconnect(listener: (info: DisconnectInfo) => void): () => void {
+    this.disconnectListeners.add(listener)
+    return () => {
+      this.disconnectListeners.delete(listener)
+    }
+  }
+
+  close(): void {
+    this.closed = true
+    this.settlePendingOnCancel()
+  }
+
+  private assertOpen(): void {
+    if (this.closed) {
+      throw new ProtocolError('SOCKET_CLOSED', 'MockEngine is closed')
+    }
+  }
+
+  private requireSession(sessionId: string) {
+    const rec = this.sessions.get(sessionId)
+    if (!rec) {
+      throw new ProtocolError('SESSION_NOT_FOUND', `Session ${sessionId} not found`)
+    }
+    return rec
+  }
+
+  private findModelMeta(providerId: string, modelId: string) {
+    return this.initSnapshot.providers
+      .find((p) => p.id === providerId)
+      ?.models.find((m) => m.id === modelId)
+  }
+
+  private createApprovalPromise(req: {
+    toolName: string
+    callId?: string
+    reason?: string
+    displayReason?: string
+  }): Promise<ApprovalOutcome> {
+    this.nextReqNum += 1
+    const requestId = `approval-${this.nextReqNum}`
+    return new Promise<ApprovalOutcome>((resolve) => {
+      this.pendingApproval = { requestId, resolve }
+      this.emit({
+        kind: 'approval.requested',
+        requestId,
+        toolName: req.toolName,
+        callId: req.callId,
+        reason: req.reason,
+        displayReason: req.displayReason,
+      })
+    })
+  }
+
+  private createQuestionPromise(questions: AskUserQuestionItem[]): Promise<AskUserQuestionAnswer> {
+    this.nextReqNum += 1
+    const requestId = `question-${this.nextReqNum}`
+    return new Promise<AskUserQuestionAnswer>((resolve, reject) => {
+      this.pendingQuestion = { requestId, resolve, reject }
+      this.emit({
+        kind: 'question.requested',
+        requestId,
+        questions,
+      })
+    })
+  }
+
+  private settlePendingOnCancel(): void {
+    if (this.pendingApproval) {
+      const pending = this.pendingApproval
+      this.pendingApproval = null
+      pending.resolve('cancelled')
+    }
+    if (this.pendingQuestion) {
+      const pending = this.pendingQuestion
+      this.pendingQuestion = null
+      pending.reject(new ProtocolError('ASK_ABORTED', 'Question cancelled'))
+    }
+  }
+
+  private async defaultTurnDriver(ctx: MockTurnContext): Promise<void> {
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'thinking', text: 'Planning response...' })
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'call-1', name: 'edit', argumentsJson: '{}' })
+    const diffs: FileDiff[] = [{ path: 'README.md', oldText: 'old', newText: 'new' }]
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId: ctx.turnId,
+      callId: 'call-1',
+      name: 'edit',
+      ok: true,
+      summary: 'Updated README.md',
+      diffs,
+    })
+    ctx.emit({
+      kind: 'text.delta',
+      turnId: ctx.turnId,
+      channel: 'assistant',
+      text: `Echo: ${ctx.params.text}`,
+    })
+  }
+}
