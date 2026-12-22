@@ -210,7 +210,8 @@ async function waitForSocketAndConnect(
             { logPath, logTail: tail, cause: err },
           )
         }
-        const errno = (err as NodeJS.ErrnoException | undefined)?.code
+        const rawErr = err instanceof ProtocolError && err.cause instanceof Error ? err.cause : err
+        const errno = (rawErr as NodeJS.ErrnoException | undefined)?.code
         if (errno && !TRANSIENT_SOCKET_ERRNO.has(errno)) {
           const tail = readLogTail(logPath)
           throw new SupervisorError(
