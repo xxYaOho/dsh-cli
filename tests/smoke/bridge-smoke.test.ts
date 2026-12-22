@@ -680,6 +680,7 @@ async function launchFixture(options: LaunchOptions = {}): Promise<BridgeFixture
       [refs.b]: credentialsMode === 'empty-override' ? actualSecrets.b : shadowSecrets.b,
       [refs.mcp]: credentialsMode === 'empty-override' ? actualSecrets.mcp : shadowSecrets.mcp,
     }
+    delete env.DEEPSEEK_API_KEY
     const logFd = fs.openSync(logPath, 'w', 0o600)
     const spawnedAt = Date.now()
     child = spawn(DSH_BIN, ['--profile', 'smoke-base', '--patch', patchPath], {
