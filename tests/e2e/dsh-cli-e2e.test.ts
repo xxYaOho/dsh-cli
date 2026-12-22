@@ -1,0 +1,881 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import crypto from 'node:crypto'
+import fs from 'node:fs'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import { fileURLToPath } from 'node:url'
+import type { ProgramStatus, Terminal } from '@earendil-works/pi-tui'
+import { loadUserPrefs, saveUserPrefs } from '../../dist/cli/args.js'
+import { runCli, type RunCliResult } from '../../dist/index.js'
+
+const DSH_BIN = '/opt/homebrew/bin/dsh'
+const HERE = path.dirname(fileURLToPath(import.meta.url))
+const STUBBORN_MCP = path.join(HERE, 'fixtures', 'stubborn-mcp.mjs')
+const APPROVAL_GATE = path.resolve(HERE, '../smoke/fixtures/approval-gate.mjs')
+
+function findDshRoot(): string {
+  let cursor = fs.realpathSync(DSH_BIN)
+  if (fs.statSync(cursor).isFile()) cursor = path.dirname(cursor)
+  for (;;) {
+    const pkgPath = path.join(cursor, 'package.json')
+    try {
+      const parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { name?: string }
+      if (parsed.name === '@deepseek-ai/dsh') return cursor
+    } catch {
+      // walk up
+    }
+    const parent = path.dirname(cursor)
+    if (parent === cursor) throw new Error('Cannot locate @deepseek-ai/dsh package root')
+    cursor = parent
+  }
+}
+
+function sha256(text: string): string {
+  return crypto.createHash('sha256').update(text).digest('hex')
+}
+
+function isPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err) {
+    return (err as NodeJS.ErrnoException).code === 'EPERM'
+  }
+}
+
+function cleanChildEnv(extra: Record<string, string>): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env }
+  for (const key of Object.keys(env)) {
+    if (
+      key.startsWith('DEEPSEEK_') ||
+      key.startsWith('OPENAI_') ||
+      key.startsWith('ANTHROPIC_') ||
+      key.startsWith('DSH_CLI_') ||
+      key === 'DSH_HOME'
+    ) {
+      delete env[key]
+    }
+  }
+  return { ...env, ...extra }
+}
+
+class E2eMemoryTerminal implements Terminal {
+  columns: number
+  rows: number
+  kittyProtocolActive = true
+  private onInput?: (data: string) => void
+  private chunks: string[] = []
+  clear2J = 0
+  clear3J = 0
+  started = false
+  stopped = false
+
+  constructor(columns = 100, rows = 30) {
+    this.columns = columns
+    this.rows = rows
+  }
+
+  start(onInput: (data: string) => void, _onResize: () => void): void {
+    this.onInput = onInput
+    this.started = true
+    this.stopped = false
+  }
+
+  stop(): void {
+    this.stopped = true
+    this.onInput = undefined
+  }
+
+  async drainInput(): Promise<void> {}
+
+  write(data: string): void {
+    this.chunks.push(data)
+    const m2 = data.match(/\x1b\[2J/g)
+    const m3 = data.match(/\x1b\[3J/g)
+    if (m2) this.clear2J += m2.length
+    if (m3) this.clear3J += m3.length
+  }
+
+  moveBy(_lines: number): void {}
+  hideCursor(): void {}
+  showCursor(): void {}
+  clearLine(): void {}
+  clearFromCursor(): void {}
+  clearScreen(): void {}
+  setTitle(_title: string): void {}
+  setProgress(_active: boolean): void {}
+  setProgramStatus(_status: ProgramStatus): void {}
+
+  emitInput(data: string): void {
+    this.onInput?.(data)
+  }
+
+  resetClearCounters(): void {
+    this.clear2J = 0
+    this.clear3J = 0
+  }
+
+  getAllOutput(): string {
+    return this.chunks.join('')
+  }
+}
+
+interface RecordedReq {
+  marker?: string
+  model: string
+  reasoningEffort: string | null
+  authHeader: string
+  skillBodies: string[]
+  toolResultTexts: string[]
+  allUserText: string
+}
+
+function extractText(content: unknown): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return ''
+  return content
+    .map((b) => {
+      if (b && typeof b === 'object' && (b as { type?: unknown }).type === 'text') {
+        return String((b as { text?: unknown }).text ?? '')
+      }
+      return ''
+    })
+    .join('\n')
+}
+
+function sendSse(
+  res: http.ServerResponse,
+  model: string,
+  delta: Record<string, unknown>,
+  finishReason: string | null = null,
+  usage?: { prompt_tokens: number; completion_tokens: number; total_tokens: number },
+): void {
+  res.write(
+    `data: ${JSON.stringify({
+      id: 'chatcmpl-e2e',
+      object: 'chat.completion.chunk',
+      created: Math.floor(Date.now() / 1000),
+      model,
+      choices: [{ index: 0, delta, finish_reason: finishReason }],
+      ...(usage ? { usage } : {}),
+    })}\n\n`,
+  )
+}
+
+async function startMockOpenAi(readmePath: string): Promise<{
+  port: number
+  requests: RecordedReq[]
+  close: () => Promise<void>
+}> {
+  const requests: RecordedReq[] = []
+  const MARKERS = [
+    'E2E_CUSTOM_TURN',
+    'E2E_MCP_TURN',
+    'E2E_SKILLS_READ',
+    'E2E_STREAM_CANCEL',
+    'E2E_AFTER_CANCEL',
+    'E2E_NEW_SESSION_MSG',
+    'E2E_CLEAR_SESSION_MSG',
+    'E2E_APPROVAL_TURN',
+    'E2E_DEFAULT_TURN',
+    'E2E_PARTIAL_TURN',
+    'E2E_RESUME_CROSS',
+    'E2E_CONTINUE_TURN',
+  ] as const
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const bodyRaw = Buffer.concat(chunks).toString('utf8')
+      const body = JSON.parse(bodyRaw || '{}') as {
+        model?: string
+        reasoning_effort?: string
+        messages?: Array<{ role?: string; content?: unknown; tool_call_id?: string }>
+      }
+      const model = body.model ?? 'unknown'
+      const reasoningEffort = typeof body.reasoning_effort === 'string' ? body.reasoning_effort : null
+      const authHeader = String(req.headers.authorization ?? '')
+      const messages = body.messages ?? []
+
+      const userTexts = messages.filter((m) => m.role === 'user').map((m) => extractText(m.content))
+      const toolTexts = messages.filter((m) => m.role === 'tool').map((m) => extractText(m.content))
+      const allUserText = userTexts.join('\n')
+
+      // Find the last marker present in user messages (ignore background session-title requests)
+      let marker: string | undefined
+      for (let i = userTexts.length - 1; i >= 0; i -= 1) {
+        const txt = userTexts[i] ?? ''
+        const found = MARKERS.find((m) => txt.includes(m))
+        if (found) {
+          marker = found
+          break
+        }
+      }
+
+      const skillBodies: string[] = []
+      if (allUserText.includes('SKILL_ALPHA_BODY')) skillBodies.push('SKILL_ALPHA_BODY')
+      if (allUserText.includes('SKILL_BETA_BODY')) skillBodies.push('SKILL_BETA_BODY')
+
+      // Only track main user turns (skip background title generator prompts)
+      if (marker) {
+        requests.push({
+          marker,
+          model,
+          reasoningEffort,
+          authHeader,
+          skillBodies,
+          toolResultTexts: toolTexts,
+          allUserText,
+        })
+      }
+
+      res.writeHead(200, {
+        'content-type': 'text/event-stream; charset=utf-8',
+        'cache-control': 'no-cache',
+      })
+
+      if (!marker) {
+        sendSse(res, model, { role: 'assistant', content: 'E2E Session' })
+        sendSse(res, model, {}, 'stop', { prompt_tokens: 10, completion_tokens: 2, total_tokens: 12 })
+        res.end('data: [DONE]\n\n')
+        return
+      }
+
+      // Check whether this request already carries the tool result for a given call id
+      const hasToolResult = (callId: string): boolean =>
+        messages.some((m) => m.role === 'tool' && m.tool_call_id === callId)
+
+      if (marker === 'E2E_MCP_TURN' && !hasToolResult('call_mcp_1')) {
+        sendSse(
+          res,
+          model,
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_mcp_1',
+                type: 'function',
+                function: {
+                  name: 'mcp__e2emcp__echo_token',
+                  arguments: JSON.stringify({ label: 'e2e-check' }),
+                },
+              },
+            ],
+          },
+          'tool_calls',
+        )
+        res.end('data: [DONE]\n\n')
+        return
+      }
+
+      if (marker === 'E2E_SKILLS_READ' && !hasToolResult('call_read_1')) {
+        sendSse(
+          res,
+          model,
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_read_1',
+                type: 'function',
+                function: {
+                  name: 'read',
+                  arguments: JSON.stringify({ file_path: readmePath }),
+                },
+              },
+            ],
+          },
+          'tool_calls',
+        )
+        res.end('data: [DONE]\n\n')
+        return
+      }
+
+      if (marker === 'E2E_APPROVAL_TURN' && !hasToolResult('call_appr_1')) {
+        sendSse(
+          res,
+          model,
+          {
+            role: 'assistant',
+            tool_calls: [
+              {
+                index: 0,
+                id: 'call_appr_1',
+                type: 'function',
+                function: {
+                  name: 'write',
+                  arguments: JSON.stringify({
+                    file_path: path.join(path.dirname(readmePath), 'smoke-approval-e2e.txt'),
+                    content: 'approved-content\n',
+                  }),
+                },
+              },
+            ],
+          },
+          'tool_calls',
+        )
+        res.end('data: [DONE]\n\n')
+        return
+      }
+
+      if (marker === 'E2E_STREAM_CANCEL') {
+        let count = 0
+        sendSse(res, model, { role: 'assistant', content: 'start ' })
+        const timer = setInterval(() => {
+          count += 1
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(timer)
+            return
+          }
+          sendSse(res, model, { content: `tok${count} ` })
+          if (count >= 40) {
+            clearInterval(timer)
+            sendSse(res, model, {}, 'stop', { prompt_tokens: 40, completion_tokens: 40, total_tokens: 80 })
+            res.end('data: [DONE]\n\n')
+          }
+        }, 40)
+        res.on('close', () => clearInterval(timer))
+        return
+      }
+
+      if (marker === 'E2E_SKILLS_READ') {
+        // High-frequency token stream after read tool completes
+        const tokens = Array.from({ length: 24 }, (_, i) => `chunk-${i + 1} `)
+        sendSse(res, model, { role: 'assistant', content: 'Read OK: ' })
+        let idx = 0
+        const timer = setInterval(() => {
+          if (res.writableEnded || res.destroyed) {
+            clearInterval(timer)
+            return
+          }
+          const tok = tokens[idx]
+          idx += 1
+          if (tok) {
+            sendSse(res, model, { content: tok })
+          } else {
+            clearInterval(timer)
+            sendSse(res, model, {}, 'stop', { prompt_tokens: 50, completion_tokens: 30, total_tokens: 80 })
+            res.end('data: [DONE]\n\n')
+          }
+        }, 16)
+        res.on('close', () => clearInterval(timer))
+        return
+      }
+
+      sendSse(res, model, { role: 'assistant', content: `ACK:${marker}` })
+      sendSse(res, model, {}, 'stop', { prompt_tokens: 30, completion_tokens: 6, total_tokens: 36 })
+      res.end('data: [DONE]\n\n')
+    })
+  })
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  return {
+    port: addr.port,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+async function waitUntil(
+  pred: () => boolean,
+  timeoutMs = 15_000,
+  label: string | (() => string) = 'condition',
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (Date.now() < deadline) {
+    if (pred()) return
+    await new Promise((r) => setTimeout(r, 25))
+  }
+  const desc = typeof label === 'function' ? label() : label
+  throw new Error(`Timed out after ${timeoutMs}ms waiting for ${desc}`)
+}
+
+function initTempGitRepo(repoDir: string): void {
+  fs.mkdirSync(repoDir, { recursive: true })
+  fs.writeFileSync(path.join(repoDir, 'README.md'), 'E2E_README_SENTINEL_CONTENT\n', 'utf8')
+  execFileSync('git', ['init', '-b', 'main'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.email', 'e2e@example.com'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['config', 'user.name', 'E2E'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['add', 'README.md'], { cwd: repoDir, stdio: 'ignore' })
+  execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
+}
+
+test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc.2', { timeout: 120_000 }, async () => {
+  const dshRoot = findDshRoot()
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-e2e-')))
+  const repoDir = path.join(tmp, 'repo')
+  const outsideCwd = path.join(tmp, 'outside')
+  const dshHome = path.join(tmp, 'dsh-home')
+  const configDir = path.join(tmp, 'config')
+  const mcpPidFile = path.join(tmp, 'stubborn-mcp.pid')
+  fs.mkdirSync(outsideCwd, { recursive: true })
+  fs.mkdirSync(dshHome, { recursive: true })
+  fs.mkdirSync(configDir, { recursive: true })
+  initTempGitRepo(repoDir)
+
+  // Add two project skills under .agents/skills
+  for (const [name, body] of [
+    ['skill-alpha', 'SKILL_ALPHA_BODY'],
+    ['skill-beta', 'SKILL_BETA_BODY'],
+  ] as const) {
+    const dir = path.join(repoDir, '.agents', 'skills', name)
+    fs.mkdirSync(dir, { recursive: true })
+    fs.writeFileSync(
+      path.join(dir, 'SKILL.md'),
+      `---\nname: ${name}\ndescription: E2E ${name}\n---\n${body}\n`,
+      'utf8',
+    )
+  }
+
+  // Project-level .mcp.json pointing to stubborn MCP server using ${E2E_MCP_TOKEN}
+  fs.writeFileSync(
+    path.join(repoDir, '.mcp.json'),
+    JSON.stringify({
+      mcpServers: {
+        e2emcp: {
+          command: process.execPath,
+          args: [STUBBORN_MCP, dshRoot, mcpPidFile],
+          env: {
+            E2E_MCP_TOKEN: '${E2E_MCP_TOKEN}',
+          },
+        },
+      },
+    }),
+    'utf8',
+  )
+
+  // Seed user prefs to verify ephemeral overrides never overwrite it
+  saveUserPrefs(configDir, { provider: 'saved-pref-p', model: 'saved-pref-m' }, { ephemeral: false })
+
+  const mock = await startMockOpenAi(path.join(repoDir, 'README.md'))
+  const baseUrl = `http://127.0.0.1:${mock.port}/v1`
+
+  const ACTUAL_P1 = 'actual-p1-secret'
+  const ACTUAL_P2 = 'actual-p2-secret'
+  const ACTUAL_MCP = 'actual-mcp-secret'
+  const SHADOW_VAL = 'shadow-file-secret'
+  const DEFAULT_FILE_SECRET = 'default-home-file-secret'
+
+  // Seed isolated $DSH_HOME/.credentials.yaml with colliding shadow refs + default route ref
+  fs.writeFileSync(
+    path.join(dshHome, '.credentials.yaml'),
+    [
+      'version: 1',
+      'refs:',
+      `  E2E_P1_KEY: ${SHADOW_VAL}`,
+      `  E2E_P2_KEY: ${SHADOW_VAL}`,
+      `  E2E_MCP_TOKEN: ${SHADOW_VAL}`,
+      `  E2E_DEFAULT_KEY: ${DEFAULT_FILE_SECRET}`,
+      '',
+    ].join('\n'),
+    { mode: 0o600 },
+  )
+
+  // Pin agent-default-model + loopback default provider + approval gate in isolated $DSH_HOME/cordis.patch.yml
+  // so normal (no-override) mode hits loopback mock and never calls api.deepseek.com
+  fs.writeFileSync(
+    path.join(dshHome, 'cordis.patch.yml'),
+    JSON.stringify(
+      [
+        {
+          id: 'agent-default-model',
+          config: {
+            provider: 'loopback-default',
+            model: 'default-m',
+          },
+        },
+        {
+          insert: [
+            {
+              id: 'e2e-loopback-default-provider',
+              name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+              config: {
+                provider: 'loopback-default',
+                displayName: 'Loopback Default',
+                apiKeyEnv: 'E2E_DEFAULT_KEY',
+                api: 'openai-completions',
+                baseURL: baseUrl,
+                models: [
+                  {
+                    id: 'default-m',
+                    name: 'Default M',
+                    contextWindow: 128_000,
+                    maxTokens: 4096,
+                    reasoningEfforts: { low: 'low', high: 'high' },
+                  },
+                ],
+              },
+            },
+            {
+              id: 'e2e-approval-gate',
+              name: APPROVAL_GATE,
+            },
+          ],
+        },
+      ],
+      null,
+      2,
+    ),
+    'utf8',
+  )
+
+  let activeRun: RunCliResult | null = null
+
+  try {
+    // -----------------------------------------------------------------------
+    // 1. Custom teatin route + cross-cwd --cwd + MCP + multi-skill + @README.md + Esc cancel + /new + /clear + approval + auto + worktree
+    // -----------------------------------------------------------------------
+    const term1 = new E2eMemoryTerminal(100, 30)
+    const run1 = await runCli(
+      [
+        '--provider',
+        'p1',
+        '-m',
+        'm1',
+        '-e',
+        'high',
+        '--reasoning-efforts',
+        'low,high',
+        '--api-key-env',
+        'E2E_P1_KEY',
+        '--base-url',
+        baseUrl,
+        '--api',
+        'openai-completions',
+        '--cwd',
+        repoDir,
+        '--dsh-bin',
+        DSH_BIN,
+      ],
+      {
+        cwd: outsideCwd,
+        homedir: tmp,
+        terminal: term1,
+        attachProcessHandlers: false,
+        env: cleanChildEnv({
+          DSH_HOME: dshHome,
+          DSH_CLI_CONFIG_DIR: configDir,
+          E2E_P1_KEY: ACTUAL_P1,
+          E2E_MCP_TOKEN: ACTUAL_MCP,
+        }),
+        presetFiles: ['README.md'],
+      },
+    )
+    activeRun = run1
+    assert.ok(run1.app && run1.backend)
+
+    // Verify Banner & initial status + efforts restricted to low/high + user prefs untouched
+    const p1Catalog = run1.backend.initResult.providers.find((p) => p.id === 'p1')
+    assert.ok(p1Catalog)
+    assert.deepEqual(
+      p1Catalog.models[0]?.reasoning?.efforts.map((e) => e.id),
+      ['low', 'high'],
+    )
+    assert.equal(run1.app.status.provider, 'p1')
+    assert.equal(run1.app.status.model, 'm1')
+    assert.equal(run1.app.status.effort, 'high')
+    assert.match(run1.app.status.routeSource, /cli custom \(p1\)/)
+    assert.equal(loadUserPrefs(configDir).model, 'saved-pref-m')
+
+    // 1a. Custom route turn -> verify env auth (not shadow) & reasoningEffort=high
+    await run1.app.submitPrompt('E2E_CUSTOM_TURN hello')
+    await waitUntil(() => !run1.app!.isRunning, 15_000, 'E2E_CUSTOM_TURN idle')
+    const customReq = mock.requests.find((r) => r.marker === 'E2E_CUSTOM_TURN')
+    assert.ok(customReq)
+    assert.equal(customReq.model, 'm1')
+    assert.equal(customReq.reasoningEffort, 'high')
+    assert.equal(customReq.authHeader, `Bearer ${ACTUAL_P1}`)
+
+    // 2. /mcp connected & MCP tool returns SHA-256 of ACTUAL_MCP (not shadow)
+    const mcpStatus = await run1.backend.engine.getMcpStatus()
+    assert.equal(mcpStatus.servers.find((s) => s.name === 'e2emcp')?.status, 'connected')
+    await run1.app.submitPrompt('E2E_MCP_TURN run probe')
+    await waitUntil(() => !run1.app!.isRunning, 15_000, 'E2E_MCP_TURN idle')
+    const mcpFinalReq = [...mock.requests].reverse().find((r) => r.marker === 'E2E_MCP_TURN')
+    assert.ok(mcpFinalReq)
+    assert.ok(mcpFinalReq.toolResultTexts.join('\n').includes(sha256(ACTUAL_MCP)))
+
+    // 3. Multi-skill /skill-alpha /skill-beta + @README.md native read + zero-clear streaming
+    term1.resetClearCounters()
+    await run1.app.submitPrompt('/skill-alpha /skill-beta E2E_SKILLS_READ inspect @README.md')
+    await waitUntil(
+      () => !run1.app!.isRunning,
+      10_000,
+      () =>
+        `E2E_SKILLS_READ idle (card=${String(run1.app?.getActiveCardKind())}, reqs=${JSON.stringify(mock.requests.map((r) => ({ m: r.marker, tools: r.toolResultTexts.length })))}, tail=${JSON.stringify(term1.getAllOutput().slice(-200))})`,
+    )
+    const skillReqs = mock.requests.filter((r) => r.marker === 'E2E_SKILLS_READ')
+    assert.ok(skillReqs.length >= 2, 'expected read tool round-trip')
+    assert.deepEqual(skillReqs[0]?.skillBodies.sort(), ['SKILL_ALPHA_BODY', 'SKILL_BETA_BODY'])
+    assert.ok(skillReqs[skillReqs.length - 1]?.toolResultTexts.join('\n').includes('E2E_README_SENTINEL_CONTENT'))
+    assert.equal(term1.clear2J, 0)
+    assert.equal(term1.clear3J, 0)
+
+    // 4. Streaming Esc cancel + next turn completes
+    await run1.app.submitPrompt('E2E_STREAM_CANCEL stream')
+    await waitUntil(() => run1.app!.isRunning && mock.requests.some((r) => r.marker === 'E2E_STREAM_CANCEL'), 10_000, 'stream start')
+    await new Promise((r) => setTimeout(r, 120))
+    term1.emitInput('\x1b')
+    await waitUntil(() => !run1.app!.isRunning, 10_000, 'cancel idle')
+    await run1.app.submitPrompt('E2E_AFTER_CANCEL ok')
+    await waitUntil(() => !run1.app!.isRunning, 10_000, 'after cancel idle')
+    assert.ok(mock.requests.some((r) => r.marker === 'E2E_AFTER_CANCEL'))
+
+    // 5. Approval card via key press + /permission auto + /worktree create/exit
+    await run1.app.submitPrompt('E2E_APPROVAL_TURN write gated file')
+    await waitUntil(() => run1.app!.getActiveCardKind() === 'approval', 10_000, 'approval card')
+    term1.emitInput('1') // allow once
+    await waitUntil(() => !run1.app!.isRunning, 10_000, 'approval turn done')
+    assert.equal(fs.readFileSync(path.join(repoDir, 'smoke-approval-e2e.txt'), 'utf8'), 'approved-content\n')
+
+    await run1.app.submitPrompt('/permission auto')
+    await waitUntil(() => run1.app!.status.permission === 'auto', 10_000, 'permission auto')
+
+    const wtCreated = await run1.backend.engine.runWorktreeAction({
+      sessionId: run1.app.sessionId,
+      action: 'create',
+      name: 'e2e-wt',
+    })
+    assert.equal(wtCreated.branch, 'e2e-wt')
+    const wtExited = await run1.backend.engine.runWorktreeAction({
+      sessionId: run1.app.sessionId,
+      action: 'exit',
+    })
+    assert.equal(fs.realpathSync(wtExited.path), fs.realpathSync(repoDir))
+
+    // 4b. /new and /clear switch to brand new sessions and subsequent turns land there
+    const origSessionId = run1.app.sessionId
+    await run1.app.submitPrompt('/new')
+    await waitUntil(() => run1.app!.sessionId !== origSessionId, 10_000, '/new session switch')
+    const newSessionId = run1.app.sessionId
+    assert.notEqual(newSessionId, origSessionId)
+    await run1.app.submitPrompt('E2E_NEW_SESSION_MSG check')
+    await waitUntil(() => !run1.app!.isRunning, 10_000, 'new session turn')
+
+    await run1.app.submitPrompt('/clear')
+    await waitUntil(() => run1.app!.sessionId !== newSessionId, 10_000, '/clear session switch')
+    const clearSessionId = run1.app.sessionId
+    assert.notEqual(clearSessionId, newSessionId)
+    await run1.app.submitPrompt('E2E_CLEAR_SESSION_MSG check')
+    await waitUntil(() => !run1.app!.isRunning, 10_000, 'clear session turn')
+
+    await run1.close()
+    activeRun = null
+
+    // -----------------------------------------------------------------------
+    // 6. Resume with -r <origSessionId> across provider p2 + model m2 + effort low + danger-full-access
+    // -----------------------------------------------------------------------
+    const termResume = new E2eMemoryTerminal(100, 30)
+    const runResume = await runCli(
+      [
+        '-r',
+        origSessionId,
+        '--provider',
+        'p2',
+        '-m',
+        'm2',
+        '-e',
+        'low',
+        '--permission',
+        'danger-full-access',
+        '--api-key-env',
+        'E2E_P2_KEY',
+        '--base-url',
+        baseUrl,
+        '--api',
+        'openai-completions',
+        '--cwd',
+        repoDir,
+        '--dsh-bin',
+        DSH_BIN,
+      ],
+      {
+        cwd: outsideCwd,
+        homedir: tmp,
+        terminal: termResume,
+        attachProcessHandlers: false,
+        env: cleanChildEnv({
+          DSH_HOME: dshHome,
+          DSH_CLI_CONFIG_DIR: configDir,
+          E2E_P2_KEY: ACTUAL_P2,
+          E2E_MCP_TOKEN: ACTUAL_MCP,
+        }),
+      },
+    )
+    activeRun = runResume
+    assert.ok(runResume.app)
+    assert.equal(runResume.app.sessionId, origSessionId)
+    assert.equal(runResume.app.status.provider, 'p2')
+    assert.equal(runResume.app.status.model, 'm2')
+    assert.equal(runResume.app.status.effort, 'low')
+    assert.equal(runResume.app.status.permission, 'danger-full-access')
+    await waitUntil(() => termResume.getAllOutput().includes('E2E_CUSTOM_TURN'), 5_000, 'resumed transcript replay')
+
+    await runResume.app.submitPrompt('E2E_RESUME_CROSS check')
+    await waitUntil(() => !runResume.app!.isRunning, 10_000, 'resume cross turn')
+    const crossReq = mock.requests.find((r) => r.marker === 'E2E_RESUME_CROSS')
+    assert.ok(crossReq)
+    assert.equal(crossReq.model, 'm2')
+    assert.equal(crossReq.reasoningEffort, 'low')
+    assert.equal(crossReq.authHeader, `Bearer ${ACTUAL_P2}`)
+    await runResume.close()
+    activeRun = null
+
+    // -----------------------------------------------------------------------
+    // 1b & 1c. Normal mode (no override -> uses isolated .credentials.yaml + agentDefaultModel),
+    //          Partial override (-e high), MCP-only (--env-credentials), and -c (continue latest & empty fallback)
+    // -----------------------------------------------------------------------
+    // Remove user prefs temporarily so bare run truly uses DSH agentDefaultModel
+    fs.rmSync(path.join(configDir, 'prefs.json'), { force: true })
+
+    // 1c-i: Normal no-override mode
+    const termDefault = new E2eMemoryTerminal(100, 30)
+    const runDefault = await runCli(['--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termDefault,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: dshHome,
+        DSH_CLI_CONFIG_DIR: configDir,
+      }),
+    })
+    activeRun = runDefault
+    assert.ok(runDefault.app)
+    assert.equal(runDefault.app.status.provider, 'loopback-default')
+    assert.equal(runDefault.app.status.model, 'default-m')
+    await runDefault.app.submitPrompt('E2E_DEFAULT_TURN check')
+    await waitUntil(() => !runDefault.app!.isRunning, 10_000, 'default turn')
+    const defaultReq = mock.requests.find((r) => r.marker === 'E2E_DEFAULT_TURN')
+    assert.ok(defaultReq)
+    assert.equal(defaultReq.model, 'default-m')
+    assert.equal(defaultReq.authHeader, `Bearer ${DEFAULT_FILE_SECRET}`)
+    await runDefault.close()
+    activeRun = null
+
+    // 1c-ii: Partial override (-e high only)
+    const termPartial = new E2eMemoryTerminal(100, 30)
+    const runPartial = await runCli(['-e', 'high', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termPartial,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: dshHome,
+        DSH_CLI_CONFIG_DIR: configDir,
+      }),
+    })
+    activeRun = runPartial
+    assert.ok(runPartial.app)
+    assert.equal(runPartial.app.status.provider, 'loopback-default')
+    assert.equal(runPartial.app.status.model, 'default-m')
+    assert.equal(runPartial.app.status.effort, 'high')
+    await runPartial.app.submitPrompt('E2E_PARTIAL_TURN check')
+    await waitUntil(() => !runPartial.app!.isRunning, 10_000, 'partial turn')
+    const partialReq = mock.requests.find((r) => r.marker === 'E2E_PARTIAL_TURN')
+    assert.ok(partialReq)
+    assert.equal(partialReq.model, 'default-m')
+    assert.equal(partialReq.reasoningEffort, 'high')
+    assert.equal(partialReq.authHeader, `Bearer ${DEFAULT_FILE_SECRET}`)
+    await runPartial.close()
+    activeRun = null
+
+    // 1b: MCP-only --env-credentials mode (no custom model route; MCP uses env not shadow)
+    const termMcpOnly = new E2eMemoryTerminal(100, 30)
+    const runMcpOnly = await runCli(['--env-credentials', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termMcpOnly,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: dshHome,
+        DSH_CLI_CONFIG_DIR: configDir,
+        E2E_DEFAULT_KEY: DEFAULT_FILE_SECRET,
+        E2E_MCP_TOKEN: ACTUAL_MCP,
+      }),
+    })
+    activeRun = runMcpOnly
+    assert.ok(runMcpOnly.app && runMcpOnly.backend)
+    const beforeMcpCount = mock.requests.filter((r) => r.marker === 'E2E_MCP_TURN').length
+    await runMcpOnly.app.submitPrompt('E2E_MCP_TURN mcp-only env check')
+    await waitUntil(() => !runMcpOnly.app!.isRunning, 15_000, 'mcp-only turn')
+    const mcpOnlyReqs = mock.requests.filter((r) => r.marker === 'E2E_MCP_TURN').slice(beforeMcpCount)
+    assert.ok(mcpOnlyReqs.at(-1)?.toolResultTexts.join('\n').includes(sha256(ACTUAL_MCP)))
+
+    // 7. Hard backend crash (SIGKILL on dsh) -> frontend does not deadlock, logs path, double Ctrl+C reaps stubborn MCP grandchild
+    const stubbornPid = Number(fs.readFileSync(mcpPidFile, 'utf8').trim())
+    assert.ok(stubbornPid > 0)
+    assert.equal(isPidAlive(stubbornPid), true)
+    const crashRunDir = runMcpOnly.backend.runDir
+    const crashLogPath = runMcpOnly.backend.logPath
+
+    process.kill(runMcpOnly.backend.pid, 'SIGKILL')
+    await waitUntil(() => termMcpOnly.getAllOutput().includes(crashLogPath), 10_000, 'crash log notice rendered')
+
+    // Double Ctrl+C exits cleanly and triggers -pgid teardown
+    termMcpOnly.emitInput('\x03')
+    await new Promise((r) => setTimeout(r, 80))
+    termMcpOnly.emitInput('\x03')
+    await runMcpOnly.done
+    activeRun = null
+
+    assert.equal(isPidAlive(stubbornPid), false, 'stubborn MCP grandchild must be reaped via -pgid')
+    assert.equal(fs.existsSync(crashRunDir), false, 'temp runDir must be removed after crash exit')
+
+    // 6b: -c with existing history resumes latest; -c on fresh empty DSH_HOME falls back to new session
+    const termContinue = new E2eMemoryTerminal(100, 30)
+    const runContinue = await runCli(['-c', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termContinue,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: dshHome,
+        DSH_CLI_CONFIG_DIR: configDir,
+      }),
+    })
+    activeRun = runContinue
+    assert.ok(runContinue.app)
+    await runContinue.app.submitPrompt('E2E_CONTINUE_TURN check')
+    await waitUntil(() => !runContinue.app!.isRunning, 10_000, '-c turn')
+    await runContinue.close()
+    activeRun = null
+
+    // Fresh empty DSH_HOME for -c empty fallback
+    const emptyHome = path.join(tmp, 'empty-dsh-home')
+    fs.mkdirSync(emptyHome, { recursive: true })
+    fs.copyFileSync(path.join(dshHome, '.credentials.yaml'), path.join(emptyHome, '.credentials.yaml'))
+    fs.copyFileSync(path.join(dshHome, 'cordis.patch.yml'), path.join(emptyHome, 'cordis.patch.yml'))
+
+    const termEmptyContinue = new E2eMemoryTerminal(100, 30)
+    const runEmptyContinue = await runCli(['-c', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termEmptyContinue,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: emptyHome,
+        DSH_CLI_CONFIG_DIR: configDir,
+      }),
+    })
+    activeRun = runEmptyContinue
+    assert.ok(runEmptyContinue.app)
+    assert.equal(runEmptyContinue.app.status.model, 'default-m')
+    await runEmptyContinue.close()
+    activeRun = null
+  } finally {
+    if (activeRun) {
+      await activeRun.close().catch(() => {})
+    }
+    await mock.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
