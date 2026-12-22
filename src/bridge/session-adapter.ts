@@ -1,0 +1,510 @@
+import { randomUUID } from 'node:crypto'
+import { ProtocolError } from '../protocol/types.js'
+import type {
+  BridgeEvent,
+  FileDiff,
+  HistoryToolEntry,
+  HistoryTurn,
+  ModelSelectionOverride,
+  SessionCompactParams,
+  SessionCompactResult,
+  SessionCreateParams,
+  SessionCreateResult,
+  SessionListItem,
+  SessionListResult,
+  SessionResumeParams,
+  SessionResumeResult,
+  StatusSnapshot,
+  TurnCancelParams,
+  TurnCancelResult,
+  TurnSendParams,
+  TurnSendResult,
+} from '../protocol/types.js'
+import type {
+  DshAgent,
+  DshAgentHandle,
+  DshAssistantStreamEvent,
+  DshContext,
+  DshDisposer,
+  DshMessage,
+  DshModelSelection,
+  DshSession,
+  DshSessionEvent,
+} from './dsh-types.js'
+
+export interface ActiveSession {
+  readonly sessionId: string
+  readonly session: DshSession
+  readonly agent: DshAgent
+  readonly handle: DshAgentHandle
+}
+
+export interface SessionAdapterDeps {
+  emit(event: BridgeEvent): void
+  buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
+  clearPending?(sessionId?: string): void
+}
+
+export interface SessionAdapter {
+  create(params: SessionCreateParams): Promise<SessionCreateResult>
+  list(): Promise<SessionListResult>
+  resume(params: SessionResumeParams): Promise<SessionResumeResult>
+  compact(params: SessionCompactParams): Promise<SessionCompactResult>
+  send(params: TurnSendParams): Promise<TurnSendResult>
+  cancel(params: TurnCancelParams): Promise<TurnCancelResult>
+  active(): ActiveSession | undefined
+  requireActive(sessionId: string): ActiveSession
+  dispose(): Promise<void>
+}
+
+interface RecordLike {
+  readonly [key: string]: unknown
+}
+
+function record(value: unknown): RecordLike | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as RecordLike
+    : undefined
+}
+
+function textOf(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function messageText(message: DshMessage | undefined): string {
+  if (message?.content === undefined || !Array.isArray(message.content)) return ''
+  return message.content
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('')
+}
+
+function reasoningText(message: DshMessage | undefined): string {
+  if (message?.content === undefined || !Array.isArray(message.content)) return ''
+  return message.content
+    .filter((block) => block.type === 'reasoning' && typeof block.text === 'string')
+    .map((block) => block.text)
+    .join('')
+}
+
+function narrowDiffs(meta: unknown): FileDiff[] | undefined {
+  const container = record(meta)
+  if (container === undefined || !Array.isArray(container.diffs)) return undefined
+  const diffs: FileDiff[] = []
+  for (const candidate of container.diffs) {
+    const item = record(candidate)
+    if (
+      item === undefined
+      || typeof item.path !== 'string'
+      || (typeof item.oldText !== 'string' && item.oldText !== null)
+      || typeof item.newText !== 'string'
+    ) {
+      return undefined
+    }
+    diffs.push({ path: item.path, oldText: item.oldText, newText: item.newText })
+  }
+  return diffs.length > 0 ? diffs : undefined
+}
+
+function errorMessageFromTool(data: RecordLike, message: DshMessage | undefined): string | undefined {
+  if (message?.isError !== true) return undefined
+  const error = record(data.error)
+  const reason = textOf(error?.reason) ?? textOf(error?.code) ?? textOf(error?.name)
+  return reason ?? (messageText(message) || 'Tool execution failed')
+}
+
+function mapAgentError(error: unknown): never {
+  const candidate = record(error)
+  if (candidate?.name === 'SessionAlreadyOwnedError') {
+    throw new ProtocolError('SESSION_ALREADY_OWNED', textOf(candidate.message) ?? 'Session is already owned by another writer', { cause: error })
+  }
+  if (error instanceof ProtocolError) throw error
+  const code = textOf(candidate?.code)
+  if (code !== undefined) {
+    throw new ProtocolError(code, textOf(candidate?.message) ?? String(error), { cause: error })
+  }
+  throw new ProtocolError('DSH_ERROR', error instanceof Error ? error.message : String(error), { cause: error })
+}
+
+function hasSelection(value: ModelSelectionOverride | DshModelSelection | undefined): boolean {
+  if (value === undefined) return false
+  const effort = 'effort' in value
+    ? value.effort
+    : 'reasoningEffort' in value ? value.reasoningEffort : undefined
+  return value.provider !== undefined || value.model !== undefined || effort !== undefined
+}
+
+function mergeSelection(
+  override: ModelSelectionOverride | undefined,
+  current: DshModelSelection | undefined,
+  fallback: DshModelSelection | undefined,
+): DshModelSelection | undefined {
+  const provider = override?.provider ?? current?.provider ?? fallback?.provider
+  const model = override?.model ?? current?.model ?? fallback?.model
+  const reasoningEffort = override?.effort ?? current?.reasoningEffort ?? fallback?.reasoningEffort
+  if (provider === undefined || provider === '' || model === undefined || model === '') return undefined
+  return reasoningEffort === undefined
+    ? { provider, model }
+    : { provider, model, reasoningEffort }
+}
+
+function parseEventData(event: DshSessionEvent): RecordLike | undefined {
+  return record(event.data) ?? record(event.payload)
+}
+
+function turnIdOf(value: unknown): string | undefined {
+  return typeof value === 'number' || typeof value === 'string' ? String(value) : undefined
+}
+
+function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
+  const turns = new Map<string, HistoryTurn>()
+  const toolCalls = new Map<string, { name: string; turnId: string }>()
+  let openTurn: string | undefined
+
+  const ensureTurn = (turnId: string): HistoryTurn => {
+    const existing = turns.get(turnId)
+    if (existing !== undefined) return existing
+    const created: HistoryTurn = { turnId, userText: '', assistantText: '', tools: [] }
+    turns.set(turnId, created)
+    return created
+  }
+
+  for (const event of events) {
+    const data = parseEventData(event)
+    if (event.type === 'turn/start') {
+      const turnId = turnIdOf(data?.turn)
+      if (turnId !== undefined) {
+        ensureTurn(turnId)
+        openTurn = turnId
+      }
+      continue
+    }
+    if (event.type === 'turn/end') {
+      const turnId = turnIdOf(data?.turn)
+      if (turnId !== undefined) ensureTurn(turnId)
+      if (openTurn === turnId) openTurn = undefined
+      continue
+    }
+    if (event.type === 'user/message') {
+      const message = (data ?? record(event) ?? event) as DshMessage
+      if (message.source?.kind !== 'user' || openTurn === undefined) continue
+      const turn = ensureTurn(openTurn)
+      turn.userText += messageText(message)
+      continue
+    }
+    if (event.type === 'assistant/message') {
+      const turnId = turnIdOf(data?.turn)
+      if (turnId === undefined) continue
+      const turn = ensureTurn(turnId)
+      const message = record(data?.message) as DshMessage | undefined
+      turn.assistantText += messageText(message)
+      const reasoning = reasoningText(message)
+      if (reasoning !== '') turn.thinkingText = (turn.thinkingText ?? '') + reasoning
+      continue
+    }
+    if (event.type === 'tool/call') {
+      const turnId = turnIdOf(data?.turn)
+      const callId = textOf(data?.callId)
+      const name = textOf(data?.name)
+      if (turnId !== undefined && callId !== undefined && name !== undefined) {
+        toolCalls.set(callId, { name, turnId })
+      }
+      continue
+    }
+    if (event.type === 'tool/result') {
+      const turnId = turnIdOf(data?.turn)
+      const message = record(data?.message) as DshMessage | undefined
+      const callId = message?.toolCallId ?? ''
+      if (turnId === undefined) continue
+      const turn = ensureTurn(turnId)
+      const known = toolCalls.get(callId)
+      const tool: HistoryToolEntry = {
+        callId,
+        name: known?.name ?? 'unknown',
+        ok: message?.isError !== true,
+        summary: messageText(message),
+      }
+      const diffs = narrowDiffs(data?.meta)
+      if (diffs !== undefined) tool.diffs = diffs
+      const error = errorMessageFromTool(data ?? {}, message)
+      if (error !== undefined) tool.error = error
+      turn.tools.push(tool)
+    }
+  }
+
+  const totalTurns = turns.size
+  const limit = maxRecentTurns <= 0 ? 0 : Math.floor(maxRecentTurns)
+  const ordered = [...turns.values()].sort((a, b) => Number(a.turnId) - Number(b.turnId))
+  const recent = limit === 0 ? [] : ordered.slice(-limit)
+  return { totalTurns, omittedTurns: Math.max(0, totalTurns - recent.length), turns: recent }
+}
+
+export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps): SessionAdapter {
+  let activeSession: ActiveSession | undefined
+  const disposers: DshDisposer[] = []
+  const liveToolCalls = new Map<string, string>()
+  let liveTurn: string | undefined
+
+  const requireActive = (sessionId: string): ActiveSession => {
+    if (activeSession === undefined || activeSession.sessionId !== sessionId) {
+      throw new ProtocolError('SESSION_NOT_ACTIVE', `Session ${sessionId} is not the active Bridge session`)
+    }
+    return activeSession
+  }
+
+  const releaseActive = async (): Promise<void> => {
+    const previous = activeSession
+    activeSession = undefined
+    if (previous !== undefined) await previous.handle.dispose()
+    liveToolCalls.clear()
+    liveTurn = undefined
+  }
+
+  const installActive = (sessionId: string, handle: DshAgentHandle): ActiveSession => {
+    const session = handle.agent.session
+    const installed: ActiveSession = { sessionId, session, agent: handle.agent, handle }
+    activeSession = installed
+    return installed
+  }
+
+  disposers.push(ctx.on('agent/assistant-stream', (event: DshAssistantStreamEvent) => {
+    if (activeSession === undefined || event.agent.id !== activeSession.sessionId) return
+    if (event.frame.type !== 'chunk') return
+    const turnId = turnIdOf(event.frame.turn) ?? liveTurn ?? ''
+    const chunk = event.frame.chunk
+    if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
+      deps.emit({
+        kind: 'text.delta',
+        turnId,
+        channel: chunk.type === 'reasoning-delta' ? 'thinking' : 'assistant',
+        text: chunk.text ?? '',
+      })
+      return
+    }
+    if (chunk.type === 'tool-call-delta') {
+      deps.emit({
+        kind: 'tool.call.delta',
+        turnId,
+        callId: chunk.id ?? '',
+        ...(chunk.name === undefined ? {} : { name: chunk.name }),
+        argumentsDelta: chunk.argumentsDelta ?? '',
+      })
+    }
+  }))
+
+  disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
+    if (activeSession === undefined || session.id !== activeSession.sessionId) return
+    const data = parseEventData(event)
+    if (event.type === 'turn/start') {
+      const turnId = turnIdOf(data?.turn) ?? ''
+      liveTurn = turnId
+      deps.emit({ kind: 'turn.started', sessionId: activeSession.sessionId, turnId })
+      return
+    }
+    if (event.type === 'tool/call') {
+      const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
+      const callId = textOf(data?.callId) ?? ''
+      const name = textOf(data?.name) ?? 'unknown'
+      liveToolCalls.set(callId, name)
+      deps.emit({
+        kind: 'tool.started',
+        turnId,
+        callId,
+        name,
+        argumentsJson: textOf(data?.arguments) ?? '{}',
+      })
+      return
+    }
+    if (event.type === 'tool/result') {
+      const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
+      const message = record(data?.message) as DshMessage | undefined
+      const callId = message?.toolCallId ?? ''
+      const name = liveToolCalls.get(callId) ?? 'unknown'
+      liveToolCalls.delete(callId)
+      const finished: BridgeEvent = {
+        kind: 'tool.finished',
+        turnId,
+        callId,
+        name,
+        ok: message?.isError !== true,
+        summary: messageText(message),
+      }
+      const diffs = narrowDiffs(data?.meta)
+      if (diffs !== undefined) finished.diffs = diffs
+      const error = errorMessageFromTool(data ?? {}, message)
+      if (error !== undefined) finished.error = error
+      deps.emit(finished)
+      return
+    }
+    if (event.type === 'turn/end') {
+      const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
+      const reason = record(data?.reason)
+      const kind = textOf(reason?.kind)
+      let mapped: 'completed' | 'cancelled' | 'error' = 'completed'
+      let error: string | undefined
+      if (kind === 'aborted') mapped = 'cancelled'
+      else if (kind === 'error') {
+        mapped = 'error'
+        const detail = record(reason?.error)
+        error = textOf(detail?.message) ?? 'Turn failed'
+      } else if (kind !== 'completed' && kind !== 'max-tokens') {
+        mapped = 'error'
+        error = `Turn ended: ${kind ?? 'unknown'}`
+      }
+      deps.emit({
+        kind: 'turn.finished',
+        turnId,
+        reason: mapped,
+        ...(error === undefined ? {} : { error }),
+      })
+      if (liveTurn === turnId) liveTurn = undefined
+    }
+  }))
+
+  return {
+    active: () => activeSession,
+    requireActive,
+
+    async create(params) {
+      const fallback = ctx.agentDefaultModel.currentSelection()
+      const selection = mergeSelection(params.initialSelection, undefined, fallback)
+      if (selection === undefined) {
+        throw new ProtocolError('NO_MODEL_SELECTED', 'No model was selected by the caller or default profile')
+      }
+      await releaseActive()
+      const sessionId = randomUUID()
+      let handle: DshAgentHandle
+      try {
+        handle = await ctx.agents.create({
+          sessionId,
+          meta: { cwd: params.cwd },
+          agentOptions: selection,
+        })
+      } catch (error) {
+        mapAgentError(error)
+      }
+      const installed = installActive(sessionId, handle)
+      if (params.initialPermission !== undefined) {
+        const permissionPresets = ctx.permissionPresets
+        if (permissionPresets === undefined) {
+          await releaseActive()
+          throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
+        }
+        try {
+          permissionPresets.set(installed.session, params.initialPermission)
+        } catch (error) {
+          await releaseActive()
+          mapAgentError(error)
+        }
+      }
+      return {
+        sessionId,
+        status: await deps.buildStatus(installed.agent, installed.session),
+      }
+    },
+
+    async list() {
+      const rows = await ctx.sessionQuery.listSessions()
+      const sessions: SessionListItem[] = rows.map((row) => ({
+        id: row.header.id,
+        ...(row.header.title === undefined ? {} : { title: row.header.title }),
+        ...(row.header.cwd === undefined ? {} : { cwd: row.header.cwd }),
+        ...(row.header.updatedAt === undefined ? {} : { updatedAt: row.header.updatedAt }),
+        ...(row.live === undefined ? {} : { live: row.live }),
+      }))
+      return { sessions }
+    },
+
+    async resume(params) {
+      let installed: ActiveSession
+      if (activeSession?.sessionId === params.sessionId) {
+        installed = activeSession
+      } else {
+        await releaseActive()
+        let handle: DshAgentHandle
+        try {
+          handle = await ctx.agents.resume({ resumeSessionId: params.sessionId })
+        } catch (error) {
+          mapAgentError(error)
+        }
+        installed = installActive(params.sessionId, handle)
+      }
+
+      const current = installed.agent.model.current()
+      const fallback = ctx.agentDefaultModel.currentSelection()
+      const selection = mergeSelection(params.overrideSelection, current, fallback)
+      const needsSelection = hasSelection(params.overrideSelection)
+        || current?.provider === undefined
+        || current?.model === undefined
+      if (needsSelection && selection !== undefined) installed.agent.model.select(selection)
+
+      if (params.overridePermission !== undefined) {
+        const permissionPresets = ctx.permissionPresets
+        if (permissionPresets === undefined) {
+          throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
+        }
+        try {
+          permissionPresets.set(installed.session, params.overridePermission)
+        } catch (error) {
+          mapAgentError(error)
+        }
+      }
+
+      const loaded = await ctx.sessionQuery.readSession(params.sessionId)
+      const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
+      return {
+        sessionId: params.sessionId,
+        status: await deps.buildStatus(installed.agent, installed.session),
+        history,
+      }
+    },
+
+    async compact(params) {
+      const active = requireActive(params.sessionId)
+      if (active.agent.status !== 'idle') {
+        throw new ProtocolError('AGENT_BUSY', 'The active agent is not idle')
+      }
+      const compaction = ctx.compaction
+      if (compaction === undefined) throw new ProtocolError('COMPACTION_UNAVAILABLE', 'compaction service is not available')
+      let result
+      try {
+        result = await compaction.compactNow(active.agent, AbortSignal.timeout(30_000))
+      } catch (error) {
+        mapAgentError(error)
+      }
+      if (result === null) return { compacted: false }
+      return {
+        compacted: true,
+        ...(result.summarySeq === undefined ? {} : { summarySeq: result.summarySeq }),
+        ...(result.shadowedTokenCount === undefined ? {} : { shadowedTokenCount: result.shadowedTokenCount }),
+      }
+    },
+
+    async send(params) {
+      const active = requireActive(params.sessionId)
+      const message = {
+        id: randomUUID(),
+        role: 'user' as const,
+        content: [{ type: 'text' as const, text: params.text }],
+        source: { kind: 'user' },
+      }
+      if (params.mode === 'steer') active.agent.steer(message)
+      else active.agent.followup(message)
+      return { accepted: true }
+    },
+
+    async cancel(params) {
+      const active = requireActive(params.sessionId)
+      active.agent.cancel({ kind: 'user' })
+      deps.clearPending?.(params.sessionId)
+      await active.agent.whenIdle()
+      return { cancelled: true }
+    },
+
+    async dispose() {
+      for (const dispose of disposers.splice(0)) dispose()
+      deps.clearPending?.()
+      await releaseActive()
+    },
+  }
+}

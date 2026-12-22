@@ -1,0 +1,294 @@
+import type { AskUserQuestionAnswer, AskUserQuestionItem, ApprovalOutcome, FileDiff } from '../protocol/types.js'
+
+export type DshDisposer = () => void
+
+export interface DshContentBlock {
+  readonly type: string
+  readonly text?: string
+}
+
+export interface DshUserMessage {
+  readonly id: string
+  readonly role: 'user'
+  readonly content: readonly DshContentBlock[]
+  readonly source: { readonly kind: string } & Record<string, unknown>
+}
+
+export interface DshMessage {
+  readonly id?: string
+  readonly role?: string
+  readonly content?: readonly DshContentBlock[]
+  readonly source?: { readonly kind?: string }
+  readonly toolCallId?: string
+  readonly isError?: boolean
+  readonly interrupted?: boolean
+}
+
+export interface DshSessionEvent {
+  readonly type: string
+  readonly seq?: number
+  readonly time?: number
+  readonly data?: unknown
+  readonly payload?: unknown
+}
+
+export interface DshSession {
+  readonly id: string
+}
+
+export interface DshModelSelection {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+export interface DshAgentModel {
+  current(): DshModelSelection | undefined
+  select(selection: DshModelSelection): void
+}
+
+export interface DshAgent {
+  readonly id: string
+  readonly session: DshSession
+  readonly status: string
+  readonly model: DshAgentModel
+  followup(message: DshUserMessage): void
+  steer(message: DshUserMessage): void
+  cancel(cause: { readonly kind: 'user' }, options?: { readonly keepInbox?: boolean }): void
+  whenIdle(): Promise<void>
+}
+
+export interface DshAgentHandle {
+  readonly agent: DshAgent
+  dispose(): Promise<void>
+}
+
+export interface DshAgentOptions {
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: string
+}
+
+export interface DshAgents {
+  create(options: {
+    readonly sessionId: string
+    readonly meta?: { readonly cwd?: string }
+    readonly agentOptions?: DshAgentOptions
+    readonly signal?: AbortSignal
+  }): Promise<DshAgentHandle>
+  resume(options: {
+    readonly resumeSessionId: string
+    readonly agentOptions?: DshAgentOptions
+    readonly signal?: AbortSignal
+  }): Promise<DshAgentHandle>
+  get?(id: string): DshAgent | undefined
+}
+
+export interface DshAgentDefaultModel {
+  currentSelection(): DshModelSelection | undefined
+}
+
+export interface DshSessionListRow {
+  readonly header: {
+    readonly id: string
+    readonly cwd?: string
+    readonly createdAt?: string
+    readonly updatedAt?: string
+    readonly title?: string
+  }
+  readonly live?: boolean
+  readonly persisted?: boolean
+}
+
+export interface DshSessionQuery {
+  listSessions(): Promise<readonly DshSessionListRow[]> | readonly DshSessionListRow[]
+  readSession(sessionId: string): Promise<{
+    readonly session?: DshSession
+    readonly events: readonly DshSessionEvent[]
+  }>
+}
+
+export interface DshWorkingDirectory {
+  get(session: DshSession): string | undefined
+  ensure(agent: DshAgent, signal?: AbortSignal): Promise<string>
+  set(agent: DshAgent, path: string, signal?: AbortSignal): Promise<void> | void
+}
+
+export interface DshLlmProviderInfo {
+  readonly id: string
+  readonly name?: string
+}
+
+export interface DshLlmModelInfo {
+  readonly provider: string
+  readonly id: string
+  readonly name: string
+  readonly description?: string
+}
+
+export interface DshLlmResolvedModelInfo extends DshLlmModelInfo {
+  readonly context?: { readonly contextWindow: number }
+  readonly reasoning?: {
+    readonly efforts: readonly { readonly id: string; readonly name: string; readonly description?: string }[]
+    readonly defaultEffort?: string
+  }
+}
+
+export interface DshLlm {
+  listProviders(): readonly DshLlmProviderInfo[]
+  listModels(provider: string): Promise<readonly DshLlmModelInfo[]>
+  resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmResolvedModelInfo>
+}
+
+export interface DshSkillSummary {
+  readonly name: string
+  readonly description?: string
+}
+
+export interface DshSkills {
+  list(options?: { readonly cwd?: string }): Promise<readonly DshSkillSummary[]>
+}
+
+export interface DshPermissionOption {
+  readonly value: string
+  readonly name?: string
+  readonly description?: string
+}
+
+export interface DshPermissionPresets {
+  current(session: DshSession): string
+  set(session: DshSession, name: string): void
+  catalog(): {
+    readonly options: readonly DshPermissionOption[]
+    readonly defaultOptions?: readonly DshPermissionOption[]
+    readonly defaultPreset?: string
+  }
+  resolve?(name: string): unknown
+}
+
+export interface DshApprovalRequest {
+  readonly agent?: DshAgent
+  readonly toolName: string
+  readonly callId?: string
+  readonly reason?: string
+  readonly displayReason?: string
+  readonly signal?: AbortSignal
+}
+
+export interface DshUserQuestionRequest {
+  readonly agent?: DshAgent
+  readonly questions: readonly AskUserQuestionItem[]
+  readonly signal?: AbortSignal
+}
+
+export interface DshWorktreeResult {
+  readonly path: string
+  readonly branch?: string
+  readonly baseCommit?: string
+  readonly repositoryRoot?: string
+}
+
+export interface DshWorktrees {
+  create(
+    agent: DshAgent,
+    request?: { readonly name?: string; readonly from?: string; readonly fetch?: boolean },
+    signal?: AbortSignal,
+  ): Promise<DshWorktreeResult>
+  enter(agent: DshAgent, request: { readonly name: string }, signal?: AbortSignal): Promise<DshWorktreeResult>
+  exit(agent: DshAgent, signal?: AbortSignal): Promise<DshWorktreeResult>
+}
+
+export interface DshMcpServerStatus {
+  readonly state: string
+  readonly reason?: string
+  readonly lastError?: string
+  readonly toolCount?: number
+  readonly connectedAt?: number | string
+}
+
+export interface DshMcpServerView {
+  readonly name: string
+  readonly configured?: boolean
+  readonly status?: DshMcpServerStatus
+}
+
+export interface DshMcpManager {
+  list(): readonly DshMcpServerView[]
+  whenSettled(signal: AbortSignal): Promise<readonly string[]>
+  restart(name: string): Promise<void>
+}
+
+export interface DshPlanMode {
+  get(agent: DshAgent): { readonly active: boolean; readonly pending?: boolean }
+  set(agent: DshAgent, active: boolean): 'committed' | 'queued' | 'cancelled' | 'noop'
+}
+
+export interface DshTokenMeter {
+  contextPressure(session: DshSession): { readonly pressureTokens?: number; readonly contextWindow?: number }
+  measure?(session: DshSession): unknown
+}
+
+export interface DshCompactionResult {
+  readonly summarySeq?: number
+  readonly shadowedTokenCount?: number
+}
+
+export interface DshCompaction {
+  compactNow(agent: DshAgent, signal: AbortSignal, sourceCommandId?: string): Promise<DshCompactionResult | null>
+}
+
+export interface DshLoader {
+  await(): Promise<void>
+}
+
+export interface DshCredentials {
+  readonly ready?: boolean
+}
+
+export interface DshSessionProjections {
+  get?(session: DshSession, key: string): unknown
+}
+
+export interface DshAssistantChunk {
+  readonly type: 'text-delta' | 'reasoning-delta' | 'tool-call-delta' | string
+  readonly text?: string
+  readonly index?: number
+  readonly id?: string
+  readonly name?: string
+  readonly argumentsDelta?: string
+}
+
+export interface DshAssistantStreamEvent {
+  readonly agent: DshAgent
+  readonly frame:
+    | { readonly type: 'start'; readonly turn: number | string }
+    | { readonly type: 'chunk'; readonly turn?: number | string; readonly chunk: DshAssistantChunk }
+    | { readonly type: 'end'; readonly turn?: number | string }
+}
+
+export interface DshContext {
+  on(event: string, listener: (...args: never[]) => unknown): DshDisposer
+  get?(name: string): unknown
+  effect?(callback: () => DshDisposer | Promise<DshDisposer>): void
+  readonly agents: DshAgents
+  readonly agentDefaultModel: DshAgentDefaultModel
+  readonly sessionQuery: DshSessionQuery
+  readonly workingDirectory: DshWorkingDirectory
+  readonly llm: DshLlm
+  readonly skills: DshSkills
+  readonly credentials: DshCredentials
+  readonly approval?: unknown
+  readonly userQuestions?: unknown
+  readonly permissionPresets?: DshPermissionPresets
+  readonly worktrees?: DshWorktrees
+  readonly mcpManager?: DshMcpManager
+  readonly planMode?: DshPlanMode
+  readonly tokenMeter?: DshTokenMeter
+  readonly compaction?: DshCompaction
+  readonly sessionProjections?: DshSessionProjections
+  readonly loader?: DshLoader
+}
+
+export type DshApprovalAnswer = ApprovalOutcome
+export type DshQuestionAnswer = AskUserQuestionAnswer
+export type DshFileDiff = FileDiff
