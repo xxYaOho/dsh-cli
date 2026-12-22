@@ -1,0 +1,93 @@
+import path from 'node:path'
+
+export const BUILTINS = [
+  'models',
+  'effort',
+  'worktree',
+  'permission',
+  'new',
+  'clear',
+  'resume',
+  'compact',
+  'status',
+  'context',
+  'mcp',
+  'plan',
+] as const
+
+export type BuiltinName = (typeof BUILTINS)[number]
+
+export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = {
+  models: '选择模型',
+  effort: '切换推理强度',
+  worktree: '管理工作树',
+  permission: '切换权限预设',
+  new: '新建会话（保留 scrollback）',
+  clear: '新建会话并清屏',
+  resume: '恢复历史会话',
+  compact: '压缩上下文',
+  status: '查看状态详情',
+  context: '查看上下文状态（status 别名）',
+  mcp: 'MCP 连接状态',
+  plan: '切换 Plan 模式',
+}
+
+export type ParsedUserInput =
+  | { kind: 'command'; name: BuiltinName; args: string }
+  | { kind: 'prompt'; text: string; skills: string[]; files: string[] }
+
+const BUILTIN_SET: ReadonlySet<string> = new Set<string>(BUILTINS)
+const COMMAND_LINE_RE = /^\s*\/([A-Za-z][A-Za-z0-9-]*)(?:\s+([\s\S]*))?$/
+const SKILL_TOKEN_RE = /(?:^|\s)\/([A-Za-z][A-Za-z0-9._-]*)(?=\s|$|[，。、；：！？])/gu
+const FILE_TOKEN_RE = /(?:^|\s)@("[^"]+"|[^\s，。、；：！？]+)/gu
+
+function isBuiltin(name: string): name is BuiltinName {
+  return BUILTIN_SET.has(name)
+}
+
+export function normalizeFileToken(token: string, cwd?: string): string | null {
+  let clean = token.replace(/^"|"$/g, '').trim()
+  if (!clean || clean.includes('\0')) return null
+  clean = clean.replace(/\\/g, '/')
+  if (cwd) {
+    const normCwd = path.resolve(cwd).replace(/\\/g, '/')
+    if (clean.startsWith(normCwd + '/')) {
+      clean = clean.slice(normCwd.length + 1)
+    }
+  }
+  const normalized = path.posix.normalize(clean).replace(/^\.\//, '')
+  if (!normalized || normalized === '.' || normalized.startsWith('..')) return null
+  return normalized
+}
+
+export function parseUserInput(
+  raw: string,
+  knownSkills: Iterable<string> = [],
+  cwd?: string,
+): ParsedUserInput {
+  const cmdMatch = raw.match(COMMAND_LINE_RE)
+  if (cmdMatch && cmdMatch[1] && isBuiltin(cmdMatch[1])) {
+    return { kind: 'command', name: cmdMatch[1], args: (cmdMatch[2] ?? '').trim() }
+  }
+
+  const text = raw.trim()
+  const known = new Set(knownSkills)
+  const skills: string[] = []
+  const files: string[] = []
+
+  for (const m of text.matchAll(SKILL_TOKEN_RE)) {
+    const name = m[1]
+    if (!name || isBuiltin(name)) continue
+    if (known.size > 0 && !known.has(name)) continue
+    if (!skills.includes(name)) skills.push(name)
+  }
+
+  for (const m of text.matchAll(FILE_TOKEN_RE)) {
+    const token = m[1]
+    if (!token) continue
+    const normalized = normalizeFileToken(token, cwd)
+    if (normalized && !files.includes(normalized)) files.push(normalized)
+  }
+
+  return { kind: 'prompt', text, skills, files }
+}

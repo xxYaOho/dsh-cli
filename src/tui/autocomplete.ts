@@ -1,0 +1,377 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
+import {
+  CURSOR_MARKER,
+  Editor,
+  fuzzyFilter,
+  truncateToWidth,
+  type AutocompleteItem,
+  type AutocompleteProvider,
+  type AutocompleteSuggestions,
+  type EditorOptions,
+  type EditorTheme,
+  type TUI,
+} from '@earendil-works/pi-tui'
+import { BUILTINS, BUILTIN_DESCRIPTIONS } from './input-parser.js'
+
+// Type-only guard: SkillCatalogEntry lives in protocol/types, not pi-tui.
+export interface SkillSuggestionSource {
+  name: string
+  description?: string
+}
+
+export interface DshAutocompleteProviderOptions {
+  cwd: string
+  skills: Iterable<string | SkillSuggestionSource>
+  maxFiles?: number
+  maxSuggestions?: number
+  cacheTtlMs?: number
+  presetFiles?: string[]
+}
+
+export interface DshEditorRenderLimits {
+  maxEditorRows: number
+  maxAutocompleteRows: number
+  maxTotalRows: number
+}
+
+interface SelectableItemLike {
+  value: string
+  label: string
+  description?: string
+}
+
+interface EditorInternals {
+  state: { lines: string[]; cursorLine: number; cursorCol: number }
+  autocompleteList?: { getSelectedItem(): SelectableItemLike | null }
+  autocompletePrefix: string
+  renderedVisibleLineCount: number
+  renderedAutocompleteHeight: number
+  applySelectedCompletion(): boolean
+  cancelAutocomplete(): void
+}
+
+const SKIP_DIRS = new Set(['.git', 'node_modules', '.tmp', 'dist', '.pnpm-store', '.next', 'coverage'])
+
+export async function scanWorkspaceFiles(
+  root: string,
+  options: { maxFiles?: number; signal?: AbortSignal } = {},
+): Promise<string[]> {
+  const maxFiles = Math.max(1, options.maxFiles ?? 5_000)
+  const signal = options.signal
+  const result: string[] = []
+  const queue: string[] = [root]
+
+  while (queue.length > 0 && result.length < maxFiles) {
+    if (signal?.aborted) break
+    const dir = queue.shift()
+    if (!dir) break
+    let entries
+    try {
+      entries = await fs.readdir(dir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      if (signal?.aborted || result.length >= maxFiles) break
+      const full = path.join(dir, entry.name)
+      if (entry.isDirectory()) {
+        if (!SKIP_DIRS.has(entry.name)) queue.push(full)
+      } else if (entry.isFile()) {
+        result.push(path.relative(root, full).split(path.sep).join('/'))
+      }
+    }
+  }
+  return result.sort()
+}
+
+export class DshAutocompleteProvider implements AutocompleteProvider {
+  readonly triggerCharacters = ['@']
+  readonly cwd: string
+  readonly maxFiles: number
+  readonly maxSuggestions: number
+  readonly cacheTtlMs: number
+  private skills: SkillSuggestionSource[] = []
+  private fileIndex: string[] | null
+  private fileIndexLoadedAt = 0
+  private scanPromise: Promise<string[]> | null = null
+
+  constructor(options: DshAutocompleteProviderOptions) {
+    this.cwd = options.cwd
+    this.maxFiles = Math.max(1, options.maxFiles ?? 5_000)
+    this.maxSuggestions = Math.max(1, options.maxSuggestions ?? 8)
+    this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 15_000)
+    this.fileIndex = options.presetFiles ? [...options.presetFiles] : null
+    this.fileIndexLoadedAt = options.presetFiles ? Date.now() : 0
+    this.setSkills(options.skills)
+  }
+
+  setSkills(skills: Iterable<string | SkillSuggestionSource>): void {
+    const map = new Map<string, SkillSuggestionSource>()
+    for (const item of skills) {
+      const entry: SkillSuggestionSource = typeof item === 'string' ? { name: item } : item
+      if (entry.name && !map.has(entry.name)) map.set(entry.name, entry)
+    }
+    this.skills = [...map.values()]
+  }
+
+  setFileIndex(files: string[]): void {
+    this.fileIndex = [...files]
+    this.fileIndexLoadedAt = Date.now()
+  }
+
+  async refreshFiles(signal?: AbortSignal): Promise<string[]> {
+    if (!this.scanPromise) {
+      const promise = scanWorkspaceFiles(this.cwd, { maxFiles: this.maxFiles, signal })
+        .then((files) => {
+          if (!signal?.aborted) {
+            this.fileIndex = files
+            this.fileIndexLoadedAt = Date.now()
+          }
+          return this.fileIndex ? [...this.fileIndex] : files
+        })
+        .finally(() => {
+          this.scanPromise = null
+        })
+      this.scanPromise = promise
+    }
+    return this.scanPromise
+  }
+
+  private async getFiles(signal: AbortSignal): Promise<string[]> {
+    if (this.fileIndex) return this.fileIndex
+    return this.refreshFiles(signal)
+  }
+
+  async getSuggestions(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    options: { signal: AbortSignal; force?: boolean },
+  ): Promise<AutocompleteSuggestions | null> {
+    const line = lines[cursorLine] ?? ''
+    const before = line.slice(0, cursorCol)
+
+    const atMatch = /(?:^|\s)(@(?:"[^"]*|[^\s]*))$/.exec(before)
+    if (atMatch && atMatch[1]) {
+      const query = atMatch[1].slice(1).replace(/^"/, '')
+      const files = await this.getFiles(options.signal)
+      if (options.signal.aborted) return null
+      const matched = fuzzyFilter(files, query, (f) => f).slice(0, this.maxSuggestions)
+      if (matched.length === 0) return null
+      return {
+        items: matched.map((f) => ({ value: f, label: `[file] ${f}` })),
+        prefix: query,
+      }
+    }
+
+    const slashMatch = /(?:^|\s)(\/[^/\s]*)$/.exec(before)
+    if (slashMatch && slashMatch[1]) {
+      const fullPrefix = slashMatch[1]
+      const query = fullPrefix.slice(1)
+      const beforeToken = line.slice(0, cursorCol - fullPrefix.length)
+      const atLineStart = beforeToken.trim() === ''
+
+      const cmdItems: AutocompleteItem[] = atLineStart
+        ? fuzzyFilter(
+            BUILTINS.map((name) => ({ name, description: BUILTIN_DESCRIPTIONS[name] })),
+            query,
+            (c) => c.name,
+          ).map((c) => ({ value: `/${c.name}`, label: `[cmd] /${c.name}`, description: c.description }))
+        : []
+
+      const skillItems: AutocompleteItem[] = fuzzyFilter(
+        this.skills,
+        query,
+        (s) => s.name,
+      )
+        .slice(0, this.maxSuggestions)
+        .map((s) => ({
+          value: `/${s.name}`,
+          label: `[skill] /${s.name}`,
+          ...(s.description ? { description: s.description } : {}),
+        }))
+
+      const items = [...cmdItems, ...skillItems]
+      if (items.length === 0) return null
+      return { items, prefix: query }
+    }
+
+    if (options.force) {
+      const token = before.split(/\s+/).pop() ?? ''
+      if (token.includes('/')) return null
+      const files = await this.getFiles(options.signal)
+      if (options.signal.aborted) return null
+      const matched = fuzzyFilter(files, token, (f) => f).slice(0, this.maxSuggestions)
+      if (matched.length === 0) return null
+      return {
+        items: matched.map((f) => ({ value: f, label: `[file] ${f}` })),
+        prefix: token,
+      }
+    }
+
+    return null
+  }
+
+  applyCompletion(
+    lines: string[],
+    cursorLine: number,
+    cursorCol: number,
+    item: AutocompleteItem,
+    prefix: string,
+  ): { lines: string[]; cursorLine: number; cursorCol: number } {
+    const currentLine = lines[cursorLine] ?? ''
+    const beforeToken = currentLine.slice(0, Math.max(0, cursorCol - prefix.length))
+    const afterCursor = currentLine.slice(cursorCol)
+
+    let insert: string
+    if (item.label.startsWith('[file]')) {
+      const body = item.value.replace(/^@/, '')
+      const suffix = body.endsWith('/') ? '' : ' '
+      insert = `${beforeToken.endsWith('@') ? '' : '@'}${body}${suffix}`
+    } else {
+      const name = item.value.replace(/^\/+/, '')
+      const suffix = item.value.endsWith('/') ? '' : ' '
+      insert = `${beforeToken.endsWith('/') ? '' : '/'}${name}${suffix}`
+    }
+
+    const newLine = beforeToken + insert + afterCursor
+    const next = [...lines]
+    next[cursorLine] = newLine
+    return { lines: next, cursorLine, cursorCol: (beforeToken + insert).length }
+  }
+
+  shouldTriggerFileCompletion(lines: string[], cursorLine: number, cursorCol: number): boolean {
+    const before = (lines[cursorLine] ?? '').slice(0, cursorCol)
+    return !/(?:^|\s)\/[^/\s]*$/.test(before)
+  }
+}
+
+export type DshEditorOptions = EditorOptions
+
+export class DshEditor extends Editor {
+  private maxEditorRows: number
+  private maxAutocompleteRows: number
+  private maxTotalRows: number
+
+  constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
+    super(tui, theme, options)
+    this.maxEditorRows = 8
+    this.maxAutocompleteRows = 5
+    this.maxTotalRows = 13
+  }
+
+  private get internals(): EditorInternals {
+    return this as unknown as EditorInternals
+  }
+
+  setRenderLimits(limits: Partial<DshEditorRenderLimits>): void {
+    if (limits.maxEditorRows !== undefined) {
+      this.maxEditorRows = Math.max(0, Math.floor(limits.maxEditorRows))
+    }
+    if (limits.maxAutocompleteRows !== undefined) {
+      this.maxAutocompleteRows = Math.max(0, Math.floor(limits.maxAutocompleteRows))
+      this.setAutocompleteMaxVisible(Math.max(1, this.maxAutocompleteRows))
+    }
+    if (limits.maxTotalRows !== undefined) {
+      this.maxTotalRows = Math.max(0, Math.floor(limits.maxTotalRows))
+    }
+  }
+
+  setMaxEditorRows(rows: number): void {
+    this.setRenderLimits({ maxEditorRows: rows })
+  }
+
+  setMaxAutocompleteRows(rows: number): void {
+    this.setRenderLimits({ maxAutocompleteRows: rows })
+  }
+
+  getRenderLimits(): DshEditorRenderLimits {
+    return {
+      maxEditorRows: this.maxEditorRows,
+      maxAutocompleteRows: this.maxAutocompleteRows,
+      maxTotalRows: this.maxTotalRows,
+    }
+  }
+
+  closeAutocomplete(): void {
+    this.internals.cancelAutocomplete()
+    this.tui.requestRender()
+  }
+
+  protected override confirmAutocomplete(): 'none' | 'applied' | 'submit' {
+    const selected = this.internals.autocompleteList?.getSelectedItem()
+    if (!selected) return 'none'
+    if (!this.internals.applySelectedCompletion()) return 'none'
+    this.onChange?.(this.getText())
+    return selected.label.startsWith('[cmd]') ? 'submit' : 'applied'
+  }
+
+  override render(width: number): string[] {
+    const w = Math.max(1, Math.floor(width))
+    if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
+
+    const all = [...super.render(width)]
+    const autoCount = this.isShowingAutocomplete()
+      ? Math.max(0, Math.min(this.internals.renderedAutocompleteHeight, all.length))
+      : 0
+    const body = autoCount > 0 ? all.slice(0, all.length - autoCount) : all
+    const autoLines = autoCount > 0 ? all.slice(all.length - autoCount) : []
+    const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
+
+    let bodyOut: string[]
+    if (body.length <= bodyLimit) {
+      bodyOut = body
+    } else if (bodyLimit === 1) {
+      bodyOut = body[0] !== undefined ? [body[0]] : []
+    } else if (bodyLimit === 2) {
+      bodyOut = body.length >= 2 ? [body[0] ?? '', body[body.length - 1] ?? ''] : body
+    } else {
+      const top = body[0] ?? ''
+      const bottom = body[body.length - 1] ?? ''
+      const inner = body.slice(1, -1)
+      const budgetInner = Math.max(0, bodyLimit - 2)
+      let cursorIdx = inner.findIndex((l) => l.includes(CURSOR_MARKER))
+      if (cursorIdx === -1) cursorIdx = inner.length - 1
+      const maxStart = Math.max(0, inner.length - budgetInner)
+      const start = Math.max(0, Math.min(maxStart, cursorIdx - Math.floor(budgetInner / 2)))
+      bodyOut = [top, ...inner.slice(start, start + budgetInner), bottom]
+    }
+
+    const result = bodyOut.slice(0, this.maxTotalRows)
+    const autoAllowed = Math.max(0, Math.min(this.maxAutocompleteRows, this.maxTotalRows - result.length))
+    if (autoAllowed > 0 && autoLines.length > 0) {
+      result.push(...autoLines.slice(0, autoAllowed))
+    }
+    return result.map((l) => truncateToWidth(l, w, ''))
+  }
+}
+
+function isSlashMenuAllowedImpl(this: EditorInternals): boolean {
+  return true
+}
+
+function isAtStartOfMessageImpl(this: EditorInternals): boolean {
+  const line = this.state.lines[this.state.cursorLine] ?? ''
+  return /(?:^|\s)\/$/.test(line.slice(0, this.state.cursorCol))
+}
+
+function isInSlashCommandContextImpl(this: EditorInternals, textBeforeCursor: string): boolean {
+  return /(?:^|\s)\/[^/\s]*$/.test(textBeforeCursor)
+}
+
+function isInSlashCommandNameContextImpl(): boolean {
+  return false
+}
+
+// Editor marks these helpers private, so install prototype overrides without redeclaring private slots.
+Object.defineProperties(DshEditor.prototype, {
+  isSlashMenuAllowed: { value: isSlashMenuAllowedImpl, writable: true, configurable: true },
+  isAtStartOfMessage: { value: isAtStartOfMessageImpl, writable: true, configurable: true },
+  isInSlashCommandContext: { value: isInSlashCommandContextImpl, writable: true, configurable: true },
+  isInSlashCommandNameContext: {
+    value: isInSlashCommandNameContextImpl,
+    writable: true,
+    configurable: true,
+  },
+})

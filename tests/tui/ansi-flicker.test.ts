@@ -1,0 +1,745 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import {
+  stripTerminalSequences,
+  Text,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import headless from '@xterm/headless'
+import type { Terminal as XTermInstance } from '@xterm/headless'
+
+const XTerm = headless.Terminal
+import { MockEngine, type MockTurnDriver } from '../../dist/protocol/mock-engine.js'
+import type {
+  HistoryTurn,
+  SessionResumeResult,
+  StatusSnapshot,
+} from '../../dist/protocol/types.js'
+import { DshTuiApp, type DshTuiAppOptions } from '../../dist/tui/app.js'
+// @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
+import { MemoryTerminal } from './memory-terminal.ts'
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function waitFor(cond: () => boolean, timeoutMs = 4000, label = 'condition'): Promise<void> {
+  const start = Date.now()
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${label}`)
+    await sleep(10)
+  }
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1
+}
+
+function makeHistoryTurns(n: number): HistoryTurn[] {
+  return Array.from({ length: n }, (_, i) => ({
+    turnId: `hist-turn-${i}`,
+    userText: `历史问题第 ${i} 条`,
+    thinkingText: `思考过程第 ${i} 步`,
+    assistantText: `历史回答第 ${i} 条\n\n第二行说明文字与 English 混排内容\n\n- 列表项 a\n- 列表项 b`,
+    tools: [{ callId: `hc-${i}`, name: 'read', ok: true, summary: `读取文件 ${i}.ts` }],
+  }))
+}
+
+function baseStatus(cwd: string): StatusSnapshot {
+  return {
+    provider: 'mock-provider',
+    model: 'mock-pro',
+    effort: 'medium',
+    routeSource: 'mock',
+    permission: 'workspace-write',
+    planMode: false,
+    cwd,
+    branch: 'main',
+  }
+}
+
+interface Harness {
+  mt: MemoryTerminal
+  xt: XTermInstance
+  engine: MockEngine
+  app: DshTuiApp
+  flush: () => Promise<string>
+  ansiAll: () => string
+  close: () => Promise<void>
+}
+
+async function createHarness(opts: {
+  cols: number
+  rows: number
+  driver?: MockTurnDriver
+  initialSession?: SessionResumeResult
+  engineOptions?: ConstructorParameters<typeof MockEngine>[0]
+  appOptions?: Partial<DshTuiAppOptions>
+}): Promise<Harness> {
+  const { cols, rows } = opts
+  const mt = new MemoryTerminal(cols, rows, false)
+  const xt = new XTerm({ cols, rows, scrollback: 50000, allowProposedApi: true })
+  const engine = new MockEngine({
+    initialStatus: { cwd: process.cwd(), branch: 'main' },
+    ...(opts.engineOptions ?? {}),
+    ...(opts.driver ? { onTurn: opts.driver } : {}),
+  })
+  const init = await engine.init()
+  const created = await engine.createSession({ cwd: process.cwd() })
+  const session = opts.initialSession ? { ...opts.initialSession, sessionId: created.sessionId } : created
+
+  const app = new DshTuiApp(engine, init, session, {
+    version: '0.1.0',
+    terminal: mt,
+    presetFiles: ['src/index.ts', 'src/tui/app.ts', 'README.md'],
+    ...opts.appOptions,
+  })
+
+  const captured: string[] = []
+  const takeChunk = (): string => {
+    const s = mt.consumeWrites()
+    if (s) captured.push(s)
+    return s
+  }
+  const flush = async (): Promise<string> => {
+    const s = takeChunk()
+    if (s) await new Promise<void>((res) => xt.write(s, res))
+    return s
+  }
+  const ansiAll = (): string => captured.join('') + mt.peekWrites()
+
+  app.start()
+  await flush()
+  return {
+    mt,
+    xt,
+    engine,
+    app,
+    flush,
+    ansiAll,
+    close: async () => {
+      await app.dispose()
+      xt.dispose()
+    },
+  }
+}
+
+function assertNoClear(h: Harness, label: string): void {
+  const all = h.ansiAll()
+  const c2j = countOccurrences(all, '\x1b[2J')
+  const c3j = countOccurrences(all, '\x1b[3J')
+  const decH = countOccurrences(all, '\x1b[?2026h')
+  const decL = countOccurrences(all, '\x1b[?2026l')
+  assert.equal(c2j, 0, `${label}: expected clear2J=0, got ${c2j}`)
+  assert.equal(c3j, 0, `${label}: expected clear3J=0, got ${c3j}`)
+  assert.ok(decH > 0, `${label}: expected DEC 2026 frames`)
+  assert.equal(decH, decL, `${label}: DEC 2026 begin/end mismatch (${decH} vs ${decL})`)
+}
+
+function assertScreenWidths(app: DshTuiApp, width: number, label: string): void {
+  for (const l of app.tui.render(width)) {
+    assert.ok(
+      visibleWidth(l) <= width,
+      `${label}: line width ${visibleWidth(l)} > ${width} :: ${stripTerminalSequences(l)}`,
+    )
+  }
+}
+
+function transcriptPlain(app: DshTuiApp, width = 120): string {
+  return app.transcript.render(width).map((l) => stripTerminalSequences(l)).join('\n')
+}
+
+function statusBarPlain(app: DshTuiApp): string {
+  return stripTerminalSequences(app.statusBar.render(120)[0] ?? '')
+}
+
+function screenRowOfText(xt: XTermInstance, needle: string): number {
+  const base = xt.buffer.active.baseY
+  for (let r = 0; r < xt.buffer.active.length; r++) {
+    const line = xt.buffer.active.getLine(r)
+    if (!line) continue
+    const yInScreen = r - base
+    if (yInScreen >= 0 && yInScreen < xt.rows && line.translateToString(true).includes(needle)) {
+      return yInScreen
+    }
+  }
+  return -1
+}
+
+test('ANSI 1: 100x30 with 200+ history lines, 60 tok/s stream, tool collapse, baseY monotonic, cursor anchor', async () => {
+  const turns = makeHistoryTurns(40)
+  const initialSession: SessionResumeResult = {
+    sessionId: 'long-session',
+    status: baseStatus(process.cwd()),
+    history: { totalTurns: turns.length, omittedTurns: 0, turns },
+  }
+
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'thinking', text: '正在规划流式输出结构……' })
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'tc-1', name: 'edit', argumentsJson: '{"path":"src/a.ts"' })
+    ctx.emit({ kind: 'tool.call.delta', turnId: ctx.turnId, callId: 'tc-1', name: 'edit', argumentsDelta: ',"line":42}' })
+    for (let i = 0; i < 90; i++) {
+      if (ctx.signal.aborted) return
+      ctx.emit({
+        kind: 'text.delta',
+        turnId: ctx.turnId,
+        channel: 'assistant',
+        text: `tok${i} 流式中文与 English 混排 **加粗** 文本内容 `,
+      })
+      await sleep(1000 / 60)
+    }
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId: ctx.turnId,
+      callId: 'tc-1',
+      name: 'edit',
+      ok: true,
+      summary: 'Updated src/a.ts',
+      diffs: [{ path: 'src/a.ts', oldText: 'const a = 1', newText: 'const a = 2' }],
+    })
+  }
+
+  const h = await createHarness({ cols: 100, rows: 30, driver, initialSession })
+  try {
+    const initialLines = h.app.tui.render(100).length
+    assert.ok(initialLines > 200, `expected >200 history lines before stream, got ${initialLines}`)
+    const baseY0 = h.xt.buffer.active.baseY
+    const baseYSamples: number[] = [baseY0]
+
+    await h.app.submitPrompt('开始 60 tokens/s 流式压测')
+    assert.equal(h.app.isRunning, true)
+
+    for (let i = 0; i < 4; i++) {
+      await sleep(380)
+      await h.flush()
+      baseYSamples.push(h.xt.buffer.active.baseY)
+      assertNoClear(h, `during stream sample ${i}`)
+      assertScreenWidths(h.app, 100, `stream sample ${i}`)
+    }
+
+    await waitFor(() => !h.app.isRunning, 5000, 'stream turn finished')
+    await sleep(40)
+    await h.flush()
+    baseYSamples.push(h.xt.buffer.active.baseY)
+
+    for (let i = 1; i < baseYSamples.length; i++) {
+      assert.ok(baseYSamples[i]! >= baseYSamples[i - 1]!, `baseY regressed: ${baseYSamples.join(',')}`)
+    }
+    assert.ok(baseYSamples[baseYSamples.length - 1]! > baseY0, `scrollback did not grow: ${baseYSamples.join(',')}`)
+    assertNoClear(h, 'final 100x30')
+
+    let occurrences = 0
+    for (let r = 0; r < h.xt.buffer.active.length; r++) {
+      const l = h.xt.buffer.active.getLine(r)
+      if (l && l.translateToString(true).includes('历史问题第 0 条')) occurrences++
+    }
+    assert.equal(occurrences, 1, 'history turn 0 prompt appears exactly once in native scrollback')
+
+    h.app.editor.setText('hello 光标锚点')
+    h.app.tui.renderNow()
+    await h.flush()
+    const edRow = screenRowOfText(h.xt, 'hello 光标锚点')
+    assert.ok(edRow >= 0, 'editor text visible on screen')
+    assert.equal(h.xt.buffer.active.cursorY, edRow, 'hardware cursor Y matches editor cursor line')
+
+    console.log('ANSI_METRIC_100x30=' + JSON.stringify({
+      clear2J: countOccurrences(h.ansiAll(), '\x1b[2J'),
+      clear3J: countOccurrences(h.ansiAll(), '\x1b[3J'),
+      dec2026Begin: countOccurrences(h.ansiAll(), '\x1b[?2026h'),
+      dec2026End: countOccurrences(h.ansiAll(), '\x1b[?2026l'),
+      baseYStart: baseY0,
+      baseYEnd: baseYSamples[baseYSamples.length - 1],
+      historyLinesBefore: initialLines,
+    }))
+  } finally {
+    await h.close()
+  }
+})
+
+test('ANSI 2: 80x24 stacked: streaming+tool+autocomplete, question/approval mutual exclusion, bottom-left overlays', async () => {
+  const cardDriver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 't-q', name: 'bash', argumentsJson: '{"command":"ls"}' })
+    await ctx.requestQuestion([
+      { id: 'q1', question: '选择第一项方案？', options: [{ label: '方案A' }, { label: '方案B' }] },
+      { id: 'q2', question: '选择第二项配置？', options: [{ label: '配置1' }, { label: '配置2' }] },
+      { id: 'q3', question: '确认继续吗？', options: [{ label: '继续' }, { label: '暂停' }] },
+    ])
+    ctx.emit({ kind: 'tool.finished', turnId: ctx.turnId, callId: 't-q', name: 'bash', ok: true, summary: 'question step done' })
+    await ctx.requestApproval({ toolName: 'write', reason: '覆盖写入 src/demo.ts' })
+    for (let i = 0; i < 20; i++) {
+      if (ctx.signal.aborted) return
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `审批后流式 ${i} ` })
+      await sleep(15)
+    }
+  }
+
+  const h = await createHarness({ cols: 80, rows: 24 })
+  try {
+    for (let i = 0; i < 200; i++) h.app.transcript.appendStaticLines([`HIST_LINE_${i} 固定历史内容`])
+    h.app.tui.renderNow()
+    await h.flush()
+
+    const slowTurn: MockTurnDriver = async (ctx) => {
+      ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 's1', name: 'read', argumentsJson: '{"file":"x"}' })
+      for (let i = 0; i < 40; i++) {
+        if (ctx.signal.aborted) return
+        ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `流 ${i} 中文内容 ` })
+        await sleep(20)
+      }
+      ctx.emit({ kind: 'tool.finished', turnId: ctx.turnId, callId: 's1', name: 'read', ok: true, summary: 'read ok' })
+    }
+    h.engine.setTurnDriver(slowTurn)
+    void h.app.submitPrompt('叠加态流式测试')
+    await waitFor(() => h.app.isRunning && h.app.toolBox.activeCount > 0, 2000, 'tool active')
+    for (const ch of '请用 /go') h.mt.emitInput(ch)
+    await waitFor(() => h.app.editor.isShowingAutocomplete(), 2000, 'autocomplete visible')
+    await h.flush()
+    assertScreenWidths(h.app, 80, 'stacked autocomplete')
+    assertNoClear(h, '80x24 streaming + tool + autocomplete')
+
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.editor.isShowingAutocomplete(), 1000, 'autocomplete closed by Esc')
+    assert.equal(h.app.isRunning, true, 'Esc with open autocomplete closes menu only')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning, 2000, 'second Esc cancels running turn')
+    await h.flush()
+    assertNoClear(h, '80x24 after Esc cancel')
+
+    h.engine.setTurnDriver(slowTurn)
+    void h.app.submitPrompt('带浮层流式测试')
+    await waitFor(() => h.app.isRunning, 1000, 'running before overlay')
+    await h.app.submitPrompt('/models')
+    assert.equal(h.app.tui.hasOverlay(), true)
+    h.app.tui.renderNow()
+    await h.flush()
+    assert.equal(h.app.getActiveOverlayBounds()?.col, 1, 'overlay anchored at left margin col=1')
+    await sleep(120)
+    await h.flush()
+    assertNoClear(h, '80x24 streaming with bottom-left overlay')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.tui.hasOverlay(), 1000, 'overlay closed via Esc')
+    assert.equal(h.app.isRunning, true)
+    h.app.tui.renderNow()
+    await h.flush()
+    assertNoClear(h, '80x24 overlay closed while streaming')
+    await waitFor(() => !h.app.isRunning, 2000, 'stream done')
+
+    h.engine.setTurnDriver(cardDriver)
+    await h.app.submitPrompt('触发问卷与审批卡片')
+    await waitFor(() => h.app.getActiveCardKind() === 'question', 2000, 'question card shown')
+    assert.equal(h.app.getBudget().mode, 'card')
+    assert.equal(h.app.toolBox.render(80).length, 0, 'tool window hidden during question card')
+    assert.ok(h.app.editor.render(80).length <= 1, 'editor compressed to 1 row during card')
+    await h.flush()
+    assertScreenWidths(h.app, 80, 'question card open')
+
+    h.mt.emitInput('1')
+    await sleep(15)
+    h.mt.emitInput('1')
+    await sleep(15)
+    h.mt.emitInput('1')
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000, 'approval card follows question')
+    await h.flush()
+    assertScreenWidths(h.app, 80, 'approval card open')
+
+    h.mt.emitInput('1')
+    await waitFor(() => !h.app.hasActiveCard() && !h.app.isRunning, 3000, 'turn completed after approval')
+    await h.flush()
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor, 'focus returned to editor after cards')
+    assertScreenWidths(h.app, 80, 'after cards closed')
+    assertNoClear(h, '80x24 full stacked sequence')
+    assert.equal(countOccurrences(h.ansiAll(), '\x1b[3J'), 0)
+
+    console.log('ANSI_METRIC_80x24=' + JSON.stringify({
+      clear2J: countOccurrences(h.ansiAll(), '\x1b[2J'),
+      clear3J: countOccurrences(h.ansiAll(), '\x1b[3J'),
+      dec2026Begin: countOccurrences(h.ansiAll(), '\x1b[?2026h'),
+      dec2026End: countOccurrences(h.ansiAll(), '\x1b[?2026l'),
+    }))
+  } finally {
+    await h.close()
+  }
+})
+
+test('ANSI 3: small heights 80x12, 80x7 and tiny-degraded 80x6 maintain budget and zero clear', async () => {
+  for (const rows of [12, 7, 6]) {
+    const driver: MockTurnDriver = async (ctx) => {
+      ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: `small-tool-${rows}`, name: 'bash', argumentsJson: '{"command":"echo"}' })
+      for (let i = 0; i < 20; i++) {
+        if (ctx.signal.aborted) return
+        ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `小终端流式片段 ${i} 中文测试 ` })
+        await sleep(10)
+      }
+      await ctx.requestApproval({ toolName: 'bash', reason: `终端高度 ${rows} 行审批` })
+      for (let i = 0; i < 15; i++) {
+        if (ctx.signal.aborted) return
+        ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `后半段 ${i} ` })
+        await sleep(10)
+      }
+    }
+
+    const h = await createHarness({ cols: 80, rows, driver })
+    try {
+      for (let i = 0; i < 100; i++) h.app.transcript.appendStaticLines([`H_${i} 历史`])
+      h.app.tui.renderNow()
+      await h.flush()
+
+      await h.app.submitPrompt(`高度 ${rows} 压测`)
+      await waitFor(() => h.app.getActiveCardKind() === 'approval', 3000, `approval at rows=${rows}`)
+      assert.equal(h.app.getBudget().totalMutableRows <= Math.max(1, rows - 1), true, `budget at rows=${rows}`)
+
+      const mutableRows =
+        h.app.toolBox.render(80).length +
+        h.app.renderedCardRows(80) +
+        h.app.statusBar.render(80).length +
+        h.app.editor.render(80).length
+      assert.ok(mutableRows <= Math.max(1, rows - 1), `actual mutable rows ${mutableRows} exceeds budget at rows=${rows}`)
+      if (rows <= 6) {
+        assert.equal(h.app.getBudget().mode, 'tiny')
+        assert.equal(mutableRows, 1, 'tiny mode degrades to exactly 1 mutable row')
+      }
+
+      await h.flush()
+      assertScreenWidths(h.app, 80, `rows=${rows} during card`)
+      h.mt.emitInput('1')
+      await waitFor(() => !h.app.isRunning, 3000, `turn done at rows=${rows}`)
+      await h.flush()
+      assertScreenWidths(h.app, 80, `rows=${rows} after finish`)
+      assertNoClear(h, `80x${rows}`)
+
+      console.log(`ANSI_METRIC_80x${rows}=` + JSON.stringify({
+        clear2J: countOccurrences(h.ansiAll(), '\x1b[2J'),
+        clear3J: countOccurrences(h.ansiAll(), '\x1b[3J'),
+        dec2026Begin: countOccurrences(h.ansiAll(), '\x1b[?2026h'),
+        dec2026End: countOccurrences(h.ansiAll(), '\x1b[?2026l'),
+        mutableRowsAtCard: mutableRows,
+      }))
+    } finally {
+      await h.close()
+    }
+  }
+})
+
+test('ANSI 4: reverse regression — mutating component above viewport does trigger full clear & redraw', async () => {
+  const h = await createHarness({ cols: 100, rows: 30 })
+  try {
+    for (let i = 0; i < 200; i++) h.app.transcript.appendStaticLines([`HIST_${i}`])
+    const topProbe = new Text('VIEWPORT_TOP_LINE_ORIGINAL', 0, 0)
+    h.app.transcript.children.splice(1, 0, topProbe)
+    h.app.tui.renderNow()
+    await h.flush()
+    assert.equal(countOccurrences(h.ansiAll(), '\x1b[3J'), 0, 'baseline has zero scrollback clears')
+
+    const fullBefore = h.app.tui.fullRedraws
+    topProbe.setText('VIEWPORT_TOP_LINE_MUTATED')
+    h.app.tui.requestRender()
+    await sleep(40)
+    await h.flush()
+
+    assert.ok(countOccurrences(h.ansiAll(), '\x1b[3J') >= 1, 'mutation above viewport must trigger 3J clear')
+    assert.ok(countOccurrences(h.ansiAll(), '\x1b[2J') >= 1, 'mutation above viewport must trigger 2J clear')
+    assert.ok(h.app.tui.fullRedraws > fullBefore)
+    console.log('ANSI_METRIC_REVERSE=' + JSON.stringify({
+      clear3J: countOccurrences(h.ansiAll(), '\x1b[3J'),
+      fullRedrawsDelta: h.app.tui.fullRedraws - fullBefore,
+    }))
+  } finally {
+    await h.close()
+  }
+})
+
+test('State machine: MAJOR M-4 plan queued -> committed via status.updated, plus idle Shift+Tab', async () => {
+  const slowDriver: MockTurnDriver = async (ctx) => {
+    for (let i = 0; i < 30; i++) {
+      if (ctx.signal.aborted) return
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `plan test ${i} ` })
+      await sleep(20)
+    }
+  }
+  const h = await createHarness({ cols: 80, rows: 24, driver: slowDriver })
+  try {
+    assert.ok(statusBarPlain(h.app).includes('plan:off'))
+
+    await h.app.submitPrompt('长轮次以排队 plan')
+    assert.equal(h.app.isRunning, true)
+    await h.app.submitPrompt('/plan')
+    await waitFor(() => h.app.status.planPending === true, 2000, 'plan pending set via /plan command')
+    await waitFor(() => statusBarPlain(h.app).includes('pending'), 1000, 'status bar shows pending')
+
+    await waitFor(() => !h.app.isRunning, 3000, 'turn finished')
+    await waitFor(
+      () => h.app.status.planPending === false && !statusBarPlain(h.app).includes('pending') && statusBarPlain(h.app).includes('plan:on'),
+      2000,
+      'status.updated refreshed plan to committed on',
+    )
+    assert.equal(h.app.status.planMode, true)
+
+    h.mt.emitInput('\x1b[Z')
+    await waitFor(() => h.app.status.planMode === false, 1000, 'idle Shift+Tab toggles plan off')
+    assert.ok(statusBarPlain(h.app).includes('plan:off'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('State machine: Esc/Ctrl+C cancel running only, cancelling anti-reentry, idle double Ctrl+C exits', async () => {
+  let cancelCalls = 0
+  let exitRequests = 0
+  const slowDriver: MockTurnDriver = async (ctx) => {
+    while (!ctx.signal.aborted) {
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: 'chunk ' })
+      await sleep(15)
+    }
+  }
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    driver: slowDriver,
+    appOptions: { onRequestExit: () => { exitRequests++ } },
+  })
+  const origCancel = h.engine.cancelTurn.bind(h.engine)
+  h.engine.cancelTurn = async (params) => {
+    cancelCalls++
+    await sleep(40)
+    return origCancel(params)
+  }
+
+  try {
+    await h.app.submitPrompt('运行中取消测试')
+    await waitFor(() => h.app.isRunning, 1000, 'running started')
+    h.app.editor.setText('保留草稿')
+    h.mt.emitInput('\x1b')
+    h.mt.emitInput('\x1b')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.isCancelling, 2000, 'turn cancelled')
+    assert.equal(cancelCalls, 1, 'rapid Esc presses only issue one cancelTurn RPC (cancelling guard)')
+    assert.equal(h.app.editor.getText(), '保留草稿', 'draft text preserved across cancel')
+
+    h.mt.emitInput('\x03')
+    await sleep(20)
+    assert.ok(statusBarPlain(h.app).includes('再按一次'), 'first idle Ctrl+C shows exit hint')
+    assert.equal(exitRequests, 0)
+    h.mt.emitInput('\x03')
+    await waitFor(() => exitRequests === 1, 1000, 'second Ctrl+C triggers graceful exit')
+    assert.equal(h.mt.stopped, true, 'TUI terminal stopped on exit')
+  } finally {
+    await h.close()
+  }
+})
+
+test('State machine: running Ctrl+C never exits; Esc during pending approval/question closes cards and cancels', async () => {
+  let exitRequests = 0
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    appOptions: { onRequestExit: () => { exitRequests++ } },
+  })
+  try {
+    h.engine.setTurnDriver(async (ctx) => {
+      for (let i = 0; i < 100; i++) {
+        if (ctx.signal.aborted) return
+        ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `run ${i} ` })
+        await sleep(15)
+      }
+    })
+    await h.app.submitPrompt('第一次运行')
+    await waitFor(() => h.app.isRunning, 1000)
+    h.mt.emitInput('\x03')
+    await waitFor(() => !h.app.isRunning, 2000, 'Ctrl+C cancels running turn')
+    assert.equal(exitRequests, 0)
+    assert.ok(!statusBarPlain(h.app).includes('再按一次'))
+
+    h.engine.setTurnDriver(async (ctx) => {
+      await ctx.requestApproval({ toolName: 'bash', reason: '需要权限' })
+      for (let i = 0; i < 50 && !ctx.signal.aborted; i++) await sleep(20)
+    })
+    await h.app.submitPrompt('触发审批后等待 Esc')
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000)
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.hasActiveCard(), 2000, 'Esc cancels approval & turn')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
+    assert.equal(h.app.editor.disableSubmit, false)
+
+    h.engine.setTurnDriver(async (ctx) => {
+      await ctx.requestQuestion([{ id: 'qq', question: '继续?', options: [{ label: '是' }, { label: '否' }] }])
+      for (let i = 0; i < 50 && !ctx.signal.aborted; i++) await sleep(20)
+    })
+    await h.app.submitPrompt('触发问卷后等待 Esc')
+    await waitFor(() => h.app.getActiveCardKind() === 'question', 2000)
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.hasActiveCard(), 2000, 'Esc cancels question & turn')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
+  } finally {
+    await h.close()
+  }
+})
+
+test('Session lifecycle: /new appends divider keeping scrollback; /clear calls createSession and resets banner', async () => {
+  const h = await createHarness({ cols: 100, rows: 30 })
+  let createCalls = 0
+  const origCreate = h.engine.createSession.bind(h.engine)
+  h.engine.createSession = async (params) => {
+    createCalls++
+    return origCreate(params)
+  }
+
+  try {
+    const originalBanner = h.app.transcript.children[0]
+    const initialSessionId = h.app.sessionId
+
+    await h.app.submitPrompt('/new')
+    assert.equal(createCalls, 1)
+    assert.notEqual(h.app.sessionId, initialSessionId)
+    assert.equal(h.app.transcript.children[0], originalBanner, '/new keeps original banner and history in tree')
+    assert.ok(transcriptPlain(h.app).includes('新会话'))
+    await sleep(30)
+    await h.flush()
+    assertNoClear(h, '/new keeps scrollback without 2J/3J')
+
+    h.engine.setTurnDriver(async (ctx) => {
+      while (!ctx.signal.aborted) await sleep(20)
+    })
+    await h.app.submitPrompt('运行中')
+    await waitFor(() => h.app.isRunning, 1000)
+    await h.app.submitPrompt('/new')
+    assert.equal(createCalls, 1, '/new while running must not create session')
+    await h.app.submitPrompt('/clear')
+    assert.equal(createCalls, 1, '/clear while running must not create session')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning, 2000)
+
+    await h.app.submitPrompt('/clear')
+    assert.equal(createCalls, 2, '/clear creates a brand new session via engine.createSession')
+    assert.notEqual(h.app.sessionId, initialSessionId)
+    assert.equal(h.app.tui.children.length, 5, 'tui bottom structure rebuilt after tui.clear()')
+    assert.equal(h.app.tui.children[0], h.app.transcript)
+    assert.equal(h.app.transcript.children.length, 1, 'transcript reset with single fresh BannerHeader')
+    assert.notEqual(h.app.transcript.children[0], originalBanner)
+    h.app.tui.renderNow()
+    await h.flush()
+    assertScreenWidths(h.app, 100, 'after /clear')
+  } finally {
+    await h.close()
+  }
+})
+
+test('Commands & prefs: /resume truncation, /models & /effort overlays, /status /mcp, ephemeral guard', async () => {
+  let savedPrefs = 0
+  const h = await createHarness({
+    cols: 100,
+    rows: 30,
+    engineOptions: { initialHistory: { 'resume-me': makeHistoryTurns(25) } },
+    appOptions: { onSavePrefs: () => { savedPrefs++ } },
+  })
+  try {
+    await h.app.submitPrompt('/resume')
+    assert.equal(h.app.tui.hasOverlay(), true)
+    h.app.tui.renderNow()
+    await h.flush()
+    assert.ok((h.app.getActiveOverlayBounds()?.col ?? 99) <= 2)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.tui.hasOverlay(), false)
+
+    await h.app.submitPrompt('/resume resume-me')
+    assert.equal(h.app.sessionId, 'resume-me')
+    const t1 = transcriptPlain(h.app, 200)
+    assert.ok(t1.includes('已省略更早 5 轮历史'), t1.slice(0, 500))
+    assert.ok(t1.includes('历史问题第 24 条'))
+
+    await h.app.submitPrompt('/effort')
+    assert.equal(h.app.tui.hasOverlay(), true)
+    h.mt.emitInput('\x1b[A')
+    h.mt.emitInput('\r')
+    await waitFor(() => h.app.status.effort === 'low', 1000, 'effort set via opaque option id')
+    assert.equal(savedPrefs, 1)
+
+    await h.app.submitPrompt('/models')
+    h.mt.emitInput('\x1b[B')
+    h.mt.emitInput('\r')
+    await waitFor(() => h.app.status.model === 'mock-lite', 1000, 'model switched via bottom-left selector')
+
+    await h.app.submitPrompt('/effort')
+    assert.equal(h.app.tui.hasOverlay(), true)
+    h.app.tui.renderNow()
+    await h.flush()
+    const screenText: string[] = []
+    for (let r = h.xt.buffer.active.baseY; r < h.xt.buffer.active.baseY + 30; r++) {
+      screenText.push(h.xt.buffer.active.getLine(r)?.translateToString(true) ?? '')
+    }
+    assert.ok(screenText.join('\n').includes('不支持'), 'non-reasoning model shows unsupported effort message')
+    h.mt.emitInput('\x1b')
+
+    const beforeStatusBlocks = h.app.transcript.children.length
+    await h.app.submitPrompt('/status')
+    await h.app.submitPrompt('/context')
+    await h.app.submitPrompt('/mcp')
+    assert.equal(h.app.transcript.children.length, beforeStatusBlocks + 3)
+    assert.ok(transcriptPlain(h.app, 200).includes('mock-mcp'))
+  } finally {
+    await h.close()
+  }
+
+  const hEph = await createHarness({
+    cols: 80,
+    rows: 24,
+    appOptions: { ephemeral: true, onSavePrefs: () => { throw new Error('ephemeral must never save prefs') } },
+  })
+  try {
+    await hEph.app.submitPrompt('/effort low')
+    assert.equal(hEph.app.status.effort, 'low')
+  } finally {
+    await hEph.close()
+  }
+})
+
+test('Follow-up queue: running prompt queues locally and flushes via turn.send mode followup after turn ends', async () => {
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    driver: async (ctx) => {
+      for (let i = 0; i < 15; i++) {
+        if (ctx.signal.aborted) return
+        ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `q${i} ` })
+        await sleep(15)
+      }
+    },
+  })
+  try {
+    await h.app.submitPrompt('第一条')
+    assert.equal(h.app.isRunning, true)
+    await h.app.submitPrompt('第二条后续')
+    assert.equal(h.app.queuedCount, 1)
+    assert.equal(h.engine.sentTurns.length, 1, 'queued follow-up not sent concurrently to mock driver')
+
+    await waitFor(() => h.engine.sentTurns.length === 2 && h.app.queuedCount === 0, 3000, 'queued turn dispatched')
+    assert.equal(h.engine.sentTurns[1]?.text, '第二条后续')
+    assert.equal(h.engine.sentTurns[1]?.mode, 'followup')
+    await waitFor(() => !h.app.isRunning, 3000, 'second turn completed')
+  } finally {
+    await h.close()
+  }
+})
+
+test('Disconnect: pending card closed, focus and idle restored, error and log path appended', async () => {
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    driver: async (ctx) => {
+      await ctx.requestApproval({ toolName: 'bash' }).catch(() => {})
+    },
+  })
+  try {
+    await h.app.submitPrompt('等待断连')
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000)
+    h.engine.simulateDisconnect({ reason: 'bridge process exited', code: 137, signal: 'SIGKILL', logPath: '/tmp/dsh-backend.log' })
+    assert.equal(h.app.hasActiveCard(), false)
+    assert.equal(h.app.isRunning, false)
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
+    await sleep(40)
+    await h.flush()
+    const text = transcriptPlain(h.app, 200)
+    assert.ok(text.includes('bridge process exited'))
+    assert.ok(text.includes('/tmp/dsh-backend.log'))
+    assertScreenWidths(h.app, 80, 'after disconnect')
+  } finally {
+    await h.close()
+  }
+})
