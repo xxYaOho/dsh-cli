@@ -100,7 +100,7 @@ function formatEffortTitle(effort: string): string {
 }
 
 const LABEL_COL_WIDTH = 14
-const LOGO_GAP = '  '
+const LOGO_GAP = '    '
 
 export class BannerHeader implements Component {
   readonly #logoLines: readonly string[]
