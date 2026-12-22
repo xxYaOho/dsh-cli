@@ -7,17 +7,18 @@ import {
   type OverlayBounds,
   type Terminal,
 } from '@earendil-works/pi-tui'
-import type {
-  BridgeEvent,
-  ClientEngine,
-  DisconnectInfo,
-  HistoryTurn,
-  McpServerStatus,
-  ReasoningEffortOption,
-  RuntimeInitResult,
-  SessionCreateResult,
-  SessionResumeResult,
-  StatusSnapshot,
+import {
+  ProtocolError,
+  type BridgeEvent,
+  type ClientEngine,
+  type DisconnectInfo,
+  type HistoryTurn,
+  type McpServerStatus,
+  type ReasoningEffortOption,
+  type RuntimeInitResult,
+  type SessionCreateResult,
+  type SessionResumeResult,
+  type StatusSnapshot,
 } from '../protocol/types.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
@@ -145,7 +146,7 @@ export class DshTuiApp {
     this.cardSlot = new InlineCardSlot(this.tui, this.editor)
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
-      skills: initResult.skills.map((s) => s.name),
+      skills: initResult.skills,
       ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     })
     this.editor.setAutocompleteProvider(this.autocompleteProvider)
@@ -362,6 +363,7 @@ export class DshTuiApp {
 
       case 'status.updated':
         this.currentStatus = { ...event.status }
+        if (!event.status.planPending) this.pendingPlanTarget = null
         this.statusBar.setStatus(this.currentStatus)
         this.scheduleRender()
         break
@@ -414,7 +416,9 @@ export class DshTuiApp {
   private appendRpcFailure(err: unknown): void {
     const message = err instanceof Error ? err.message : String(err)
     if (this.disposed) return
-    if (this.disconnecting || /SOCKET_CLOSED|closed|ECONNRESET|EPIPE/i.test(message)) {
+    const isTransportError =
+      err instanceof ProtocolError && (err.code === 'SOCKET_CLOSED' || err.code === 'SOCKET_WRITE_FAILED')
+    if (this.disconnecting || isTransportError) {
       this.handleDisconnect({ reason: message })
       return
     }
@@ -431,17 +435,35 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'escape')) {
+      if (this.activeOverlay) {
+        const overlay = this.activeOverlay
+        this.activeOverlay = null
+        overlay.close()
+        this.scheduleRender()
+        return { consume: true }
+      }
       if (this.tui.hasOverlay()) {
         this.tui.hideOverlay()
-        this.activeOverlay = null
         this.scheduleRender()
         return { consume: true }
       }
       if (this.editor.isShowingAutocomplete()) return undefined
-      if (this.hasActiveCard() || this.runningState) {
-        this.closeCardAndRestoreFocus()
-        if (this.runningState) void this.requestCancelTurn()
-        else this.scheduleRender()
+      if (this.cardSlot.activeCard instanceof QuestionCard && this.cardSlot.activeCard.isEditingCustom) {
+        return undefined
+      }
+      if (this.hasActiveCard()) {
+        if (this.runningState) {
+          this.closeCardAndRestoreFocus()
+          void this.requestCancelTurn()
+        } else {
+          this.cardSlot.activeCard?.cancel?.()
+          this.closeCardAndRestoreFocus()
+          this.scheduleRender()
+        }
+        return { consume: true }
+      }
+      if (this.runningState) {
+        void this.requestCancelTurn()
       }
       return { consume: true }
     }
@@ -562,9 +584,18 @@ export class DshTuiApp {
           if (provider && model) await this.applyModelChoice(provider, model)
           return
         }
-        this.activeOverlay = showModelSelector(this.tui, this.initResult, this.currentStatus, (choice) => {
-          void this.applyModelChoice(choice.provider, choice.model)
-        })
+        this.activeOverlay = showModelSelector(
+          this.tui,
+          this.initResult,
+          this.currentStatus,
+          (choice) => {
+            this.activeOverlay = null
+            void this.applyModelChoice(choice.provider, choice.model)
+          },
+          () => {
+            this.activeOverlay = null
+          },
+        )
         this.scheduleRender()
         return
       }
@@ -574,9 +605,18 @@ export class DshTuiApp {
           return
         }
         const efforts = this.resolveEffortOptions()
-        const effortCtrl = showEffortSelector(this.tui, efforts, this.currentStatus.effort, (effortId) => {
-          void this.applyEffortChoice(effortId)
-        })
+        const effortCtrl = showEffortSelector(
+          this.tui,
+          efforts,
+          this.currentStatus.effort,
+          (effortId) => {
+            this.activeOverlay = null
+            void this.applyEffortChoice(effortId)
+          },
+          () => {
+            this.activeOverlay = null
+          },
+        )
         this.activeOverlay = effortCtrl
         this.scheduleRender()
         return
@@ -586,18 +626,35 @@ export class DshTuiApp {
           await this.applyPermissionChoice(args)
           return
         }
-        this.activeOverlay = showPermissionSelector(this.tui, this.initResult.permissions, this.currentStatus.permission, (preset) => {
-          void this.applyPermissionChoice(preset)
-        })
+        this.activeOverlay = showPermissionSelector(
+          this.tui,
+          this.initResult.permissions,
+          this.currentStatus.permission,
+          (preset) => {
+            this.activeOverlay = null
+            void this.applyPermissionChoice(preset)
+          },
+          () => {
+            this.activeOverlay = null
+          },
+        )
         this.scheduleRender()
         return
       }
       case 'worktree': {
         try {
           const list = await this.engine.listWorktrees({ sessionId: this.currentSessionId })
-          this.activeOverlay = showWorktreeSelector(this.tui, list, (action, wtName) => {
-            void this.runWorktree(action, wtName)
-          })
+          this.activeOverlay = showWorktreeSelector(
+            this.tui,
+            list,
+            (action, wtName) => {
+              this.activeOverlay = null
+              void this.runWorktree(action, wtName)
+            },
+            () => {
+              this.activeOverlay = null
+            },
+          )
           this.scheduleRender()
         } catch (err) {
           this.appendRpcFailure(err)
@@ -611,9 +668,17 @@ export class DshTuiApp {
         }
         try {
           const list = await this.engine.listSessions()
-          this.activeOverlay = showResumeSelector(this.tui, list.sessions, (id) => {
-            void this.resumeById(id)
-          })
+          this.activeOverlay = showResumeSelector(
+            this.tui,
+            list.sessions,
+            (id) => {
+              this.activeOverlay = null
+              void this.resumeById(id)
+            },
+            () => {
+              this.activeOverlay = null
+            },
+          )
           this.scheduleRender()
         } catch (err) {
           this.appendRpcFailure(err)
@@ -640,7 +705,10 @@ export class DshTuiApp {
         return
       case 'mcp':
         try {
-          const res = await this.engine.getMcpStatus()
+          const restartMatch = /^restart\s+(\S+)$/i.exec(args.trim())
+          const res = restartMatch?.[1]
+            ? await this.engine.getMcpStatus({ restart: restartMatch[1] })
+            : await this.engine.getMcpStatus()
           this.mcpServers = res.servers
           this.transcript.appendView(new McpStatusView(this.mcpServers))
           this.scheduleRender()
@@ -721,6 +789,7 @@ export class DshTuiApp {
             : { sessionId: this.currentSessionId, action: 'exit' as const }
       const res = await this.engine.runWorktreeAction(params)
       this.currentStatus = { ...res.status }
+      this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
     } catch (err) {
@@ -766,7 +835,9 @@ export class DshTuiApp {
       })
       this.currentSessionId = res.sessionId
       this.lastFinishedTurnId = null
+      this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
+      this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.editor.setText('')
@@ -809,7 +880,9 @@ export class DshTuiApp {
       const res = await this.engine.resumeSession({ sessionId: id })
       this.currentSessionId = res.sessionId
       this.lastFinishedTurnId = null
+      this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
+      this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.statusBar.setStatus(this.currentStatus)
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)

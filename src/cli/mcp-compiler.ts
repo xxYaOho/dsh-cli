@@ -158,6 +158,26 @@ export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
       const rawCwd = typeof obj.cwd === 'string' && obj.cwd.trim().length > 0 ? obj.cwd.trim() : undefined
       const cwd = rawCwd ? path.resolve(projectRoot, rawCwd) : projectRoot
 
+      const rawReconnect =
+        obj.reconnect && typeof obj.reconnect === 'object' && !Array.isArray(obj.reconnect)
+          ? (obj.reconnect as Record<string, unknown>)
+          : undefined
+      const reconnect = {
+        enabled: typeof rawReconnect?.enabled === 'boolean' ? rawReconnect.enabled : true,
+        initialDelayMs:
+          typeof rawReconnect?.initialDelayMs === 'number' && rawReconnect.initialDelayMs > 0
+            ? rawReconnect.initialDelayMs
+            : 100,
+        maxDelayMs:
+          typeof rawReconnect?.maxDelayMs === 'number' && rawReconnect.maxDelayMs > 0
+            ? rawReconnect.maxDelayMs
+            : 1000,
+        maxAttempts:
+          typeof rawReconnect?.maxAttempts === 'number' && rawReconnect.maxAttempts >= 0
+            ? rawReconnect.maxAttempts
+            : 3,
+      }
+
       servers[name] = {
         transport: 'stdio',
         command,
@@ -167,12 +187,7 @@ export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
         enabled,
         startupTimeoutMs,
         toolLoading: 'eager',
-        reconnect: {
-          enabled: true,
-          initialDelayMs: 100,
-          maxDelayMs: 1000,
-          maxAttempts: 3,
-        },
+        reconnect,
       }
     } else if (hasUrl) {
       const url = translateEnvTemplates((obj.url as string).trim())

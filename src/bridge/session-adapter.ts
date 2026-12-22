@@ -258,7 +258,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   const releaseActive = async (): Promise<void> => {
     const previous = activeSession
     activeSession = undefined
-    if (previous !== undefined) await previous.handle.dispose()
+    if (previous !== undefined) {
+      deps.clearPending?.(previous.sessionId)
+      await previous.handle.dispose()
+    }
     liveToolCalls.clear()
     liveTurn = undefined
   }
@@ -421,7 +424,8 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
     async resume(params) {
       let installed: ActiveSession
-      if (activeSession?.sessionId === params.sessionId) {
+      const resumedNewly = activeSession?.sessionId !== params.sessionId
+      if (!resumedNewly && activeSession !== undefined) {
         installed = activeSession
       } else {
         await releaseActive()
@@ -434,32 +438,37 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         installed = installActive(params.sessionId, handle)
       }
 
-      const current = installed.agent.model.current()
-      const fallback = ctx.agentDefaultModel.currentSelection()
-      const selection = mergeSelection(params.overrideSelection, current, fallback)
-      const needsSelection = hasSelection(params.overrideSelection)
-        || current?.provider === undefined
-        || current?.model === undefined
-      if (needsSelection && selection !== undefined) installed.agent.model.select(selection)
+      try {
+        const current = installed.agent.model.current()
+        const fallback = ctx.agentDefaultModel.currentSelection()
+        const selection = mergeSelection(params.overrideSelection, current, fallback)
+        const needsSelection = hasSelection(params.overrideSelection)
+          || current?.provider === undefined
+          || current?.model === undefined
+        if (needsSelection && selection !== undefined) installed.agent.model.select(selection)
 
-      if (params.overridePermission !== undefined) {
-        const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
-        if (permissionPresets === undefined) {
-          throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
+        if (params.overridePermission !== undefined) {
+          const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
+          if (permissionPresets === undefined) {
+            throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
+          }
+          try {
+            permissionPresets.set(installed.session, params.overridePermission)
+          } catch (error) {
+            mapAgentError(error)
+          }
         }
-        try {
-          permissionPresets.set(installed.session, params.overridePermission)
-        } catch (error) {
-          mapAgentError(error)
-        }
-      }
 
-      const loaded = await ctx.sessionQuery.readSession(params.sessionId)
-      const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
-      return {
-        sessionId: params.sessionId,
-        status: await deps.buildStatus(installed.agent, installed.session),
-        history,
+        const loaded = await ctx.sessionQuery.readSession(params.sessionId)
+        const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
+        return {
+          sessionId: params.sessionId,
+          status: await deps.buildStatus(installed.agent, installed.session),
+          history,
+        }
+      } catch (error) {
+        if (resumedNewly) await releaseActive()
+        throw error
       }
     },
 

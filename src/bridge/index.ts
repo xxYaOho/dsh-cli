@@ -99,6 +99,7 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0 || signal?.aborted === true) return Promise.resolve()
   return new Promise((resolve) => {
     const timer = setTimeout(done, ms)
+    timer.unref?.()
     function done(): void {
       signal?.removeEventListener('abort', done)
       clearTimeout(timer)
@@ -111,9 +112,10 @@ function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
 async function boundedRestart(manager: DshMcpManager, name: string, deadline: number): Promise<void> {
   const remaining = deadline - Date.now()
   if (remaining <= 0) return
-  const restart = manager.restart(name)
+  const restart = manager.restart(name).catch(() => undefined)
   const timeout = new AbortController()
   const timer = setTimeout(() => timeout.abort(), remaining)
+  timer.unref?.()
   try {
     await Promise.race([
       restart,
@@ -123,6 +125,7 @@ async function boundedRestart(manager: DshMcpManager, name: string, deadline: nu
     // Keep the bridge responsive; mcp.status will expose the latest durable state.
   } finally {
     clearTimeout(timer)
+    timeout.abort()
   }
 }
 
@@ -132,6 +135,7 @@ async function settleMcp(manager: DshMcpManager, deadline: number): Promise<void
   const budget = Math.min(8_000, remaining)
   const controller = new AbortController()
   const timer = setTimeout(() => controller.abort(), budget)
+  timer.unref?.()
   try {
     await manager.whenSettled(controller.signal)
   } catch {

@@ -170,6 +170,68 @@ test('validates custom route, --reasoning-efforts, --no-reasoning, --env-credent
       () => parseCliArgs(['-c', '-r', 'sess-1'], { cwd: tmp, env: {}, homedir: tmp }),
       (e: unknown) => e instanceof CliArgError && e.code === 'CONFLICTING_ARGS',
     )
+
+    // Explicit -e + --no-reasoning rejected
+    assert.throws(
+      () => parseCliArgs(['-e', 'high', '--no-reasoning'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'CONFLICTING_ARGS',
+    )
+
+    // Saved prefs.effort must NOT break --reasoning-efforts or leak into --no-reasoning
+    const cfgDir = path.join(tmp, 'prefs-guard')
+    saveUserPrefs(cfgDir, { provider: 'saved-p', model: 'saved-m', effort: 'medium' }, { ephemeral: false })
+
+    const narrowed = parseCliArgs(
+      [
+        '--provider',
+        'teatin',
+        '-m',
+        'my-model',
+        '--api-key-env',
+        'TEATIN_KEY',
+        '--base-url',
+        'http://127.0.0.1:9999/v1',
+        '--reasoning-efforts',
+        'low,high',
+      ],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: cfgDir }, homedir: tmp },
+    )
+    assert.equal(narrowed.selection.effort, undefined)
+    assert.deepEqual(narrowed.customRoute?.reasoningEfforts, ['low', 'high'])
+
+    const noReason = parseCliArgs(
+      [
+        '--provider',
+        'teatin',
+        '-m',
+        'my-model',
+        '--api-key-env',
+        'TEATIN_KEY',
+        '--base-url',
+        'http://127.0.0.1:9999/v1',
+        '--no-reasoning',
+      ],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: cfgDir }, homedir: tmp },
+    )
+    assert.equal(noReason.selection.effort, undefined)
+    assert.equal(noReason.customRoute?.reasoningEfforts, false)
+
+    // --help and --version short-circuit before env validation
+    const helpRes = parseCliArgs(['--help'], {
+      cwd: tmp,
+      env: { DSH_CLI_STARTUP_TIMEOUT_MS: 'not-a-number', DSH_CLI_BASE_URL: 'http://incomplete' },
+      homedir: tmp,
+    })
+    assert.equal(helpRes.showHelp, true)
+
+    // Malformed .dsh-cli.json fails loudly
+    const badProj = path.join(tmp, 'bad-proj')
+    fs.mkdirSync(badProj, { recursive: true })
+    fs.writeFileSync(path.join(badProj, '.dsh-cli.json'), '{not-valid-json')
+    assert.throws(
+      () => parseCliArgs([], { cwd: badProj, env: { DSH_CLI_CONFIG_DIR: cfgDir }, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'INVALID_CONFIG',
+    )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

@@ -112,9 +112,9 @@ TEATIN_KEY="sk-..." dst \
 
 ## 自定义启动标题头像素 Logo
 
-顶部 `BannerHeader` 采用纯数据驱动的偶数高度像素矩阵渲染（利用 Unicode 半块字符 `▀` / `▄` / `█` 与 Truecolor 十六进制色值，例如 `12x6` 像素对应 3 行终端高度）。
+顶部 `BannerHeader` 采用纯数据驱动的偶数高度像素矩阵渲染（利用 Unicode 半块字符 `▀` / `▄` / `█` 与 Truecolor 十六进制色值，偶数高度 `2N` 对应 `N` 行终端高度；当前内置占位为 12 行 × 6 列像素，对应 6 行终端高度）。
 
-如需替换为自定义像素 Logo，直接编辑 `src/tui/banner.ts` 中的 `DEFAULT_LOGO_GRID` 与 `DEFAULT_LOGO_PALETTE` 常量即可，无需改动布局代码。
+如需替换为自定义像素 Logo，直接编辑 `src/tui/banner.ts` 中的 `DEFAULT_LOGO_MATRIX` 常量即可，无需改动布局代码。
 
 ## POSIX 进程组子进程回收边界
 

@@ -226,6 +226,7 @@ export function showResumeSelector(
 export interface InlineCard {
   handleInput(data: string): void
   setMaxRows?(rows: number): void
+  cancel?(): void
 }
 
 export class InlineCardSlot extends Container {
@@ -368,8 +369,6 @@ export class ApprovalCard implements Component, Focusable {
   }
 }
 
-const CUSTOM_SENTINEL = '__custom_option__'
-
 export class QuestionCard implements Component, Focusable {
   focused = false
   private qIndex = 0
@@ -400,6 +399,10 @@ export class QuestionCard implements Component, Focusable {
 
   get questionCount(): number {
     return this.questions.length
+  }
+
+  get isEditingCustom(): boolean {
+    return this.editingCustom
   }
 
   setMaxRows(rows: number): void {

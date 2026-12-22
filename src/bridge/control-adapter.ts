@@ -327,7 +327,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   disposers.push(ctx.on('approval/request', async (request: DshApprovalRequest, next: () => Promise<ApprovalOutcome>) => {
     const active = deps.sessions.active()
-    if (active === undefined) return next()
+    if (active === undefined || (request.agent?.id !== undefined && request.agent.id !== active.sessionId)) return next()
     if (request.signal?.aborted === true) return 'cancelled'
     const requestId = randomUUID()
     deps.emit({
@@ -395,12 +395,19 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     })
   }))
 
+  let statusEmitSeq = 0
   disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
     const active = deps.sessions.active()
-    if (active === undefined || active.sessionId !== session.id || planService() === undefined) return
+    if (active === undefined || active.sessionId !== session.id) return
     if (event.type !== 'plan/mode' && event.type !== 'step/start' && event.type !== 'step/end') return
+    if (event.type === 'plan/mode' && planService() === undefined) return
+    const seq = ++statusEmitSeq
     void buildStatus(active.agent, active.session)
-      .then((status) => deps.emit({ kind: 'status.updated', status }))
+      .then((status) => {
+        if (seq === statusEmitSeq && deps.sessions.active()?.sessionId === session.id) {
+          deps.emit({ kind: 'status.updated', status })
+        }
+      })
       .catch(() => undefined)
   }))
 

@@ -116,24 +116,33 @@ function parseThinkingLevelsCsv(raw: string, sourceLabel: string): PiAiThinkingL
 
 function readJsonObjectIfExists(filePath: string): Record<string, unknown> {
   if (!fs.existsSync(filePath)) return {}
+  let parsed: unknown
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8')) as unknown
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {}
-    return parsed as Record<string, unknown>
-  } catch {
-    return {}
+    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+  } catch (err) {
+    throw new CliArgError(
+      'INVALID_CONFIG',
+      `Invalid JSON in ${filePath}: ${(err as Error).message}`,
+    )
   }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    throw new CliArgError('INVALID_CONFIG', `Config file ${filePath} must contain a JSON object`)
+  }
+  return parsed as Record<string, unknown>
 }
 
-export function loadUserPrefs(configDir: string): StoredUserPrefs {
-  const prefsPath = path.join(configDir, 'prefs.json')
-  const raw = readJsonObjectIfExists(prefsPath)
+function parseStoredPrefs(raw: Record<string, unknown>): StoredUserPrefs {
   const prefs: StoredUserPrefs = {}
   if (typeof raw.provider === 'string' && raw.provider.trim()) prefs.provider = raw.provider.trim()
   if (typeof raw.model === 'string' && raw.model.trim()) prefs.model = raw.model.trim()
   if (typeof raw.effort === 'string' && raw.effort.trim()) prefs.effort = raw.effort.trim()
   if (typeof raw.permission === 'string' && raw.permission.trim()) prefs.permission = raw.permission.trim()
   return prefs
+}
+
+export function loadUserPrefs(configDir: string): StoredUserPrefs {
+  const prefsPath = path.join(configDir, 'prefs.json')
+  return parseStoredPrefs(readJsonObjectIfExists(prefsPath))
 }
 
 export function saveUserPrefs(
@@ -157,13 +166,7 @@ function findNearestProjectConfig(resolvedCwd: string): StoredUserPrefs {
   while (true) {
     const cfgPath = path.join(cursor, '.dsh-cli.json')
     if (fs.existsSync(cfgPath)) {
-      const raw = readJsonObjectIfExists(cfgPath)
-      const prefs: StoredUserPrefs = {}
-      if (typeof raw.provider === 'string' && raw.provider.trim()) prefs.provider = raw.provider.trim()
-      if (typeof raw.model === 'string' && raw.model.trim()) prefs.model = raw.model.trim()
-      if (typeof raw.effort === 'string' && raw.effort.trim()) prefs.effort = raw.effort.trim()
-      if (typeof raw.permission === 'string' && raw.permission.trim()) prefs.permission = raw.permission.trim()
-      return prefs
+      return parseStoredPrefs(readJsonObjectIfExists(cfgPath))
     }
     if (fs.existsSync(path.join(cursor, '.git'))) break
     const parent = path.dirname(cursor)
@@ -293,6 +296,24 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     }
   }
 
+  if (showHelp || showVersion) {
+    const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
+    return {
+      resolvedCwd,
+      dshBin: cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh',
+      dshHome: env.DSH_HOME?.trim() || path.join(home, '.dsh'),
+      configDir: env.DSH_CLI_CONFIG_DIR?.trim() || path.join(home, '.config', 'dsh-cli'),
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      continueLatest: false,
+      showHelp,
+      showVersion,
+    }
+  }
+
   if (continueLatest && resumeSessionId !== undefined) {
     throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine -c/--continue with -r/--resume')
   }
@@ -324,7 +345,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   // Priority: CLI > DSH_CLI_* env > project config > user prefs > DSH default (undefined here)
   const provider = cliProvider ?? envProvider ?? projectPrefs.provider ?? userPrefs.provider
   const model = cliModel ?? envModel ?? projectPrefs.model ?? userPrefs.model
-  const effort = cliEffort ?? envEffort ?? projectPrefs.effort ?? userPrefs.effort
+  const explicitEffort = cliEffort ?? envEffort
+  const inheritedEffort = projectPrefs.effort ?? userPrefs.effort
   const permission = cliPermission ?? envPermission ?? projectPrefs.permission ?? userPrefs.permission
 
   const apiKeyEnv = cliApiKeyEnv ?? envApiKeyEnv
@@ -336,16 +358,34 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (cliNoReasoning && reasoningEffortsCsv !== undefined) {
     throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine --no-reasoning with --reasoning-efforts')
   }
+  if (cliNoReasoning && explicitEffort !== undefined) {
+    throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine --no-reasoning with -e/--effort or DSH_CLI_EFFORT')
+  }
 
   let parsedEfforts: PiAiThinkingLevel[] | undefined
   if (reasoningEffortsCsv !== undefined) {
     parsedEfforts = parseThinkingLevelsCsv(reasoningEffortsCsv, '--reasoning-efforts')
-    if (effort !== undefined && !parsedEfforts.includes(effort as PiAiThinkingLevel)) {
+    if (explicitEffort !== undefined && !parsedEfforts.includes(explicitEffort as PiAiThinkingLevel)) {
       throw new CliArgError(
         'CONFLICTING_ARGS',
-        `Requested effort "${effort}" is not included in --reasoning-efforts (${parsedEfforts.join(', ')})`,
+        `Requested effort "${explicitEffort}" is not included in --reasoning-efforts (${parsedEfforts.join(', ')})`,
       )
     }
+  }
+
+  // Resolve effective effort without letting stale saved prefs break explicit custom route constraints.
+  let effort: string | undefined
+  if (cliNoReasoning) {
+    effort = undefined
+  } else if (explicitEffort !== undefined) {
+    effort = explicitEffort
+  } else if (parsedEfforts !== undefined) {
+    effort =
+      inheritedEffort !== undefined && parsedEfforts.includes(inheritedEffort as PiAiThinkingLevel)
+        ? inheritedEffort
+        : undefined
+  } else {
+    effort = inheritedEffort
   }
 
   const hasCustomRouteSignal = Boolean(apiKeyEnv || baseURL || cliApi || envApi)
@@ -371,15 +411,20 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       reasoningEfforts = parsedEfforts
     } else {
       const defaults: PiAiThinkingLevel[] = ['low', 'medium', 'high']
-      if (effort !== undefined) {
-        if (!THINKING_LEVEL_SET.has(effort)) {
+      if (explicitEffort !== undefined) {
+        if (!THINKING_LEVEL_SET.has(explicitEffort)) {
           throw new CliArgError(
             'INVALID_ARG',
-            `Effort "${effort}" for custom pi-ai route must be one of: ${PI_AI_THINKING_LEVELS.join(', ')}`,
+            `Effort "${explicitEffort}" for custom pi-ai route must be one of: ${PI_AI_THINKING_LEVELS.join(', ')}`,
           )
         }
-        const typedEffort = effort as PiAiThinkingLevel
+        const typedEffort = explicitEffort as PiAiThinkingLevel
         if (!defaults.includes(typedEffort)) defaults.push(typedEffort)
+      } else if (effort !== undefined && !THINKING_LEVEL_SET.has(effort)) {
+        // Stale non-pi-ai effort from saved prefs must not crash a custom pi-ai route
+        effort = undefined
+      } else if (effort !== undefined && !defaults.includes(effort as PiAiThinkingLevel)) {
+        defaults.push(effort as PiAiThinkingLevel)
       }
       reasoningEfforts = defaults
     }
@@ -405,6 +450,11 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       cliApiKeyEnv ||
       cliBaseUrl ||
       cliApi ||
+      cliModelsCsv ||
+      cliReasoningEffortsCsv ||
+      cliNoReasoning ||
+      cliContextWindow !== undefined ||
+      cliMaxTokens !== undefined ||
       cliEnvCredentials,
   )
   const hasEnvOverride = Boolean(
@@ -415,6 +465,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       envApiKeyEnv ||
       envBaseUrl ||
       envApi ||
+      envModelsCsv ||
+      envReasoningEffortsCsv ||
       envForceCredentials,
   )
   const ephemeral = hasCliOverride || hasEnvOverride

@@ -34,6 +34,16 @@ test('NdjsonLineDecoder handles split chunks, coalesced lines, invalid JSON and 
   decoder.push(`${'x'.repeat(200)}\n`, (m) => msgs.push(m), (e) => errs.push(e))
   assert.equal(errs.length, 2)
   assert.equal(errs[1]?.code, 'LINE_TOO_LARGE')
+
+  // Malformed wire frames (missing error object on ok:false res, missing kind on event)
+  decoder.push(
+    '{"type":"res","id":"1","ok":false}\n{"type":"event","seq":1,"event":{}}\n',
+    (m) => msgs.push(m),
+    (e) => errs.push(e),
+  )
+  assert.equal(errs.length, 4)
+  assert.equal(errs[2]?.code, 'INVALID_FRAME')
+  assert.equal(errs[3]?.code, 'INVALID_FRAME')
 })
 
 test('NdjsonSocketServer + Client: 0700 dir, 0600 socket, short path, out-of-order concurrent RPCs and disconnect reject', async () => {

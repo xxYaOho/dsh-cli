@@ -303,3 +303,19 @@ test('scanWorkspaceFiles skips heavy dirs, honors maxFiles and supports AbortSig
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('DshEditor prototype contract guard & DshAutocompleteProvider setCwd', async () => {
+  const { Editor } = await import('@earendil-works/pi-tui')
+  const proto = Editor.prototype as unknown as Record<string, unknown>
+  for (const method of [
+    'isSlashMenuAllowed',
+    'isAtStartOfMessage',
+    'isInSlashCommandContext',
+    'isInSlashCommandNameContext',
+  ]) {
+    assert.equal(typeof proto[method], 'function', `Expected Editor.prototype.${method} to exist`)
+  }
+  const provider = new DshAutocompleteProvider({ cwd: '/tmp/a', skills: [{ name: 's1', description: 'desc' }] })
+  provider.setCwd('/tmp/b')
+  assert.equal(provider.cwd, '/tmp/b')
+})

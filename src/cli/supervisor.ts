@@ -160,13 +160,25 @@ async function killProcessGroup(pgid: number, sigtermGraceMs: number): Promise<v
   }
 }
 
+const TRANSIENT_SOCKET_ERRNO = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN'])
+
 async function waitForSocketAndConnect(
   socketPath: string,
   child: ChildProcess,
   signal: AbortSignal,
   logPath: string,
+  getSpawnError: () => Error | null,
 ): Promise<NdjsonSocketClient> {
   while (true) {
+    const spawnErr = getSpawnError()
+    if (spawnErr) {
+      const tail = readLogTail(logPath)
+      throw new SupervisorError(
+        'SPAWN_FAILED',
+        `Backend spawn failed: ${spawnErr.message}${tail ? `\n${tail}` : ''}`,
+        { logPath, logTail: tail, cause: spawnErr },
+      )
+    }
     if (child.exitCode !== null || child.signalCode !== null) {
       const tail = readLogTail(logPath)
       throw new SupervisorError(
@@ -195,6 +207,15 @@ async function waitForSocketAndConnect(
           throw new SupervisorError(
             'STARTUP_TIMEOUT',
             `Timed out connecting to backend socket at ${socketPath}${tail ? `\n${tail}` : ''}`,
+            { logPath, logTail: tail, cause: err },
+          )
+        }
+        const errno = (err as NodeJS.ErrnoException | undefined)?.code
+        if (errno && !TRANSIENT_SOCKET_ERRNO.has(errno)) {
+          const tail = readLogTail(logPath)
+          throw new SupervisorError(
+            'SOCKET_CONNECT_FAILED',
+            `Failed to connect to backend socket at ${socketPath} (${errno}): ${(err as Error).message}${tail ? `\n${tail}` : ''}`,
             { logPath, logTail: tail, cause: err },
           )
         }
@@ -274,6 +295,11 @@ export class DshSupervisor {
       }
     }
 
+    let spawnError: Error | null = null
+    child.once('error', (err) => {
+      spawnError = err
+    })
+
     const pid = child.pid
     if (!pid) {
       fs.rmSync(runDir, { recursive: true, force: true })
@@ -289,39 +315,40 @@ export class DshSupervisor {
 
     let client: NdjsonSocketClient | null = null
     let engine: ClientEngine | null = null
-    let cleanedUp = false
+    let cleanupPromise: Promise<void> | null = null
 
-    const cleanup = async (graceful: boolean): Promise<void> => {
-      if (cleanedUp) return
-      cleanedUp = true
-
-      if (graceful && engine && child.exitCode === null && child.signalCode === null) {
-        try {
-          await engine.shutdown()
-          await waitForExit(child, gracefulTimeoutMs)
-        } catch {
-          // Fall through to process-group kill
+    const cleanup = (graceful: boolean): Promise<void> => {
+      if (cleanupPromise) return cleanupPromise
+      cleanupPromise = (async () => {
+        if (graceful && engine && child.exitCode === null && child.signalCode === null) {
+          try {
+            await engine.shutdown()
+            await waitForExit(child, gracefulTimeoutMs)
+          } catch {
+            // Fall through to process-group kill
+          }
         }
-      }
 
-      if (client) {
-        client.close()
-      }
-
-      await killProcessGroup(pgid, sigtermGraceMs)
-
-      if (!this.options.keepLogsOnExit) {
-        try {
-          fs.rmSync(runDir, { recursive: true, force: true })
-        } catch {
-          // Best-effort cleanup
+        if (client) {
+          client.close()
         }
-      }
-      this.running = null
+
+        await killProcessGroup(pgid, sigtermGraceMs)
+
+        if (!this.options.keepLogsOnExit) {
+          try {
+            fs.rmSync(runDir, { recursive: true, force: true })
+          } catch {
+            // Best-effort cleanup
+          }
+        }
+        this.running = null
+      })()
+      return cleanupPromise
     }
 
     try {
-      client = await waitForSocketAndConnect(socketPath, child, startupSignal, logPath)
+      client = await waitForSocketAndConnect(socketPath, child, startupSignal, logPath, () => spawnError)
       engine = createSocketClientEngine(client)
 
       child.once('exit', (code, signal) => {
@@ -334,10 +361,11 @@ export class DshSupervisor {
       })
 
       const remainingMs = Math.max(1000, totalTimeoutMs - (Date.now() - startedAt))
+      let onInitAbort: (() => void) | undefined
       const initResult = await Promise.race([
         engine.init({ timeoutMs: remainingMs, routeSource: config.routeSource }),
         new Promise<never>((_resolve, reject) => {
-          const onAbort = (): void => {
+          onInitAbort = (): void => {
             const tail = readLogTail(logPath)
             reject(
               new SupervisorError(
@@ -347,10 +375,12 @@ export class DshSupervisor {
               ),
             )
           }
-          if (startupSignal.aborted) onAbort()
-          else startupSignal.addEventListener('abort', onAbort, { once: true })
+          if (startupSignal.aborted) onInitAbort()
+          else startupSignal.addEventListener('abort', onInitAbort, { once: true })
         }),
-      ])
+      ]).finally(() => {
+        if (onInitAbort) startupSignal.removeEventListener('abort', onInitAbort)
+      })
 
       const backend: RunningBackend = {
         engine,

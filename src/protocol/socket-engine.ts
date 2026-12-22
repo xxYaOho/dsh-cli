@@ -26,6 +26,12 @@ import type {
 } from './types.js'
 
 export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngine {
+  client.onProtocolError((err) => {
+    client.notifyExternalDisconnect({
+      reason: `Protocol error (${err.code}): ${err.message}`,
+    })
+  })
+
   return {
     init(params: RuntimeInitParams = {}) {
       const timeoutMs = params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs + 2000 : undefined

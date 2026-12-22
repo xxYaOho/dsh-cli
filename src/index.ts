@@ -172,11 +172,14 @@ export async function runCli(
     closingPromise = (async () => {
       removeSignalHandlers()
       try {
-        if (appRef) {
-          await appRef.dispose()
+        try {
+          if (appRef) {
+            await appRef.dispose()
+          }
+        } finally {
+          await backend.shutdown()
         }
       } finally {
-        await backend.shutdown()
         resolveDone()
       }
     })()

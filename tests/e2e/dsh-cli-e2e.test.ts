@@ -804,6 +804,7 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     })
     activeRun = runMcpOnly
     assert.ok(runMcpOnly.app && runMcpOnly.backend)
+    const latestSessionIdBeforeCrash = runMcpOnly.app.sessionId
     const beforeMcpCount = mock.requests.filter((r) => r.marker === 'E2E_MCP_TURN').length
     await runMcpOnly.app.submitPrompt('E2E_MCP_TURN mcp-only env check')
     await waitUntil(() => !runMcpOnly.app!.isRunning, 15_000, 'mcp-only turn')
@@ -830,7 +831,7 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     assert.equal(isPidAlive(stubbornPid), false, 'stubborn MCP grandchild must be reaped via -pgid')
     assert.equal(fs.existsSync(crashRunDir), false, 'temp runDir must be removed after crash exit')
 
-    // 6b: -c with existing history resumes latest; -c on fresh empty DSH_HOME falls back to new session
+    // 6b: -c with existing history resumes latest; -c on fresh empty DSH_HOME falls back to new session; -r nonexistent fails before TTY start
     const termContinue = new E2eMemoryTerminal(100, 30)
     const runContinue = await runCli(['-c', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
       cwd: outsideCwd,
@@ -844,10 +845,31 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     })
     activeRun = runContinue
     assert.ok(runContinue.app)
+    assert.equal(
+      runContinue.app.sessionId,
+      latestSessionIdBeforeCrash,
+      '-c must resume the latest existing session instead of creating a new one',
+    )
     await runContinue.app.submitPrompt('E2E_CONTINUE_TURN check')
     await waitUntil(() => !runContinue.app!.isRunning, 10_000, '-c turn')
     await runContinue.close()
     activeRun = null
+
+    // Negative -r <nonexistent> must reject before taking over TTY
+    const termBadResume = new E2eMemoryTerminal(100, 30)
+    await assert.rejects(() =>
+      runCli(['-r', 'nonexistent-session-id-9999', '--cwd', repoDir, '--dsh-bin', DSH_BIN], {
+        cwd: outsideCwd,
+        homedir: tmp,
+        terminal: termBadResume,
+        attachProcessHandlers: false,
+        env: cleanChildEnv({
+          DSH_HOME: dshHome,
+          DSH_CLI_CONFIG_DIR: configDir,
+        }),
+      }),
+    )
+    assert.equal(termBadResume.started, false, 'failed -r must not enter TTY raw mode')
 
     // Fresh empty DSH_HOME for -c empty fallback
     const emptyHome = path.join(tmp, 'empty-dsh-home')

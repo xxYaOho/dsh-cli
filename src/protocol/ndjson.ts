@@ -26,6 +26,35 @@ export function encodeWireMessage(message: WireMessage): string {
   return `${JSON.stringify(message)}\n`
 }
 
+function validateWireMessage(parsed: unknown): parsed is WireMessage {
+  if (!parsed || typeof parsed !== 'object') return false
+  const obj = parsed as Record<string, unknown>
+  if (obj.type === 'req') {
+    return typeof obj.id === 'string' && typeof obj.method === 'string'
+  }
+  if (obj.type === 'res') {
+    if (typeof obj.id !== 'string' || typeof obj.ok !== 'boolean') return false
+    if (obj.ok) return true
+    const err = obj.error
+    return (
+      Boolean(err) &&
+      typeof err === 'object' &&
+      typeof (err as Record<string, unknown>).code === 'string' &&
+      typeof (err as Record<string, unknown>).message === 'string'
+    )
+  }
+  if (obj.type === 'event') {
+    const ev = obj.event
+    return (
+      typeof obj.seq === 'number' &&
+      Boolean(ev) &&
+      typeof ev === 'object' &&
+      typeof (ev as Record<string, unknown>).kind === 'string'
+    )
+  }
+  return false
+}
+
 export class NdjsonLineDecoder {
   private readonly maxLineBytes: number
   private buffer: Buffer = Buffer.alloc(0)
@@ -49,8 +78,8 @@ export class NdjsonLineDecoder {
         const trimmed = lineBuf.toString('utf8').trim()
         if (trimmed.length > 0) {
           try {
-            const parsed = JSON.parse(trimmed) as WireMessage
-            if (!parsed || typeof parsed !== 'object' || typeof parsed.type !== 'string') {
+            const parsed: unknown = JSON.parse(trimmed)
+            if (!validateWireMessage(parsed)) {
               onError(new ProtocolError('INVALID_FRAME', 'Malformed NDJSON frame object'))
             } else {
               onMessage(parsed)
@@ -449,7 +478,15 @@ export class NdjsonSocketClient {
     }
     if (msg.type === 'res') {
       const pending = this.pending.get(msg.id)
-      if (!pending) return
+      if (!pending) {
+        if (!msg.ok && msg.id === '') {
+          const protoErr = new ProtocolError(msg.error.code, msg.error.message)
+          for (const listener of this.errorListeners) {
+            listener(protoErr)
+          }
+        }
+        return
+      }
       this.pending.delete(msg.id)
       if (msg.ok) {
         pending.resolve(msg.result)

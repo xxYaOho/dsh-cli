@@ -743,3 +743,18 @@ test('Disconnect: pending card closed, focus and idle restored, error and log pa
     await h.close()
   }
 })
+
+test('Benign RPC error containing "closed" does not trigger permanent disconnect', async () => {
+  const h = await createHarness({ cols: 80, rows: 24 })
+  try {
+    h.engine.getMcpStatus = async () => {
+      throw new Error('MCP transport stream closed remotely')
+    }
+    await h.app.submitPrompt('/mcp')
+    const text = transcriptPlain(h.app, 200)
+    assert.ok(text.includes('操作失败: MCP transport stream closed remotely'))
+    assert.ok(!text.includes('后端连接已断开'), 'domain error containing "closed" must not disconnect session')
+  } finally {
+    await h.close()
+  }
+})

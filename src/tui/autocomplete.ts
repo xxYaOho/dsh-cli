@@ -44,8 +44,6 @@ interface SelectableItemLike {
 interface EditorInternals {
   state: { lines: string[]; cursorLine: number; cursorCol: number }
   autocompleteList?: { getSelectedItem(): SelectableItemLike | null }
-  autocompletePrefix: string
-  renderedVisibleLineCount: number
   renderedAutocompleteHeight: number
   applySelectedCompletion(): boolean
   cancelAutocomplete(): void
@@ -87,10 +85,11 @@ export async function scanWorkspaceFiles(
 
 export class DshAutocompleteProvider implements AutocompleteProvider {
   readonly triggerCharacters = ['@']
-  readonly cwd: string
+  cwd: string
   readonly maxFiles: number
   readonly maxSuggestions: number
   readonly cacheTtlMs: number
+  private readonly hasPresetFiles: boolean
   private skills: SkillSuggestionSource[] = []
   private fileIndex: string[] | null
   private fileIndexLoadedAt = 0
@@ -101,9 +100,20 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
     this.maxFiles = Math.max(1, options.maxFiles ?? 5_000)
     this.maxSuggestions = Math.max(1, options.maxSuggestions ?? 8)
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 15_000)
+    this.hasPresetFiles = options.presetFiles !== undefined
     this.fileIndex = options.presetFiles ? [...options.presetFiles] : null
     this.fileIndexLoadedAt = options.presetFiles ? Date.now() : 0
     this.setSkills(options.skills)
+  }
+
+  setCwd(cwd: string): void {
+    if (!cwd || cwd === this.cwd) return
+    this.cwd = cwd
+    if (!this.hasPresetFiles) {
+      this.fileIndex = null
+      this.fileIndexLoadedAt = 0
+      this.scanPromise = null
+    }
   }
 
   setSkills(skills: Iterable<string | SkillSuggestionSource>): void {
@@ -139,7 +149,11 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
   }
 
   private async getFiles(signal: AbortSignal): Promise<string[]> {
-    if (this.fileIndex) return this.fileIndex
+    if (this.fileIndex) {
+      if (this.hasPresetFiles || this.cacheTtlMs === 0 || Date.now() - this.fileIndexLoadedAt <= this.cacheTtlMs) {
+        return this.fileIndex
+      }
+    }
     return this.refreshFiles(signal)
   }
 
