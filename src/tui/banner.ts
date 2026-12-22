@@ -6,34 +6,30 @@ export type PixelCell = string | number | null
 export type LogoPixelMatrix = readonly (readonly PixelCell[])[]
 
 const LOGO_PALETTE: Readonly<Record<string, string>> = {
-  '1': '#1a5cff',
-  '2': '#1a5bff',
-  '3': '#336eff',
-  '4': '#336dff',
-  '5': '#80a4ff',
-  '6': '#b3c8ff',
+  '1': '#1756d3',
+  '2': '#3377ff',
+  '3': '#80aaff',
+  '4': '#b3ccff',
 }
 
 /**
- * 14x14 pixel logo sourced from Sketch (`dsh-cli-logo/Page 1/01444E5D-CE61-453A-ADD8-7F26EDB925E0`).
- * Even height 14 renders as 7 half-block terminal rows x 14 columns.
+ * 16x12 pixel logo sourced from Sketch (`dsh-cli-logo/Page 1/4460F4F3-16AB-4BBB-80C4-5216F0E26235`, LOGO-v2).
+ * Even height 12 renders as 6 half-block terminal rows x 16 columns.
  * Cell values: number = ANSI 256 index, '#rrggbb' = hex truecolor, null = transparent.
  */
 const DEFAULT_LOGO_ROWS: readonly string[] = [
-  '.66...........',
-  '53355.........',
-  '444445........',
-  '.333333.......',
-  '..24444..6655.',
-  '..133331533335',
-  '...2244544442.',
-  '.....3333311..',
-  '....544422....',
-  '...53331......',
-  '...5442.......',
-  '..53311.......',
-  '..544222......',
-  '..533311......',
+  '.4..............',
+  '42333...........',
+  '1222233.........',
+  '.1222223.433....',
+  '..112222122233.3',
+  '....12212222221.',
+  '.....122222111..',
+  '....2222111.....',
+  '....2221........',
+  '...22221........',
+  '...222221.......',
+  '...222221.......',
 ]
 
 export const DEFAULT_LOGO_MATRIX: LogoPixelMatrix = DEFAULT_LOGO_ROWS.map((row) =>

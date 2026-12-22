@@ -88,13 +88,13 @@ test('parseUserInput extracts multiple inline skills and normalizes @files while
 
 test('BannerHeader renders even-height half-block logo and respects width invariant at all widths', () => {
   const halfBlocks = renderLogoHalfBlocks(DEFAULT_LOGO_MATRIX)
-  assert.equal(halfBlocks.length, 7)
+  assert.equal(halfBlocks.length, 6)
   assert.ok(halfBlocks.some((l) => l.includes('▀') || l.includes('▄') || l.includes('█')))
   assert.ok(halfBlocks.join('').includes('38;2;'), 'pixel logo uses truecolor foreground ANSI')
   assert.ok(halfBlocks.join('').includes('48;2;'), 'dual-color half-block cells use truecolor background ANSI')
 
   const banner = new BannerHeader({ version: '0.1.0', status: baseStatus, init: baseInit, homeDir: '/Users/tester' })
-  assert.equal(banner.render(80).length, 7, 'default 14x14 logo produces 7 half-block rows')
+  assert.equal(banner.render(80).length, 6, 'default 16x12 logo produces 6 half-block rows')
   const wideText = banner.render(100).map(stripAnsi).join('\n')
   assert.ok(wideText.includes('dsh-cli'))
   assert.ok(wideText.includes('0.1.0'))

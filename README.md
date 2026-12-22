@@ -113,7 +113,7 @@ TEATIN_KEY="sk-..." dst \
 
 ## 自定义启动标题头像素 Logo
 
-顶部 `BannerHeader` 采用纯数据驱动的偶数高度像素矩阵渲染（利用 Unicode 半块字符 `▀` / `▄` / `█` 与 Truecolor 十六进制色值，偶数高度 `2N` 对应 `N` 行终端高度；当前内置为 14 行 × 14 列像素，对应 7 行终端高度）。
+顶部 `BannerHeader` 采用纯数据驱动的偶数高度像素矩阵渲染（利用 Unicode 半块字符 `▀` / `▄` / `█` 与 Truecolor 十六进制色值，偶数高度 `2N` 对应 `N` 行终端高度；当前内置为 12 行 × 16 列像素，对应 6 行终端高度）。
 
 如需替换为自定义像素 Logo，直接编辑 `src/tui/banner.ts` 中的 `DEFAULT_LOGO_MATRIX` 常量即可，无需改动布局代码。
 
