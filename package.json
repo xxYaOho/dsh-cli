@@ -1,0 +1,32 @@
+{
+  "name": "dsh-cli",
+  "version": "0.1.0",
+  "description": "Minimalist inline terminal client for DeepSeek Harness",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": "^24.22.3 || >=26.13.1"
+  },
+  "bin": {
+    "dst": "./bin/dst.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.test.json --noEmit",
+    "check:boundaries": "node scripts/check-boundaries.mjs",
+    "test:protocol": "node --test tests/protocol/*.test.ts",
+    "test:cli": "node --test tests/cli/*.test.ts",
+    "test:tui": "node --test tests/tui/*.test.ts",
+    "test:smoke": "node --test tests/smoke/*.test.ts",
+    "test:e2e": "node --test tests/e2e/*.test.ts",
+    "check": "pnpm run build && pnpm run typecheck && pnpm run check:boundaries && pnpm run test:protocol && pnpm run test:cli && pnpm run test:tui"
+  },
+  "dependencies": {
+    "@earendil-works/pi-tui": "1.10.0"
+  },
+  "devDependencies": {
+    "@types/node": "26.6.12",
+    "@xterm/headless": "6.0.0",
+    "typescript": "7.1.2"
+  }
+}

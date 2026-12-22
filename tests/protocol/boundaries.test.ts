@@ -1,0 +1,61 @@
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+
+const SCRIPT = path.resolve(import.meta.dirname, '../../scripts/check-boundaries.mjs')
+
+function makeFixture(files: Record<string, string>): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-boundary-'))
+  for (const [rel, content] of Object.entries(files)) {
+    const abs = path.join(dir, rel)
+    fs.mkdirSync(path.dirname(abs), { recursive: true })
+    fs.writeFileSync(abs, content, 'utf8')
+  }
+  return dir
+}
+
+test('passes on clean workspace with bridge isolated', () => {
+  const dir = makeFixture({
+    'package.json': JSON.stringify({ name: 'ok', dependencies: { '@earendil-works/pi-tui': '1.10.0' } }),
+    'src/protocol/types.ts': 'export type X = string\n',
+    'src/tui/app.ts': "import type { X } from '../protocol/types.js'\nexport const y: X = 'ok'\n",
+    'src/bridge/index.ts': "import { x } from '@deepseek-ai/cordis'\nexport { x }\n",
+  })
+  try {
+    const out = execFileSync(process.execPath, [SCRIPT, dir], { encoding: 'utf8' })
+    assert.match(out, /check-boundaries: OK/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('blocks static import, dynamic import, require of @deepseek-ai/* and direct bridge imports', () => {
+  const dir = makeFixture({
+    'package.json': JSON.stringify({ name: 'bad', dependencies: { '@deepseek-ai/dsh': '0.3.0' } }),
+    'src/cli/args.ts': "import { foo } from '@deepseek-ai/dsh-agent'\nexport { foo }\n",
+    'src/tui/app.ts': "export async function load() { return import('@deepseek-ai/dsh-llm') }\n",
+    'src/protocol/ndjson.ts': "export const b = require('../bridge/index.js')\n",
+    'src/index.ts': "import { x } from './bridge/session-adapter.js'\nexport { x }\n",
+  })
+  try {
+    let failed = false
+    let stderr = ''
+    try {
+      execFileSync(process.execPath, [SCRIPT, dir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      failed = true
+      stderr = String((err as { stderr?: string }).stderr ?? '')
+    }
+    assert.equal(failed, true)
+    assert.match(stderr, /package\.json/)
+    assert.match(stderr, /src\/cli\/args\.ts/)
+    assert.match(stderr, /src\/tui\/app\.ts/)
+    assert.match(stderr, /src\/protocol\/ndjson\.ts/)
+    assert.match(stderr, /src\/index\.ts/)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
