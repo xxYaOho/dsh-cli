@@ -6,6 +6,8 @@ import path from 'node:path'
 import test from 'node:test'
 
 const SCRIPT = path.resolve(import.meta.dirname, '../../scripts/check-boundaries.mjs')
+const CHANGELOG_SCRIPT = path.resolve(import.meta.dirname, '../../scripts/check-changelog.mjs')
+const INTEGRATION_SCRIPT = path.resolve(import.meta.dirname, '../../scripts/check-integration.mjs')
 
 function makeFixture(files: Record<string, string>): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-boundary-'))
@@ -58,4 +60,56 @@ test('blocks static import, dynamic import, require of @deepseek-ai/* and direct
   } finally {
     fs.rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('check-changelog passes on valid Unreleased changelog and rejects missing/empty/emoji fixtures', () => {
+  const dir = makeFixture({
+    'ok.md': '# Changelog\n\n## [Unreleased]\n\n### Added\n\n- 支持 `/mode` 预设切换\n',
+    'missing.md': '# Changelog\n\n## [0.1.0]\n\n- 初始版本\n',
+    'empty.md': '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- 初始版本\n',
+    'emoji.md': '# Changelog\n\n## [Unreleased]\n\n- 新增功能 🚀\n',
+  })
+  try {
+    const okOut = execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, 'ok.md')], { encoding: 'utf8' })
+    assert.match(okOut, /check-changelog: OK/)
+
+    for (const [name, pattern] of [
+      ['missing.md', /Missing required "## \[Unreleased\]"/],
+      ['empty.md', /must contain at least one "- " entry/],
+      ['emoji.md', /contains Emoji/],
+    ] as const) {
+      let failed = false
+      let stderr = ''
+      try {
+        execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, name)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch (err) {
+        failed = true
+        stderr = String((err as { stderr?: string }).stderr ?? '')
+      }
+      assert.equal(failed, true, `${name} should fail check-changelog`)
+      assert.match(stderr, pattern)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('check-integration fails loud when dsh binary is unavailable', () => {
+  let failed = false
+  let stderr = ''
+  try {
+    execFileSync(process.execPath, [INTEGRATION_SCRIPT, '--probe-only'], {
+      encoding: 'utf8',
+      env: { ...process.env, DSH_CLI_DSH_BIN: '/nonexistent/path/to/dsh-missing' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    })
+  } catch (err) {
+    failed = true
+    stderr = String((err as { stderr?: string }).stderr ?? '')
+  }
+  assert.equal(failed, true)
+  assert.match(stderr, /unavailable/)
 })

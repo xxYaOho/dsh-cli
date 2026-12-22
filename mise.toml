@@ -1,0 +1,16 @@
+[tools]
+node = "26"
+pnpm = "11"
+
+[tasks."check:static"]
+description = "Run diff hygiene, build, strict typecheck, boundary gate, and changelog check"
+run = "git diff --check && pnpm run check:static"
+
+[tasks.check]
+description = "Run all static checks and default unit/ANSI test suites"
+depends = ["check:static"]
+run = "pnpm run test:protocol && pnpm run test:cli && pnpm run test:tui"
+
+[tasks."check:integration"]
+description = "Fail-loud real dsh Bridge smoke and full production E2E verification"
+run = "pnpm run check:integration"
