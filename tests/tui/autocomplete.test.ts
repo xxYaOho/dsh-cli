@@ -1,0 +1,305 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {
+  stripTerminalSequences,
+  TuiMainScreen,
+  visibleWidth,
+} from '@earendil-works/pi-tui'
+import {
+  DshAutocompleteProvider,
+  DshEditor,
+  scanWorkspaceFiles,
+} from '../../dist/tui/autocomplete.js'
+import { parseUserInput } from '../../dist/tui/input-parser.js'
+import { editorTheme } from '../../dist/tui/theme.js'
+// @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
+import { MemoryTerminal } from './memory-terminal.ts'
+
+const FILES = [
+  'src/index.ts',
+  'src/app.ts',
+  'src/components/editor.ts',
+  'docs/readme.md',
+  'package.json',
+]
+
+const SKILLS = [
+  { name: 'go-spec', description: 'Spec planning' },
+  { name: 'grill-me', description: 'Stress-test' },
+  { name: 'plan-thing', description: 'Custom plan skill' },
+]
+
+function createHarness() {
+  const mt = new MemoryTerminal(80, 30)
+  const tui = new TuiMainScreen(mt)
+  const ed = new DshEditor(tui, editorTheme, { paddingX: 1 })
+  const provider = new DshAutocompleteProvider({
+    cwd: '/nonexistent-not-scanned',
+    skills: SKILLS,
+    presetFiles: FILES,
+  })
+  ed.setAutocompleteProvider(provider)
+  tui.addChild(ed)
+  tui.setFocus(ed)
+  tui.start()
+  const submitted: string[] = []
+  ed.onSubmit = (text) => submitted.push(text)
+  const cleanup = () => {
+    ed.closeAutocomplete()
+    tui.stop()
+  }
+  return { mt, tui, ed, provider, submitted, cleanup }
+}
+
+function typeText(ed: DshEditor, text: string): void {
+  for (const ch of text) ed.handleInput(ch)
+}
+
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+function renderedPlain(ed: DshEditor, width = 80): string[] {
+  return ed.render(width).map((l) => stripTerminalSequences(l))
+}
+
+test('1. line-start [cmd] triggers on /, prioritizes cmd, and Enter submits immediately', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '/plan')
+    await wait(30)
+    assert.equal(h.ed.isShowingAutocomplete(), true)
+    const plain = renderedPlain(h.ed)
+    assert.ok(plain.some((l) => l.includes('[cmd] /plan')), plain.join('|'))
+    // Skill named plan-thing is also listed but cmd comes first
+    const suggestions = await h.provider.getSuggestions(h.ed.getLines(), 0, h.ed.getCursor().col, {
+      signal: new AbortController().signal,
+    })
+    assert.ok(suggestions)
+    assert.ok(suggestions.items[0]?.label.startsWith('[cmd] '))
+
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.deepEqual(h.submitted, ['/plan'])
+    assert.equal(h.ed.getText(), '')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('2. inline [skill] Enter inserts only without submitting, then submits full prompt', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '请用 /go')
+    await wait(30)
+    assert.equal(h.ed.isShowingAutocomplete(), true)
+    assert.ok(renderedPlain(h.ed).some((l) => l.includes('[skill] /go-spec')))
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.equal(h.ed.getText(), '请用 /go-spec ')
+    assert.equal(h.submitted.length, 0)
+
+    typeText(h.ed, '帮我拆需求')
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.deepEqual(h.submitted, ['请用 /go-spec 帮我拆需求'])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('3. multiple skills across lines complete and parse into multi-skill prompt', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '/grill')
+    await wait(30)
+    h.ed.handleInput('\r')
+    await wait(20)
+    h.ed.handleInput('\x1b[13;2u')
+    typeText(h.ed, '/go')
+    await wait(30)
+    h.ed.handleInput('\t')
+    await wait(20)
+    typeText(h.ed, '完成任务')
+    const raw = h.ed.getText()
+    assert.ok(raw.split('\n').length >= 2)
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.equal(h.submitted.length, 1)
+    const parsed = parseUserInput(h.submitted[0] ?? '', ['grill-me', 'go-spec'])
+    assert.equal(parsed.kind, 'prompt')
+    if (parsed.kind === 'prompt') {
+      assert.deepEqual(parsed.skills, ['grill-me', 'go-spec'])
+    }
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('4. @files async fuzzy completion works via Enter and Tab and inserts relative path', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '请看 @src/ed')
+    await wait(50)
+    assert.equal(h.ed.isShowingAutocomplete(), true)
+    assert.ok(renderedPlain(h.ed).some((l) => l.includes('[file] src/components/editor.ts')))
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.equal(h.ed.getText(), '请看 @src/components/editor.ts ')
+    assert.equal(h.submitted.length, 0)
+
+    h.ed.setText('')
+    typeText(h.ed, '@pkg')
+    await wait(50)
+    h.ed.handleInput('\t')
+    await wait(20)
+    assert.equal(h.ed.getText(), '@package.json ')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('5. Unix paths never keep autocomplete open or falsely complete', async () => {
+  const h = createHarness()
+  try {
+    for (const p of ['src/a/b', '/Users/teatao/Projects', 'src/a/b/c', '看 /Users/x/y/z 路径', 'foo/bar/baz']) {
+      h.ed.setText('')
+      h.ed.closeAutocomplete()
+      typeText(h.ed, p)
+      await wait(40)
+      assert.equal(h.ed.isShowingAutocomplete(), false, `path falsely completed: ${p}`)
+    }
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('6. emails do not trigger @ completion', async () => {
+  const h = createHarness()
+  try {
+    for (const s of ['a@b.com', '联系 foo@example.org 或 bar@baz']) {
+      h.ed.setText('')
+      typeText(h.ed, s)
+      await wait(40)
+      assert.equal(h.ed.isShowingAutocomplete(), false, `email falsely completed: ${s}`)
+    }
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('7. menu arrow selection, Tab insert, Esc closes menu only, no-match auto-closes', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '/')
+    await wait(30)
+    assert.equal(h.ed.isShowingAutocomplete(), true)
+    h.ed.handleInput('\x1b[B')
+    h.ed.handleInput('\t')
+    await wait(20)
+    assert.equal(h.ed.isShowingAutocomplete(), false)
+    assert.ok(h.ed.getText().startsWith('/'))
+    assert.equal(h.submitted.length, 0)
+
+    typeText(h.ed, 're')
+    await wait(30)
+    h.ed.handleInput('\x1b')
+    await wait(10)
+    assert.equal(h.ed.isShowingAutocomplete(), false)
+    assert.ok(h.ed.getText().length > 0)
+    assert.equal(h.submitted.length, 0)
+
+    h.ed.setText('')
+    typeText(h.ed, '/zzzznotfound')
+    await wait(40)
+    assert.equal(h.ed.isShowingAutocomplete(), false)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('large bracketed paste stores marker and expands full content on submit', async () => {
+  const h = createHarness()
+  try {
+    const big = Array.from({ length: 28 }, (_, i) => `第 ${i + 1} 行内容`).join('\n')
+    h.ed.handleInput(`\x1b[200~${big}\x1b[201~`)
+    assert.ok(h.ed.getText().includes('[paste #'))
+    assert.equal(h.ed.getExpandedText(), big)
+    h.ed.handleInput('\r')
+    await wait(20)
+    assert.deepEqual(h.submitted, [big])
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('CJK grapheme cursor steps and pure CJK wrapping never exceed width', () => {
+  const h = createHarness()
+  try {
+    h.ed.setText('中a👋🏽文e')
+    h.ed.handleInput('\x01')
+    const cols: number[] = []
+    for (let i = 0; i < 7; i++) {
+      cols.push(h.ed.getCursor().col)
+      h.ed.handleInput('\x1b[C')
+    }
+    assert.deepEqual(cols, [0, 1, 2, 6, 7, 8, 8])
+
+    h.ed.setText('这是一段没有任何空格的中文长句用来验证汉字折行不会超出终端给定宽度')
+    for (const w of [20, 33, 60]) {
+      const lines = h.ed.render(w)
+      for (const l of lines) assert.ok(visibleWidth(l) <= w, `overflow ${visibleWidth(l)} > ${w}`)
+    }
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('DshEditor external render limits cap editor rows and autocomplete rows', () => {
+  const h = createHarness()
+  try {
+    h.ed.setRenderLimits({ maxEditorRows: 4, maxAutocompleteRows: 2 })
+    h.ed.setText('1\n2\n3\n4\n5\n6\n7\n8')
+    const plain = renderedPlain(h.ed, 40)
+    assert.ok(plain.length <= 4, `expected <=4 editor rows, got ${plain.length}`)
+    for (const l of h.ed.render(40)) assert.ok(visibleWidth(l) <= 40)
+
+    h.ed.setRenderLimits({ maxEditorRows: 1, maxAutocompleteRows: 0 })
+    assert.equal(h.ed.render(40).length, 1)
+    h.ed.setRenderLimits({ maxEditorRows: 0, maxAutocompleteRows: 0 })
+    assert.equal(h.ed.render(40).length, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('scanWorkspaceFiles skips heavy dirs, honors maxFiles and supports AbortSignal', async () => {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-scan-'))
+  try {
+    mkdirSync(path.join(dir, 'src'), { recursive: true })
+    mkdirSync(path.join(dir, 'node_modules/pkg'), { recursive: true })
+    mkdirSync(path.join(dir, '.git'), { recursive: true })
+    mkdirSync(path.join(dir, '.tmp/x'), { recursive: true })
+    mkdirSync(path.join(dir, 'dist'), { recursive: true })
+    writeFileSync(path.join(dir, 'src/a.ts'), 'a')
+    writeFileSync(path.join(dir, 'src/b.ts'), 'b')
+    writeFileSync(path.join(dir, 'node_modules/pkg/i.js'), 'x')
+    writeFileSync(path.join(dir, '.git/HEAD'), 'x')
+    writeFileSync(path.join(dir, '.tmp/x/t.txt'), 'x')
+    writeFileSync(path.join(dir, 'dist/bundle.js'), 'x')
+
+    const files = await scanWorkspaceFiles(dir, { maxFiles: 100 })
+    assert.deepEqual(files, ['src/a.ts', 'src/b.ts'])
+
+    const capped = await scanWorkspaceFiles(dir, { maxFiles: 1 })
+    assert.equal(capped.length, 1)
+
+    const ac = new AbortController()
+    ac.abort()
+    const aborted = await scanWorkspaceFiles(dir, { maxFiles: 100, signal: ac.signal })
+    assert.deepEqual(aborted, [])
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
