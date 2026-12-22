@@ -32,6 +32,7 @@ export interface DshAutocompleteProviderOptions {
 export interface DshEditorRenderLimits {
   maxEditorRows: number
   maxAutocompleteRows: number
+  maxTotalRows: number
 }
 
 interface SelectableItemLike {
@@ -251,11 +252,13 @@ export type DshEditorOptions = EditorOptions
 export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
+  private maxTotalRows: number
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
+    this.maxTotalRows = 13
   }
 
   private get internals(): EditorInternals {
@@ -270,6 +273,9 @@ export class DshEditor extends Editor {
       this.maxAutocompleteRows = Math.max(0, Math.floor(limits.maxAutocompleteRows))
       this.setAutocompleteMaxVisible(Math.max(1, this.maxAutocompleteRows))
     }
+    if (limits.maxTotalRows !== undefined) {
+      this.maxTotalRows = Math.max(0, Math.floor(limits.maxTotalRows))
+    }
   }
 
   setMaxEditorRows(rows: number): void {
@@ -281,7 +287,11 @@ export class DshEditor extends Editor {
   }
 
   getRenderLimits(): DshEditorRenderLimits {
-    return { maxEditorRows: this.maxEditorRows, maxAutocompleteRows: this.maxAutocompleteRows }
+    return {
+      maxEditorRows: this.maxEditorRows,
+      maxAutocompleteRows: this.maxAutocompleteRows,
+      maxTotalRows: this.maxTotalRows,
+    }
   }
 
   closeAutocomplete(): void {
@@ -299,7 +309,7 @@ export class DshEditor extends Editor {
 
   override render(width: number): string[] {
     const w = Math.max(1, Math.floor(width))
-    if (this.maxEditorRows <= 0) return []
+    if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
 
     const all = [...super.render(width)]
     const autoCount = this.isShowingAutocomplete()
@@ -307,19 +317,20 @@ export class DshEditor extends Editor {
       : 0
     const body = autoCount > 0 ? all.slice(0, all.length - autoCount) : all
     const autoLines = autoCount > 0 ? all.slice(all.length - autoCount) : []
+    const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
 
     let bodyOut: string[]
-    if (body.length <= this.maxEditorRows) {
+    if (body.length <= bodyLimit) {
       bodyOut = body
-    } else if (this.maxEditorRows === 1) {
+    } else if (bodyLimit === 1) {
       bodyOut = body[0] !== undefined ? [body[0]] : []
-    } else if (this.maxEditorRows === 2) {
+    } else if (bodyLimit === 2) {
       bodyOut = body.length >= 2 ? [body[0] ?? '', body[body.length - 1] ?? ''] : body
     } else {
       const top = body[0] ?? ''
       const bottom = body[body.length - 1] ?? ''
       const inner = body.slice(1, -1)
-      const budgetInner = Math.max(0, this.maxEditorRows - 2)
+      const budgetInner = Math.max(0, bodyLimit - 2)
       let cursorIdx = inner.findIndex((l) => l.includes(CURSOR_MARKER))
       if (cursorIdx === -1) cursorIdx = inner.length - 1
       const maxStart = Math.max(0, inner.length - budgetInner)
@@ -327,9 +338,10 @@ export class DshEditor extends Editor {
       bodyOut = [top, ...inner.slice(start, start + budgetInner), bottom]
     }
 
-    const result = [...bodyOut]
-    if (this.maxAutocompleteRows > 0 && autoLines.length > 0) {
-      result.push(...autoLines.slice(0, this.maxAutocompleteRows))
+    const result = bodyOut.slice(0, this.maxTotalRows)
+    const autoAllowed = Math.max(0, Math.min(this.maxAutocompleteRows, this.maxTotalRows - result.length))
+    if (autoAllowed > 0 && autoLines.length > 0) {
+      result.push(...autoLines.slice(0, autoAllowed))
     }
     return result.map((l) => truncateToWidth(l, w, ''))
   }
