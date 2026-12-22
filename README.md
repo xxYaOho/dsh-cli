@@ -1,80 +1,111 @@
 # dsh-cli (`dst`)
 
-面向 DeepSeek Harness（`dsh`）的极简终端交互客户端，基于 TypeScript、`@earendil-works/pi-tui`（Inline `TuiMainScreen`）与 Unix Domain Socket 轻量 Cordis Bridge 构建。
+简体中文 | [English](./README.en.md)
 
-## 运行环境要求
+面向 [DeepSeek Harness (`dsh`)](https://github.com/deepseek-ai/deepseek-harness) 的极简、无闪烁终端交互客户端。
+
+## 特性
+
+- **原生滚动与零闪烁渲染**：基于 `@earendil-works/pi-tui` Inline 模式与 DEC Mode 2026 同步输出，保留终端（如 Ghostty）原生滚动回看与框选复制。
+- **克制的底部固定交互**：顶部显示自适应标题头，底部固定输入区与单行状态栏；支持行内多技能调用（`/skill-a /skill-b`）、零 `fd` 依赖 `@files` 模糊补全与左下角选择浮层。
+- **复用 DSH 原生能力**：支持 `standard` / `chat` / `ptc` / `minimal` 预设模式、按需 `/plan` 规划模式、`/worktree`、`/compact`、审批与交互问卷，以及 `-c` / `-r` 会话续接。
+- **零污染单次路由与项目级 MCP**：CLI 参数与环境变量覆写均不改写 `~/.dsh`；自动加载项目根目录 `.dsh/mcp.json` 或 `.mcp.json`，密钥通过 `${credential:VAR}` 零明文传递。
+- **干净的进程组回收**：后台 `dsh` 运行在独立 POSIX 进程组中，正常退出或异常崩溃时统一回收 `dsh` 及同组 stdio MCP 子进程与临时文件。
+
+## 快速开始
+
+### 前置要求
 
 - Node.js `^24.22.3 || >=26.13.1`
 - `pnpm >= 10`
-- 已全局安装 `@deepseek-ai/dsh`（基线版本 `0.3.0-rc.*`）
-- macOS 与支持 DEC Mode 2026 同步输出的现代终端（推荐 Ghostty）
+- 已全局安装 `@deepseek-ai/dsh`（基线测试版本 `0.3.0-rc.*`）
+- 支持 Truecolor 与 DEC Mode 2026 的现代终端（推荐 Ghostty）
 
-## 构建与全局安装
+### 安装与运行
 
 ```bash
+git clone git@github.com:xxYaOho/dsh-cli.git
+cd dsh-cli
 pnpm install
 pnpm build
-pnpm link --global   # 将 `dst` 注册到 PATH
+
+# 将 dst 暴露到 PATH（二选一）
+pnpm link --global
+# 或软链到已在 PATH 中的目录：
+ln -sf "$(pwd)/bin/dst.js" ~/.local/bin/dst
 ```
 
-验证安装（不会拉起后台 `dsh`）：
+验证安装并在任意项目目录启动：
 
 ```bash
 dst --version
 dst --help
+dst
 ```
 
-## CLI 参数与环境变量
+## 常用交互
 
-配置优先级（由高到低）：
+### 快捷键与行内语法
 
-`CLI 参数 > DSH_CLI_* 环境变量 > 项目目录 .dsh-cli.json > ~/.config/dsh-cli/prefs.json > DSH 默认模型（agentDefaultModel）`
+- **`Shift+Tab`**：在常用三档权限间快速循环（`read-only` → `workspace-write` → `auto`）
+- **`Shift+Enter`**：输入框内换行
+- **`Esc` / `Ctrl+C`**：模型运行中仅取消当前轮次；空闲态 1.5 秒内双击 `Ctrl+C` 优雅退出
+- **`/skill-a /skill-b 任务说明`**：在同一条提示词任意位置调用多个 DSH 技能
+- **`@path/to/file`**：触发工作区相对路径模糊补全（自动忽略 Unix 路径与邮箱）
 
-凡由单次 CLI 参数或 `DSH_CLI_*` 环境变量传入的覆写均标记为 `ephemeral`，不会回写用户偏好文件，也不修改 `~/.dsh`。
+### 内置斜杠命令
+
+| 命令 | 说明 |
+| --- | --- |
+| `/models` | 切换 provider 与模型（按目标模型能力自动校验或回退 effort） |
+| `/effort` | 切换当前模型支持的推理档位 |
+| `/mode` | 切换 DSH 预设模式（`standard` / `chat` / `ptc` / `minimal`，切换将创建新会话） |
+| `/plan` | 开启或关闭 Plan 规划模式（仅 `standard` / `ptc` 支持，开启时底栏紫色高亮） |
+| `/permission` | 切换权限预设（`read-only` / `workspace-write` / `auto` / `danger-full-access`） |
+| `/worktree` | 查看、创建、进入或退出 git worktree |
+| `/new` / `/clear` | 创建新会话（`/new` 保留历史滚动，`/clear` 清屏并重绘标题头） |
+| `/resume` | 选择并恢复历史会话 |
+| `/compact` | 触发 DSH 原生上下文压缩（仅空闲态） |
+| `/status`（`/context`） | 查看当前模型、模式、上下文用量与能力状态 |
+| `/mcp` | 查看 MCP 状态，或执行 `/mcp restart <name>` 重启服务 |
+
+## CLI 参数与自定义路由
+
+配置优先级由高到低：
+
+`CLI 参数 > DSH_CLI_* 环境变量 > .dsh-cli.json > ~/.config/dsh-cli/prefs.json > DSH 默认配置`
+
+单次通过 CLI 或 `DSH_CLI_*` 传入的覆写均为临时生效，不会回写用户偏好文件。完整参数见 `dst --help`，常用选项如下：
 
 | 参数 | 环境变量 | 说明 |
 | --- | --- | --- |
-| `--provider <id>` | `DSH_CLI_PROVIDER` | 本次运行使用的 provider ID |
-| `-m, --model <id>` | `DSH_CLI_MODEL` | 本次运行使用的模型 ID |
-| `-e, --effort <level>` | `DSH_CLI_EFFORT` | 本次运行使用的推理强度 |
-| `--api-key-env <NAME>` | `DSH_CLI_API_KEY_ENV` | 存放 API Key 的环境变量名（零明文落盘） |
-| `--base-url <url>` | `DSH_CLI_BASE_URL` | 自定义 `pi-ai` 路由的上游地址 |
-| `--api <protocol>` | `DSH_CLI_API` | 协议类型（默认 `openai-completions`） |
-| `--models <csv>` | `DSH_CLI_MODELS` | 自定义路由下额外注册的模型 ID 列表 |
-| `--reasoning-efforts <csv>` | `DSH_CLI_REASONING_EFFORTS` | 自定义路由声明支持的 `pi-ai` 档位（`off,minimal,low,medium,high,xhigh,max`） |
-| `--no-reasoning` | — | 在自定义路由上关闭推理档位（`reasoningEfforts: false`） |
-| `--env-credentials` | `DSH_CLI_ENV_CREDENTIALS=1` | 强制从进程环境变量读取凭据（跳过 `~/.dsh/.credentials.yaml` 同名遮蔽） |
-| `--permission <preset>` | `DSH_CLI_PERMISSION` | 权限预设：`read-only` / `workspace-write` / `auto` / `danger-full-access` |
-| `--auto` | — | `--permission auto` 的简写 |
-| `-c, --continue` | — | 续接最近一次会话（无历史时优雅回落新建） |
-| `-r, --resume <id>` | — | 按指定 `sessionId` 恢复历史会话 |
+| `-c, --continue` | — | 续接最近一次会话（无历史时自动新建） |
+| `-r, --resume <id>` | — | 恢复指定会话 ID |
+| `--provider <id>` | `DSH_CLI_PROVIDER` | 指定本次运行的 provider |
+| `-m, --model <id>` | `DSH_CLI_MODEL` | 指定本次运行的模型 |
+| `-e, --effort <level>` | `DSH_CLI_EFFORT` | 指定推理强度 |
+| `--permission <preset>` / `--auto` | `DSH_CLI_PERMISSION` | 指定初始权限预设 |
 | `--worktree [name]` | — | 启动时进入已有或新建 git worktree |
-| `--cwd <dir>` | — | 指定会话工作目录及项目级 MCP 发现目录 |
-| `--dsh-bin <path>` | `DSH_CLI_DSH_BIN` | 指定 `dsh` 可执行文件路径（默认 `dsh`） |
-| `--startup-timeout-ms <n>` | `DSH_CLI_STARTUP_TIMEOUT_MS` | 后端启动与初始化总超时毫秒数（默认 `25000`） |
+| `--cwd <dir>` | — | 指定工作目录与项目 MCP 查找目录 |
+| `--base-url <url>` / `--api-key-env <NAME>` | `DSH_CLI_BASE_URL` / `DSH_CLI_API_KEY_ENV` | 接入自定义 OpenAI 兼容 / `pi-ai` 路由（密钥不落盘） |
+| `--models <csv>` / `--reasoning-efforts <csv>` / `--no-reasoning` | `DSH_CLI_MODELS` / `DSH_CLI_REASONING_EFFORTS` | 声明自定义路由下的模型列表与推理档位 |
+| `--env-credentials` | `DSH_CLI_ENV_CREDENTIALS=1` | 强制从进程环境变量解析凭据，跳过 `~/.dsh/.credentials.yaml` 同名遮蔽 |
 
-### 与 `teatin` 零污染并发分流示例
+### 自定义上游路由示例
 
 ```bash
-TEATIN_KEY="sk-..." dst \
-  --provider teatin-openai \
+CUSTOM_API_KEY="sk-..." dst \
+  --provider custom-openai \
   -m my-model \
   -e high \
   --reasoning-efforts low,high \
-  --api-key-env TEATIN_KEY \
+  --api-key-env CUSTOM_API_KEY \
   --base-url https://api.example.com/v1
 ```
 
-该命令仅在私有 `0700` 临时目录中生成 `0600` 临时 patch 与空凭据覆盖层，避免 `TEATIN_KEY` 被 `~/.dsh/.credentials.yaml` 同名条目遮蔽，全程不改写 `~/.dsh`，退出后自动清理临时文件。
-
 ## 项目级 MCP 配置
 
-从 `--cwd` 向上查找最近的 `.git` 项目根，按以下优先级读取（不合并）：
-
-1. `<projectRoot>/.dsh/mcp.json`
-2. `<projectRoot>/.mcp.json`
-
-示例配置：
+从 `--cwd` 向上查找最近 `.git` 根目录，按优先级读取 `.dsh/mcp.json` 或 `.mcp.json`：
 
 ```json
 {
@@ -90,53 +121,19 @@ TEATIN_KEY="sk-..." dst \
 }
 ```
 
-配置中的 `${VAR}`、`$VAR` 或 `envRefs` 会被编译为 DSH 原生 `${credential:VAR}` 引用，确保密钥不以明文落盘。若仅项目级 MCP 依赖进程环境变量且需防止被全局 `~/.dsh/.credentials.yaml` 同名 ref 遮蔽，可附加 `--env-credentials`。
+配置中的 `${VAR}`、`$VAR` 或 `envRefs` 会自动编译为 DSH 原生 `${credential:VAR}` 引用，避免明文密钥落盘。若需优先使用进程环境变量覆盖全局凭据中的同名条目，可附加 `--env-credentials`。
 
-## 交互指令与多技能语法
+## 开发与验证
 
-- **行内多技能调用**：可在同一条提示词任意位置使用 `/skill-a /skill-b 任务说明`，直接由 DSH 原生 `dsh-tool-skill` 解析并注入多个技能。
-- **工作区文件引用**：输入 `@path/to/file` 触发零 `fd` 依赖的工作区模糊补全，规范化相对路径供模型通过原生 `read` 工具读取；Unix 路径（如 `/Users/...`、`src/a/b`）与邮箱（`a@b.com`）不会误触发。
-- **行首内置斜杠命令**（所有选择浮层统一锚定在左下角 `bottom-left`）：
-  - `/models` — 切换 provider 与模型（按目标模型能力自动校验/回退 effort）
-  - `/effort` — 选择当前模型暴露的推理档位
-  - `/mode` — 切换 DSH 预设模式（`standard` 默认无底栏标识 / `chat` / `ptc` / `minimal`，不含 `cordis`；切换将创建新会话并保留当前历史）
-  - `/worktree` — 列出、创建、进入或退出 git worktree（复用 DSH 原生 `ctx.worktrees`）
-  - `/permission`（快捷键 `Shift+Tab` 循环 `read-only` / `workspace-write` / `auto`）— 切换权限预设（`danger-full-access` 仅支持命令手动选择）
-  - `/new` — 创建全新会话并追加分隔线（保留终端历史滚动）
-  - `/clear` — 创建全新会话、清屏并重绘顶部标题头
-  - `/resume` — 选择并恢复历史会话（回放近期对话）
-  - `/compact` — 触发 DSH 原生上下文压缩（仅空闲态）
-  - `/status`（别名 `/context`）— 查看当前路由来源、预设模式、上下文用量、技能与 MCP 状态
-  - `/mcp` — 查看 MCP 连接状态、`lastError` 并支持 `/mcp restart <name>` 重启失败服务
-  - `/plan` — 切换 Plan 规划模式（仅 `standard` / `ptc` 支持；关闭时底栏隐藏，开启时与权限并列紫色高亮）
-- **安全取消与退出**：模型运行期间按 `Esc` 或 `Ctrl+C` 仅取消当前轮次，不会终止后端；空闲态 1.5 秒内双击 `Ctrl+C` 优雅退出。
-
-## 自定义启动标题头像素 Logo
-
-顶部 `BannerHeader` 采用纯数据驱动的偶数高度像素矩阵渲染（利用 Unicode 半块字符 `▀` / `▄` / `█` 与 Truecolor 十六进制色值，偶数高度 `2N` 对应 `N` 行终端高度；当前内置为 12 行 × 16 列像素，对应 6 行终端高度）。
-
-如需替换为自定义像素 Logo，直接编辑 `src/tui/banner.ts` 中的 `DEFAULT_LOGO_MATRIX` 常量即可，无需改动布局代码。
-
-## POSIX 进程组子进程回收边界
-
-`dst` 以独立 POSIX 进程组（`detached: true`，`pgid = child.pid`）启动 `dsh`，并将后端 `stdout`/`stderr` 重定向到私有日志文件。在正常退出或后端异常崩溃时，`dst` 会向整个 `-pgid` 进程组发送 `SIGTERM`（超时后 `SIGKILL`），统一回收 `dsh` 及同一进程组内的所有标准 stdio MCP 孙进程。
-
-对于故意通过 `fork() + setsid()` 自行守护进程化并脱离父进程组的第三方 MCP 服务，明确不在本客户端的回收边界内，本工具不会对系统执行全局进程扫描或跨组强杀。
-
-## `dsh` 升级后的回归验证
-
-每当全局 `@deepseek-ai/dsh` 升级后，运行以下全量验证命令定位潜在契约变动：
+本项目使用 `mise` 与 `pnpm` 管理开发任务：
 
 ```bash
-pnpm check        # 构建 + 类型检查 + 物理边界门禁 + protocol/cli/tui 单元测试
-pnpm test:smoke   # 隔离 DSH_HOME 下 12 组真实 dsh Bridge 冒烟测试
-pnpm test:e2e     # 完整生产 CLI -> Bridge -> TUI 端到端集成测试
+mise run check              # 静态检查 + 边界/Changelog 门禁 + protocol/cli/tui 测试
+mise run check:integration  # 真实 dsh Bridge 冒烟测试 + 端到端集成测试
 ```
 
-## Ghostty 最终真机验收清单
+自定义标题头像素 Logo 可直接修改 `src/tui/banner.ts` 中的 `DEFAULT_LOGO_MATRIX`。变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 
-- [ ] 启动标题头清晰显示像素 Logo、`dst` 版本号、当前模型/路由与工作目录
-- [ ] `/models`、`/effort`、`/worktree`、`/permission`、`/resume` 浮层均靠左下方对齐，阅读自然
-- [ ] macOS 中文输入法（拼音/五笔）在 Kitty 键盘协议下预编辑候选窗跟随正常、上屏无乱码
-- [ ] 长流式输出期间保留 Ghostty 原生滚动回看与鼠标框选复制，无清屏闪烁
-- [ ] `Shift+Enter` 正常换行；运行中 `Esc` 仅取消当前轮次；空闲双击 `Ctrl+C` 优雅退出且无残留进程
+## 许可证
+
+[MIT](./LICENSE)
