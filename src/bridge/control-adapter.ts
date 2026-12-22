@@ -1,0 +1,579 @@
+import { execFile } from 'node:child_process'
+import path from 'node:path'
+import { promisify } from 'node:util'
+import { randomUUID } from 'node:crypto'
+import {
+  APPROVAL_OUTCOMES,
+  ProtocolError,
+  type ApprovalOutcome,
+  type AskUserQuestionAnswer,
+  type AskUserQuestionItem,
+  type BridgeEvent,
+  type ConfigSetEffortParams,
+  type ConfigSetEffortResult,
+  type ConfigSetModelParams,
+  type ConfigSetModelResult,
+  type ConfigSetPermissionParams,
+  type ConfigSetPermissionResult,
+  type ConfigSetPlanModeParams,
+  type ConfigSetPlanModeResult,
+  type McpServerStatus,
+  type McpStatusParams,
+  type McpStatusResult,
+  type PermissionCatalogEntry,
+  type ProviderCatalogEntry,
+  type ProviderModelEntry,
+  type RuntimeCapabilities,
+  type RuntimeInitResult,
+  type SkillCatalogEntry,
+  type StatusSnapshot,
+  type WorktreeActionParams,
+  type WorktreeActionResult,
+  type WorktreeEntry,
+  type WorktreeListParams,
+  type WorktreeListResult,
+} from '../protocol/types.js'
+import type {
+  DshAgent,
+  DshApprovalRequest,
+  DshContext,
+  DshDisposer,
+  DshLlmResolvedModelInfo,
+  DshMcpServerView,
+  DshSession,
+  DshSessionEvent,
+  DshUserQuestionRequest,
+} from './dsh-types.js'
+import type { ActiveSession, SessionAdapter } from './session-adapter.js'
+
+const execFileAsync = promisify(execFile)
+
+export interface ControlAdapterDeps {
+  readonly sessions: SessionAdapter
+  readonly emit: (event: BridgeEvent) => void
+  readonly routeSource: string
+  readonly dshVersion: string
+}
+
+export interface ControlAdapter {
+  collectRuntimeCatalog(): Promise<RuntimeInitResult>
+  buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
+  respondApproval(requestId: string, outcome: ApprovalOutcome): Promise<{ ok: true }>
+  respondQuestion(requestId: string, answer: AskUserQuestionAnswer): Promise<{ ok: true }>
+  setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>
+  setEffort(params: ConfigSetEffortParams): Promise<ConfigSetEffortResult>
+  setPermission(params: ConfigSetPermissionParams): Promise<ConfigSetPermissionResult>
+  setPlanMode(params: ConfigSetPlanModeParams): Promise<ConfigSetPlanModeResult>
+  listWorktrees(params: WorktreeListParams): Promise<WorktreeListResult>
+  runWorktreeAction(params: WorktreeActionParams): Promise<WorktreeActionResult>
+  mcpStatus(params: McpStatusParams): Promise<McpStatusResult>
+  clearPending(sessionId?: string): void
+  dispose(): void
+}
+
+interface RecordLike {
+  readonly [key: string]: unknown
+}
+
+interface PendingApproval {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly settle: (outcome: ApprovalOutcome) => void
+}
+
+interface PendingQuestion {
+  readonly sessionId: string
+  readonly agentId: string
+  readonly questions: readonly AskUserQuestionItem[]
+  readonly settle: (answer: AskUserQuestionAnswer) => void
+  readonly fail: (error: Error) => void
+}
+
+function record(value: unknown): RecordLike | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? value as RecordLike
+    : undefined
+}
+
+function stringValue(value: unknown): string | undefined {
+  return typeof value === 'string' ? value : undefined
+}
+
+function mapMcpServers(views: readonly DshMcpServerView[]): McpServerStatus[] {
+  return views.map((view) => {
+    const mapped: McpServerStatus = {
+      name: view.name,
+      status: view.status?.state ?? 'unknown',
+    }
+    if (view.status?.toolCount !== undefined) mapped.toolCount = view.status.toolCount
+    const error = view.status?.lastError ?? view.status?.reason
+    if (error !== undefined) mapped.lastError = error
+    return mapped
+  })
+}
+
+function mapModel(model: DshLlmResolvedModelInfo): ProviderModelEntry {
+  const entry: ProviderModelEntry = { id: model.id, name: model.name || model.id }
+  if (model.description !== undefined) entry.description = model.description
+  if (model.context?.contextWindow !== undefined) entry.contextWindow = model.context.contextWindow
+  if (model.reasoning !== undefined) {
+    const reasoning: NonNullable<ProviderModelEntry['reasoning']> = {
+      efforts: model.reasoning.efforts.map((effort) => ({
+        id: effort.id,
+        name: effort.name || effort.id,
+        ...(effort.description === undefined ? {} : { description: effort.description }),
+      })),
+    }
+    if (model.reasoning.defaultEffort !== undefined) reasoning.defaultEffort = model.reasoning.defaultEffort
+    entry.reasoning = reasoning
+  }
+  return entry
+}
+
+function copyQuestions(questions: readonly AskUserQuestionItem[]): AskUserQuestionItem[] {
+  return questions.map((question) => ({
+    id: question.id,
+    question: question.question,
+    ...(question.detail === undefined ? {} : { detail: question.detail }),
+    ...(question.header === undefined ? {} : { header: question.header }),
+    ...(question.multiSelect === undefined ? {} : { multiSelect: question.multiSelect }),
+    ...(question.options === undefined
+      ? {}
+      : {
+          options: question.options.map((option) => ({
+            label: option.label,
+            ...(option.description === undefined ? {} : { description: option.description }),
+          })),
+        }),
+  }))
+}
+
+function validateAnswer(answer: AskUserQuestionAnswer, questions: readonly AskUserQuestionItem[]): void {
+  const candidate = record(answer)
+  if (candidate === undefined || !Array.isArray(candidate.answers)) {
+    throw new ProtocolError('INVALID_QUESTION_ANSWER', 'Answer must contain an answers array')
+  }
+  const expectedIds = new Set(questions.map((question) => question.id))
+  const seen = new Set<string>()
+  for (const raw of candidate.answers) {
+    const item = record(raw)
+    const id = stringValue(item?.id)
+    if (id === undefined || !expectedIds.has(id) || seen.has(id) || !Array.isArray(item?.selected)) {
+      throw new ProtocolError('INVALID_QUESTION_ANSWER', 'Answer has an unknown, duplicate, or malformed question id')
+    }
+    seen.add(id)
+    if (!item.selected.every((value) => typeof value === 'string')) {
+      throw new ProtocolError('INVALID_QUESTION_ANSWER', 'Each selected value must be a string')
+    }
+    if (item.custom !== undefined && typeof item.custom !== 'string') {
+      throw new ProtocolError('INVALID_QUESTION_ANSWER', 'Custom answer must be a string')
+    }
+  }
+  if (seen.size !== expectedIds.size) {
+    throw new ProtocolError('INVALID_QUESTION_ANSWER', 'Answer must address every question exactly once')
+  }
+}
+
+async function git(cwd: string, args: readonly string[]): Promise<string | undefined> {
+  try {
+    const result = await execFileAsync('git', ['-C', cwd, ...args], {
+      encoding: 'utf8',
+      timeout: 3_000,
+      maxBuffer: 1024 * 1024,
+    })
+    return result.stdout
+  } catch {
+    return undefined
+  }
+}
+
+interface ParsedWorktree {
+  readonly path: string
+  readonly branch?: string
+}
+
+function parsePorcelain(output: string): ParsedWorktree[] {
+  const items: ParsedWorktree[] = []
+  for (const block of output.split(/\n\s*\n/)) {
+    let worktreePath: string | undefined
+    let branch: string | undefined
+    for (const line of block.split('\n')) {
+      if (line.startsWith('worktree ')) worktreePath = line.slice('worktree '.length)
+      else if (line.startsWith('branch refs/heads/')) branch = line.slice('branch refs/heads/'.length)
+    }
+    if (worktreePath !== undefined) items.push({ path: worktreePath, ...(branch === undefined ? {} : { branch }) })
+  }
+  return items
+}
+
+function pathContains(parent: string, child: string): boolean {
+  const relative = path.relative(parent, child)
+  return relative === '' || (!relative.startsWith('..') && !path.isAbsolute(relative))
+}
+
+function isManagedPoolPath(repositoryRoot: string, candidate: string): boolean {
+  const relative = path.relative(repositoryRoot, candidate)
+  const normalized = relative.split(path.sep).join('/')
+  return normalized === '.agents/worktrees' || normalized.startsWith('.agents/worktrees/')
+}
+
+export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps): ControlAdapter {
+  const disposers: DshDisposer[] = []
+  const approvals = new Map<string, PendingApproval>()
+  const questions = new Map<string, PendingQuestion>()
+
+  const permissions = (): PermissionCatalogEntry[] => ctx.permissionPresets?.catalog().options.map((option) => ({
+    name: option.value,
+    ...(option.name === undefined ? {} : { label: option.name }),
+    ...(option.description === undefined ? {} : { description: option.description }),
+  })) ?? []
+
+  const skills = async (): Promise<SkillCatalogEntry[]> => {
+    try {
+      const entries = await ctx.skills.list()
+      return entries.map((entry) => ({ name: entry.name, description: entry.description ?? '' }))
+    } catch {
+      return []
+    }
+  }
+
+  const mcpServers = (): McpServerStatus[] => mapMcpServers(ctx.mcpManager?.list() ?? [])
+
+  const capabilities = (): RuntimeCapabilities => ({
+    autoReview: ctx.permissionPresets?.catalog().options.some((option) => option.value === 'auto') ?? false,
+    worktree: ctx.worktrees !== undefined,
+    mcp: ctx.mcpManager !== undefined,
+    planMode: ctx.planMode !== undefined,
+    compaction: ctx.compaction !== undefined,
+  })
+
+  const buildStatus = async (agent: DshAgent, session: DshSession): Promise<StatusSnapshot> => {
+    const selection = agent.model.current() ?? ctx.agentDefaultModel.currentSelection()
+    if (selection === undefined) {
+      throw new ProtocolError('NO_MODEL_SELECTED', 'The active session has no model selection')
+    }
+    const cwd = ctx.workingDirectory.get(session) ?? await ctx.workingDirectory.ensure(agent)
+    const branchOutput = await git(cwd, ['rev-parse', '--abbrev-ref', 'HEAD'])
+    const branch = branchOutput?.trim()
+    const topLevel = (await git(cwd, ['rev-parse', '--show-toplevel']))?.trim()
+    const listing = await git(cwd, ['worktree', 'list', '--porcelain'])
+    const parsed = listing === undefined ? [] : parsePorcelain(listing)
+    const mainPath = parsed[0]?.path
+    const worktreePath = topLevel !== undefined && mainPath !== undefined && path.resolve(topLevel) !== path.resolve(mainPath)
+      ? topLevel
+      : undefined
+    const plan = ctx.planMode?.get(agent)
+    const pressure = ctx.tokenMeter?.contextPressure(session)
+    const contextWindow = pressure?.contextWindow
+    const contextTokens = pressure?.pressureTokens
+    const contextPercent = contextWindow !== undefined && contextWindow > 0 && contextTokens !== undefined
+      ? contextTokens / contextWindow * 100
+      : undefined
+    return {
+      provider: selection.provider,
+      model: selection.model,
+      ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
+      routeSource: deps.routeSource,
+      permission: ctx.permissionPresets?.current(session) ?? 'unknown',
+      planMode: plan?.active ?? false,
+      ...(plan?.pending === undefined ? {} : { planPending: plan.pending }),
+      cwd,
+      ...(branch === undefined || branch === '' || branch === 'HEAD' ? {} : { branch }),
+      ...(worktreePath === undefined ? {} : { worktreePath }),
+      ...(contextTokens === undefined ? {} : { contextTokens }),
+      ...(contextWindow === undefined ? {} : { contextWindow }),
+      ...(contextPercent === undefined ? {} : { contextPercent }),
+    }
+  }
+
+  const requireActive = (sessionId: string): ActiveSession => deps.sessions.requireActive(sessionId)
+
+  const settleApprovals = (sessionId?: string): void => {
+    for (const [requestId, pending] of approvals) {
+      if (sessionId !== undefined && pending.sessionId !== sessionId) continue
+      approvals.delete(requestId)
+      pending.settle('cancelled')
+    }
+  }
+
+  const settleQuestions = (sessionId?: string): void => {
+    for (const [requestId, pending] of questions) {
+      if (sessionId !== undefined && pending.sessionId !== sessionId) continue
+      questions.delete(requestId)
+      const error = new Error('Question cancelled because the turn was cancelled')
+      error.name = 'AbortError'
+      pending.fail(error)
+    }
+  }
+
+  const clearPending = (sessionId?: string): void => {
+    settleApprovals(sessionId)
+    settleQuestions(sessionId)
+  }
+
+  disposers.push(ctx.on('approval/request', async (request: DshApprovalRequest, next: () => Promise<ApprovalOutcome>) => {
+    const active = deps.sessions.active()
+    if (active === undefined || request.agent?.id !== active.sessionId) return next()
+    if (request.signal?.aborted === true) return 'cancelled'
+    const requestId = randomUUID()
+    deps.emit({
+      kind: 'approval.requested',
+      requestId,
+      toolName: request.toolName,
+      ...(request.callId === undefined ? {} : { callId: request.callId }),
+      ...(request.reason === undefined ? {} : { reason: request.reason }),
+      ...(request.displayReason === undefined ? {} : { displayReason: request.displayReason }),
+    })
+    return await new Promise<ApprovalOutcome>((resolve) => {
+      const onAbort = (): void => {
+        if (approvals.delete(requestId)) resolve('cancelled')
+      }
+      const pending: PendingApproval = {
+        sessionId: active.sessionId,
+        agentId: active.agent.id,
+        settle: (outcome) => {
+          request.signal?.removeEventListener('abort', onAbort)
+          resolve(outcome)
+        },
+      }
+      approvals.set(requestId, pending)
+      request.signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }))
+
+  disposers.push(ctx.on('user-questions/request', async (
+    request: DshUserQuestionRequest,
+    next: () => Promise<AskUserQuestionAnswer>,
+  ) => {
+    const active = deps.sessions.active()
+    if (active === undefined || request.agent?.id !== active.sessionId) return next()
+    if (request.signal?.aborted === true) {
+      const error = new Error('Question cancelled')
+      error.name = 'AbortError'
+      throw error
+    }
+    const requestId = randomUUID()
+    const shown = copyQuestions(request.questions)
+    deps.emit({ kind: 'question.requested', requestId, questions: shown })
+    return await new Promise<AskUserQuestionAnswer>((resolve, reject) => {
+      const onAbort = (): void => {
+        if (questions.delete(requestId)) {
+          const error = new Error('Question cancelled')
+          error.name = 'AbortError'
+          reject(error)
+        }
+      }
+      const pending: PendingQuestion = {
+        sessionId: active.sessionId,
+        agentId: active.agent.id,
+        questions: shown,
+        settle: (answer) => {
+          request.signal?.removeEventListener('abort', onAbort)
+          resolve(answer)
+        },
+        fail: (error) => {
+          request.signal?.removeEventListener('abort', onAbort)
+          reject(error)
+        },
+      }
+      questions.set(requestId, pending)
+      request.signal?.addEventListener('abort', onAbort, { once: true })
+    })
+  }))
+
+  disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
+    const active = deps.sessions.active()
+    if (active === undefined || active.sessionId !== session.id || ctx.planMode === undefined) return
+    if (event.type !== 'plan/mode' && event.type !== 'step/start' && event.type !== 'step/end') return
+    void buildStatus(active.agent, active.session)
+      .then((status) => deps.emit({ kind: 'status.updated', status }))
+      .catch(() => undefined)
+  }))
+
+  disposers.push(ctx.on('mcp-manager/status', () => {
+    deps.emit({ kind: 'mcp.updated', servers: mcpServers() })
+  }))
+
+  return {
+    buildStatus,
+    clearPending,
+    dispose() {
+      clearPending()
+      for (const dispose of disposers.splice(0)) dispose()
+    },
+
+    async collectRuntimeCatalog() {
+      const providers: ProviderCatalogEntry[] = []
+      for (const provider of ctx.llm.listProviders()) {
+        const catalog: ProviderCatalogEntry = {
+          id: provider.id,
+          ...(provider.name === undefined ? {} : { displayName: provider.name }),
+          models: [],
+        }
+        try {
+          const models = await ctx.llm.listModels(provider.id)
+          const entries = await Promise.all(models.map(async (model) => {
+            try {
+              return mapModel(await ctx.llm.resolveModelInfo(provider.id, model.id, AbortSignal.timeout(5_000)))
+            } catch {
+              return { id: model.id, name: model.name || model.id } satisfies ProviderModelEntry
+            }
+          }))
+          catalog.models = entries
+        } catch (error) {
+          catalog.error = error instanceof Error ? error.message : String(error)
+        }
+        providers.push(catalog)
+      }
+      return {
+        dshVersion: deps.dshVersion,
+        routeSource: deps.routeSource,
+        providers,
+        permissions: permissions(),
+        skills: await skills(),
+        mcpServers: mcpServers(),
+        capabilities: capabilities(),
+      }
+    },
+
+    async respondApproval(requestId, outcome) {
+      if (!APPROVAL_OUTCOMES.includes(outcome)) {
+        throw new ProtocolError('INVALID_APPROVAL_OUTCOME', `Unknown approval outcome: ${String(outcome)}`)
+      }
+      const pending = approvals.get(requestId)
+      if (pending === undefined) throw new ProtocolError('INVALID_REQUEST_ID', `No pending approval ${requestId}`)
+      approvals.delete(requestId)
+      pending.settle(outcome)
+      return { ok: true }
+    },
+
+    async respondQuestion(requestId, answer) {
+      const pending = questions.get(requestId)
+      if (pending === undefined) throw new ProtocolError('INVALID_REQUEST_ID', `No pending question ${requestId}`)
+      validateAnswer(answer, pending.questions)
+      questions.delete(requestId)
+      pending.settle(answer)
+      return { ok: true }
+    },
+
+    async setModel(params) {
+      const active = requireActive(params.sessionId)
+      const resolved = await ctx.llm.resolveModelInfo(params.provider, params.model, AbortSignal.timeout(5_000))
+      const currentEffort = active.agent.model.current()?.reasoningEffort
+      const reasoning = resolved.reasoning
+      let reasoningEffort: string | undefined
+      if (reasoning !== undefined) {
+        if (currentEffort !== undefined && reasoning.efforts.some((effort) => effort.id === currentEffort)) {
+          reasoningEffort = currentEffort
+        } else if (reasoning.defaultEffort !== undefined) {
+          reasoningEffort = reasoning.defaultEffort
+        }
+      }
+      active.agent.model.select({
+        provider: params.provider,
+        model: params.model,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      })
+      return {
+        status: await buildStatus(active.agent, active.session),
+        efforts: reasoning?.efforts.map((effort) => ({
+          id: effort.id,
+          name: effort.name || effort.id,
+          ...(effort.description === undefined ? {} : { description: effort.description }),
+        })) ?? [],
+        ...(reasoning?.defaultEffort === undefined ? {} : { defaultEffort: reasoning.defaultEffort }),
+      }
+    },
+
+    async setEffort(params) {
+      const active = requireActive(params.sessionId)
+      const current = active.agent.model.current()
+      if (current === undefined) throw new ProtocolError('NO_MODEL_SELECTED', 'The active session has no model selection')
+      const resolved = await ctx.llm.resolveModelInfo(current.provider, current.model, AbortSignal.timeout(5_000))
+      if (!resolved.reasoning?.efforts.some((effort) => effort.id === params.effort)) {
+        throw new ProtocolError('INVALID_EFFORT', `Effort ${params.effort} is not supported by ${current.provider}/${current.model}`)
+      }
+      active.agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: params.effort })
+      return { status: await buildStatus(active.agent, active.session) }
+    },
+
+    async setPermission(params) {
+      const active = requireActive(params.sessionId)
+      if (ctx.permissionPresets === undefined) {
+        throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
+      }
+      ctx.permissionPresets.set(active.session, params.preset)
+      return { status: await buildStatus(active.agent, active.session) }
+    },
+
+    async setPlanMode(params) {
+      const active = requireActive(params.sessionId)
+      if (ctx.planMode === undefined) throw new ProtocolError('PLAN_MODE_UNAVAILABLE', 'planMode service is not available')
+      const result = ctx.planMode.set(active.agent, params.active)
+      const status = await buildStatus(active.agent, active.session)
+      deps.emit({ kind: 'status.updated', status })
+      return { result, status }
+    },
+
+    async listWorktrees(params) {
+      const active = requireActive(params.sessionId)
+      const currentPath = ctx.workingDirectory.get(active.session) ?? await ctx.workingDirectory.ensure(active.agent)
+      const output = await git(currentPath, ['worktree', 'list', '--porcelain'])
+      if (output === undefined) return { isGitRepo: false, currentPath, items: [] }
+      const parsed = parsePorcelain(output)
+      if (parsed.length === 0) return { isGitRepo: false, currentPath, items: [] }
+      const repositoryRoot = parsed[0]?.path
+      const items: WorktreeEntry[] = parsed.map((item) => ({
+        path: item.path,
+        ...(item.branch === undefined ? {} : { branch: item.branch }),
+        name: path.basename(item.path),
+        active: pathContains(item.path, currentPath),
+        managed: repositoryRoot !== undefined && item.path !== repositoryRoot && isManagedPoolPath(repositoryRoot, item.path),
+      }))
+      return {
+        isGitRepo: true,
+        ...(repositoryRoot === undefined ? {} : { repositoryRoot }),
+        currentPath,
+        items,
+      }
+    },
+
+    async runWorktreeAction(params) {
+      const active = requireActive(params.sessionId)
+      if (ctx.worktrees === undefined) throw new ProtocolError('WORKTREE_UNAVAILABLE', 'worktrees service is not available')
+      let result
+      if (params.action === 'create') {
+        result = await ctx.worktrees.create(active.agent, {
+          ...(params.name === undefined ? {} : { name: params.name }),
+          ...(params.from === undefined ? {} : { from: params.from }),
+        })
+      } else if (params.action === 'enter') {
+        result = await ctx.worktrees.enter(active.agent, { name: params.name })
+      } else {
+        result = await ctx.worktrees.exit(active.agent)
+      }
+      const currentPath = await ctx.workingDirectory.ensure(active.agent)
+      const status = await buildStatus(active.agent, active.session)
+      deps.emit({ kind: 'status.updated', status })
+      return {
+        path: currentPath,
+        ...(result.branch === undefined ? {} : { branch: result.branch }),
+        ...(result.repositoryRoot === undefined ? {} : { repositoryRoot: result.repositoryRoot }),
+        status,
+      }
+    },
+
+    async mcpStatus(params) {
+      if (params.restart !== undefined) {
+        if (ctx.mcpManager === undefined) throw new ProtocolError('MCP_UNAVAILABLE', 'mcpManager service is not available')
+        await ctx.mcpManager.restart(params.restart)
+        try {
+          await ctx.mcpManager.whenSettled(AbortSignal.timeout(8_000))
+        } catch {
+          // A timed-out status read still returns every server's latest known state.
+        }
+      }
+      return { servers: mcpServers() }
+    },
+  }
+}
