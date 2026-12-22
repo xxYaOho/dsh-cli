@@ -89,49 +89,94 @@ export interface BannerHeaderOptions {
   version: string
   status: StatusSnapshot
   init: Pick<RuntimeInitResult, 'dshVersion' | 'routeSource'>
+  sessionId?: string
   logo?: LogoPixelMatrix
   homeDir?: string
 }
 
+function formatEffortTitle(effort: string): string {
+  if (!effort) return ''
+  return effort.charAt(0).toUpperCase() + effort.slice(1)
+}
+
+const LABEL_COL_WIDTH = 14
+const LOGO_GAP = '  '
+
 export class BannerHeader implements Component {
-  readonly #linesFull: string[]
-  readonly #linesCompact: string[]
+  readonly #logoLines: readonly string[]
+  readonly #logoWidth: number
+  readonly #topLines: readonly [string, string]
+  readonly #infoLines: readonly [string, string, string]
+  readonly #maxContentWidth: number
   readonly logoRowCount: number
+  #cachedWidth = -1
+  #cachedLines: string[] = []
 
   constructor(options: BannerHeaderOptions) {
     const { status, init, logo = DEFAULT_LOGO_MATRIX } = options
     const ver = options.version.replace(/^v/, '')
     const logoLines = renderLogoHalfBlocks(logo)
+    this.#logoLines = logoLines
     this.logoRowCount = logoLines.length
+    this.#logoWidth = logoLines.reduce((m, l) => Math.max(m, visibleWidth(l)), 0)
 
-    const line1 = `${paint('dsh-cli', { color: 6, bold: true })} ${semantic.muted(`(dst) v${ver} · dsh ${init.dshVersion}`)}`
-    const line2 = `${status.provider} / ${semantic.bold(status.model)} ${semantic.muted(`(${status.effort ?? '-'})`)} · ${status.routeSource || init.routeSource} · ${status.permission}`
+    const line1 = `${paintTruecolor('DSH CLI', { color: '#3377ff', bold: true })} ${semantic.muted(`v${ver}`)}`
+    const line2 = semantic.muted(`DeepSeek Harness ${init.dshVersion}`)
+    const effortSuffix = status.effort ? semantic.muted(` · ${formatEffortTitle(status.effort)}`) : ''
+    const line4 = `${semantic.muted('Model:'.padEnd(LABEL_COL_WIDTH))}${paint(status.model, { bold: true })}${effortSuffix}`
     const cwdText = formatShortCwd(status.cwd, options.homeDir)
-    const branchText = status.branch ? ` · ${status.branch}` : ''
-    const wtText = status.worktreePath ? ` · worktree:${status.worktreePath}` : ''
-    const line3 = `${cwdText}${branchText}${wtText}`
+    const line5 = `${semantic.muted('Directory:'.padEnd(LABEL_COL_WIDTH))}${cwdText}`
+    const line6 = `${semantic.muted('Session:'.padEnd(LABEL_COL_WIDTH))}${options.sessionId ?? '-'}`
 
-    this.#linesCompact = [line1, line2, line3].map((l) => truncateToWidth(l, 1000, ''))
-
-    const logoWidth = logoLines.reduce((m, l) => Math.max(m, visibleWidth(l)), 0)
-    const padLogo = (l: string) => l + ' '.repeat(Math.max(0, logoWidth - visibleWidth(l)))
-    const full: string[] = []
-    const right = [line1, line2, line3]
-    const rowCount = Math.max(logoLines.length, right.length)
-    const rightOffset = Math.floor((rowCount - right.length) / 2)
-    for (let i = 0; i < rowCount; i++) {
-      const l = logoLines[i] ?? ''
-      const r = right[i - rightOffset]
-      full.push(r !== undefined ? `${padLogo(l)}  ${r}` : l)
-    }
-    this.#linesFull = full
+    this.#topLines = [line1, line2]
+    this.#infoLines = [line4, line5, line6]
+    this.#maxContentWidth = [line1, line2, line4, line5, line6].reduce(
+      (max, l) => Math.max(max, visibleWidth(l)),
+      0,
+    )
   }
 
-  invalidate(): void {}
+  invalidate(): void {
+    this.#cachedWidth = -1
+  }
+
+  private buildRightLines(availableWidth: number): string[] {
+    const waveLen = Math.max(1, Math.min(availableWidth, Math.max(this.#maxContentWidth, 40)))
+    const waveLine = semantic.muted('~'.repeat(waveLen))
+    return [
+      this.#topLines[0],
+      this.#topLines[1],
+      waveLine,
+      this.#infoLines[0],
+      this.#infoLines[1],
+      this.#infoLines[2],
+    ].map((l) => truncateToWidth(l, availableWidth, ''))
+  }
 
   render(width: number): string[] {
     const w = Math.max(1, Math.floor(width))
-    const source = w < 40 ? this.#linesCompact : this.#linesFull
-    return source.map((l) => truncateToWidth(l, w, ''))
+    if (this.#cachedWidth === w) return this.#cachedLines
+
+    let out: string[]
+    if (w < 40) {
+      out = this.buildRightLines(w)
+    } else {
+      const rightWidth = Math.max(1, w - this.#logoWidth - LOGO_GAP.length)
+      const right = this.buildRightLines(rightWidth)
+      const padLogo = (l: string) => l + ' '.repeat(Math.max(0, this.#logoWidth - visibleWidth(l)))
+      const rowCount = Math.max(this.#logoLines.length, right.length)
+      const rightOffset = Math.floor((rowCount - right.length) / 2)
+      out = []
+      for (let i = 0; i < rowCount; i++) {
+        const l = this.#logoLines[i] ?? ''
+        const r = right[i - rightOffset]
+        const combined = r !== undefined ? `${padLogo(l)}${LOGO_GAP}${r}` : l
+        out.push(truncateToWidth(combined, w, ''))
+      }
+    }
+
+    this.#cachedWidth = w
+    this.#cachedLines = out
+    return out
   }
 }

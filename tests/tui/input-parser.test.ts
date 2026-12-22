@@ -93,15 +93,26 @@ test('BannerHeader renders even-height half-block logo and respects width invari
   assert.ok(halfBlocks.join('').includes('38;2;'), 'pixel logo uses truecolor foreground ANSI')
   assert.ok(halfBlocks.join('').includes('48;2;'), 'dual-color half-block cells use truecolor background ANSI')
 
-  const banner = new BannerHeader({ version: '0.1.0', status: baseStatus, init: baseInit, homeDir: '/Users/tester' })
+  const banner = new BannerHeader({
+    version: '0.1.0',
+    status: baseStatus,
+    init: baseInit,
+    sessionId: 'sess-demo-01',
+    homeDir: '/Users/tester',
+  })
   assert.equal(banner.render(80).length, 6, 'default 16x12 logo produces 6 half-block rows')
   const wideText = banner.render(100).map(stripAnsi).join('\n')
-  assert.ok(wideText.includes('dsh-cli'))
-  assert.ok(wideText.includes('0.1.0'))
-  assert.ok(wideText.includes('0.3.0-rc.2'))
-  assert.ok(wideText.includes('deepseek-chat'))
-  assert.ok(wideText.includes('teatin-env'))
-  assert.ok(wideText.includes('~/work/dsh-cli'))
+  assert.ok(wideText.includes('DSH CLI v0.1.0'))
+  assert.ok(wideText.includes('DeepSeek Harness 0.3.0-rc.2'))
+  assert.ok(wideText.includes('Model:        deepseek-chat · High'))
+  assert.ok(wideText.includes('Directory:    ~/work/dsh-cli'))
+  assert.ok(wideText.includes('Session:      sess-demo-01'))
+
+  // Adaptive wave divider shrinks with width and never overflows
+  const wave100 = (stripAnsi(banner.render(100)[2] ?? '').match(/~+/g) ?? [''])[0]!
+  const wave48 = (stripAnsi(banner.render(48)[2] ?? '').match(/~+/g) ?? [''])[0]!
+  assert.ok(wave100.length > wave48.length, `expected adaptive wave to shrink (${wave100.length} > ${wave48.length})`)
+  assert.equal(wave48.length, 48 - 18, 'wave fills exact available right-column width when constrained')
 
   for (const width of [1, 5, 10, 20, 39, 40, 60, 80, 120]) {
     const lines = banner.render(width)
@@ -110,7 +121,7 @@ test('BannerHeader renders even-height half-block logo and respects width invari
       assert.ok(visibleWidth(line) <= width, `banner overflow at width ${width}: ${visibleWidth(line)}`)
     }
     if (width < 40) {
-      assert.equal(lines.length, 3, 'narrow width degrades to compact single column')
+      assert.equal(lines.length, 6, 'narrow width degrades to compact 6-row single column')
     }
   }
 })

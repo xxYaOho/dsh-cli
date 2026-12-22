@@ -137,6 +137,7 @@ export class DshTuiApp {
         version: options.version,
         status: this.currentStatus,
         init: initResult,
+        sessionId: this.currentSessionId,
         ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
       }),
     )
@@ -982,6 +983,7 @@ export class DshTuiApp {
           version: this.options.version,
           status: this.currentStatus,
           init: this.initResult,
+          sessionId: this.currentSessionId,
           ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
         })
         this.transcript.resetWithBanner(freshBanner)
