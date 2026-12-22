@@ -5,25 +5,40 @@ import { paint, paintTruecolor, semantic } from './theme.js'
 export type PixelCell = string | number | null
 export type LogoPixelMatrix = readonly (readonly PixelCell[])[]
 
+const LOGO_PALETTE: Readonly<Record<string, string>> = {
+  '1': '#1a5cff',
+  '2': '#1a5bff',
+  '3': '#336eff',
+  '4': '#336dff',
+  '5': '#80a4ff',
+  '6': '#b3c8ff',
+}
+
 /**
- * Replaceable 12x6 pixel logo (height 12 is even -> renders 6 half-block rows).
+ * 14x14 pixel logo sourced from Sketch (`dsh-cli-logo/Page 1/01444E5D-CE61-453A-ADD8-7F26EDB925E0`).
+ * Even height 14 renders as 7 half-block terminal rows x 14 columns.
  * Cell values: number = ANSI 256 index, '#rrggbb' = hex truecolor, null = transparent.
  */
-export const DEFAULT_LOGO_MATRIX: LogoPixelMatrix = (() => {
-  const rows: PixelCell[][] = Array.from({ length: 12 }, () => Array<PixelCell>(6).fill(null))
-  const halfWidths = [2, 4, 6, 6, 4, 2]
-  for (let half = 0; half < halfWidths.length; half++) {
-    const w = halfWidths[half] ?? 2
-    const start = Math.floor((6 - w) / 2)
-    const color = half < 3 ? '#58a6ff' : '#1f6feb'
-    for (let y = half * 2; y < half * 2 + 2; y++) {
-      const row = rows[y]
-      if (!row) continue
-      for (let x = start; x < start + w; x++) row[x] = color
-    }
-  }
-  return rows
-})()
+const DEFAULT_LOGO_ROWS: readonly string[] = [
+  '.66...........',
+  '53355.........',
+  '444445........',
+  '.333333.......',
+  '..24444..6655.',
+  '..133331533335',
+  '...2244544442.',
+  '.....3333311..',
+  '....544422....',
+  '...53331......',
+  '...5442.......',
+  '..53311.......',
+  '..544222......',
+  '..533311......',
+]
+
+export const DEFAULT_LOGO_MATRIX: LogoPixelMatrix = DEFAULT_LOGO_ROWS.map((row) =>
+  [...row].map((ch) => LOGO_PALETTE[ch] ?? null),
+)
 
 function cellStyle(value: PixelCell): { fgHex?: string; fgIdx?: number } | null {
   if (value === null || value === undefined) return null
@@ -107,9 +122,10 @@ export class BannerHeader implements Component {
     const full: string[] = []
     const right = [line1, line2, line3]
     const rowCount = Math.max(logoLines.length, right.length)
+    const rightOffset = Math.floor((rowCount - right.length) / 2)
     for (let i = 0; i < rowCount; i++) {
       const l = logoLines[i] ?? ''
-      const r = right[i - 1]
+      const r = right[i - rightOffset]
       full.push(r !== undefined ? `${padLogo(l)}  ${r}` : l)
     }
     this.#linesFull = full
