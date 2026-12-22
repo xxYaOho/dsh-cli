@@ -1,0 +1,894 @@
+import {
+  matchesKey,
+  ProcessTerminal,
+  TuiMainScreen,
+  visibleWidth,
+  type Markdown,
+  type OverlayBounds,
+  type Terminal,
+} from '@earendil-works/pi-tui'
+import type {
+  BridgeEvent,
+  ClientEngine,
+  DisconnectInfo,
+  HistoryTurn,
+  McpServerStatus,
+  ReasoningEffortOption,
+  RuntimeInitResult,
+  SessionCreateResult,
+  SessionResumeResult,
+  StatusSnapshot,
+} from '../protocol/types.js'
+import { BannerHeader } from './banner.js'
+import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
+import { parseUserInput, type BuiltinName } from './input-parser.js'
+import {
+  computeMutableBandBudget,
+  TranscriptContainer,
+  WindowedToolBox,
+  type MutableBandBudget,
+} from './renderers.js'
+import { McpStatusView, StatusBar, StatusDetailView } from './status-bar.js'
+import {
+  ApprovalCard,
+  InlineCardSlot,
+  QuestionCard,
+  showEffortSelector,
+  showModelSelector,
+  showPermissionSelector,
+  showResumeSelector,
+  showWorktreeSelector,
+  type SelectOverlayController,
+} from './overlays.js'
+import { editorTheme } from './theme.js'
+
+export interface SavePrefsPayload {
+  provider?: string
+  model?: string
+  effort?: string
+  permission?: string
+}
+
+export interface DshTuiAppOptions {
+  version: string
+  terminal?: Terminal
+  ephemeral?: boolean
+  onSavePrefs?: (prefs: SavePrefsPayload) => Promise<void> | void
+  onRequestExit?: () => Promise<void> | void
+  homeDir?: string
+  presetFiles?: string[]
+}
+
+interface FollowUpItem {
+  text: string
+  files: string[]
+}
+
+const DOUBLE_CTRL_C_MS = 1500
+
+export class DshTuiApp {
+  readonly tui: TuiMainScreen
+  readonly editor: DshEditor
+  readonly transcript: TranscriptContainer
+  readonly toolBox: WindowedToolBox
+  readonly statusBar: StatusBar
+
+  private readonly engine: ClientEngine
+  private readonly initResult: RuntimeInitResult
+  private readonly options: DshTuiAppOptions
+  private readonly cardSlot: InlineCardSlot
+  private readonly autocompleteProvider: DshAutocompleteProvider
+
+  private currentSessionId: string
+  private currentStatus: StatusSnapshot
+  private mcpServers: McpServerStatus[]
+  private runningState = false
+  private cancellingState = false
+  private disconnecting = false
+  private exited = false
+  private disposed = false
+  private started = false
+  private turnId: string | null = null
+  private lastFinishedTurnId: string | null = null
+  private activeAssistantMd: Markdown | null = null
+  private activeThinkingMd: Markdown | null = null
+  private assistantText = ''
+  private thinkingText = ''
+  private pendingPlanTarget: boolean | null = null
+  private lastCtrlCAt = 0
+  private hintTimer: ReturnType<typeof setTimeout> | null = null
+  private spinnerTimer: ReturnType<typeof setInterval> | null = null
+  private lastBudget: MutableBandBudget
+  private lastModelEfforts: { provider: string; model: string; efforts: ReasoningEffortOption[] } | null = null
+  private readonly followUpQueue: FollowUpItem[] = []
+  private activeOverlay: SelectOverlayController | null = null
+  private readonly unsubscribeEvent: () => void
+  private readonly unsubscribeDisconnect: () => void
+  private readonly unsubscribeInput: () => void
+
+  constructor(
+    engine: ClientEngine,
+    initResult: RuntimeInitResult,
+    initialSession: SessionCreateResult | SessionResumeResult,
+    options: DshTuiAppOptions,
+  ) {
+    this.engine = engine
+    this.initResult = initResult
+    this.options = options
+    this.currentSessionId = initialSession.sessionId
+    this.currentStatus = { ...initialSession.status }
+    this.mcpServers = initResult.mcpServers.map((s) => ({ ...s }))
+
+    const terminal = options.terminal ?? new ProcessTerminal()
+    this.tui = new TuiMainScreen(terminal)
+    this.transcript = new TranscriptContainer()
+    this.toolBox = new WindowedToolBox()
+    this.statusBar = new StatusBar(this.currentStatus)
+    this.lastBudget = computeMutableBandBudget(terminal.rows, {})
+
+    this.transcript.appendBanner(
+      new BannerHeader({
+        version: options.version,
+        status: this.currentStatus,
+        init: initResult,
+        ...(options.homeDir !== undefined ? { homeDir: options.homeDir } : {}),
+      }),
+    )
+
+    if ('history' in initialSession) {
+      this.appendResumeHistory(initialSession.history)
+    }
+
+    this.tui.addChild(this.transcript)
+    this.tui.addChild(this.toolBox)
+    this.editor = new DshEditor(this.tui, editorTheme, { paddingX: 1 })
+    this.cardSlot = new InlineCardSlot(this.tui, this.editor)
+    this.autocompleteProvider = new DshAutocompleteProvider({
+      cwd: this.currentStatus.cwd,
+      skills: initResult.skills.map((s) => s.name),
+      ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
+    })
+    this.editor.setAutocompleteProvider(this.autocompleteProvider)
+    this.tui.addChild(this.cardSlot)
+    this.tui.addChild(this.statusBar)
+    this.tui.addChild(this.editor)
+
+    this.editor.onSubmit = (text) => {
+      void this.handleSubmittedInput(text)
+    }
+
+    this.unsubscribeEvent = engine.onEvent((event) => {
+      this.handleEvent(event)
+    })
+    this.unsubscribeDisconnect = engine.onDisconnect((info) => {
+      this.handleDisconnect(info)
+    })
+    this.unsubscribeInput = this.tui.addInputListener((data) => this.handleKeyPriority(data))
+
+    this.tui.setFocus(this.editor)
+    this.applyBudget()
+  }
+
+  get sessionId(): string {
+    return this.currentSessionId
+  }
+
+  get status(): StatusSnapshot {
+    return { ...this.currentStatus }
+  }
+
+  get isRunning(): boolean {
+    return this.runningState
+  }
+
+  get isCancelling(): boolean {
+    return this.cancellingState
+  }
+
+  get queuedCount(): number {
+    return this.followUpQueue.length
+  }
+
+  getBudget(): MutableBandBudget {
+    return this.lastBudget
+  }
+
+  hasActiveCard(): boolean {
+    return this.cardSlot.activeCard !== null
+  }
+
+  getActiveCardKind(): 'approval' | 'question' | null {
+    const card = this.cardSlot.activeCard
+    if (card instanceof ApprovalCard) return 'approval'
+    if (card instanceof QuestionCard) return 'question'
+    return null
+  }
+
+  getActiveOverlayBounds(): OverlayBounds | undefined {
+    return this.activeOverlay?.handle.getBounds()
+  }
+
+  renderedCardRows(width: number): number {
+    return this.cardSlot.render(width).length
+  }
+
+  start(): void {
+    if (this.disposed) return
+    if (this.started) return
+    this.started = true
+    this.applyBudget()
+    this.tui.start()
+    this.tui.setFocus(this.editor)
+    this.spinnerTimer = setInterval(() => {
+      if (this.runningState) {
+        this.statusBar.advanceSpinner()
+        this.tui.requestRender()
+      }
+    }, 80)
+    this.spinnerTimer.unref()
+    this.tui.requestRender()
+  }
+
+  async dispose(): Promise<void> {
+    if (this.disposed) return
+    this.disposed = true
+    if (this.hintTimer) clearTimeout(this.hintTimer)
+    if (this.spinnerTimer) clearInterval(this.spinnerTimer)
+    this.unsubscribeInput()
+    this.unsubscribeEvent()
+    this.unsubscribeDisconnect()
+    this.activeOverlay?.close()
+    this.tui.stop()
+  }
+
+  async exitGracefully(): Promise<void> {
+    if (this.exited) return
+    this.exited = true
+    try {
+      await this.options.onRequestExit?.()
+    } finally {
+      this.tui.stop()
+    }
+  }
+
+  handleEvent(event: BridgeEvent): void {
+    if (this.disposed) return
+    switch (event.kind) {
+      case 'turn.started':
+        if (event.sessionId && event.sessionId !== this.currentSessionId) break
+        this.runningState = true
+        this.cancellingState = false
+        this.turnId = event.turnId
+        this.activeAssistantMd = null
+        this.activeThinkingMd = null
+        this.assistantText = ''
+        this.thinkingText = ''
+        this.toolBox.clear()
+        this.statusBar.setRunning(true)
+        this.statusBar.setHint(null)
+        this.scheduleRender()
+        break
+
+      case 'text.delta': {
+        if (event.turnId !== this.turnId && this.turnId !== null) break
+        if (event.channel === 'thinking') {
+          this.thinkingText += event.text
+          if (!this.activeThinkingMd) this.activeThinkingMd = this.transcript.appendAssistantMarkdown('')
+          this.activeThinkingMd.setText(this.thinkingText)
+        } else {
+          this.assistantText += event.text
+          if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
+          this.activeAssistantMd.setText(this.assistantText)
+        }
+        this.scheduleRender()
+        break
+      }
+
+      case 'tool.call.delta':
+        this.toolBox.toolCallDelta(event.callId, event.name, event.argumentsDelta)
+        this.scheduleRender()
+        break
+
+      case 'tool.started':
+        this.toolBox.toolStarted(event.callId, event.name, event.argumentsJson)
+        this.scheduleRender()
+        break
+
+      case 'tool.finished':
+        this.toolBox.toolFinished(event.callId)
+        this.activeAssistantMd = null
+        this.activeThinkingMd = null
+        this.assistantText = ''
+        this.thinkingText = ''
+        this.transcript.appendToolSummary(
+          `${event.name}: ${event.error ? `${event.summary} — ${event.error}` : event.summary}`,
+          event.ok,
+          event.diffs,
+        )
+        this.scheduleRender()
+        break
+
+      case 'approval.requested': {
+        const card = new ApprovalCard(
+          {
+            requestId: event.requestId,
+            toolName: event.toolName,
+            ...(event.reason !== undefined ? { reason: event.reason } : {}),
+            ...(event.displayReason !== undefined ? { displayReason: event.displayReason } : {}),
+            ...(event.callId !== undefined ? { callId: event.callId } : {}),
+          },
+          {
+            onRespond: (outcome) => {
+              if (this.cardSlot.activeCard === card) this.closeCardAndRestoreFocus()
+              void this.engine
+                .respondApproval({ requestId: event.requestId, outcome })
+                .catch((err: unknown) => this.appendRpcFailure(err))
+            },
+          },
+        )
+        this.cardSlot.mount(card)
+        this.editor.disableSubmit = true
+        this.statusBar.setHint('审批待处理 · Esc 取消轮次')
+        this.scheduleRender()
+        break
+      }
+
+      case 'question.requested': {
+        const card = new QuestionCard(
+          event.requestId,
+          event.questions,
+          {
+            onSubmit: (answer) => {
+              if (this.cardSlot.activeCard === card) this.closeCardAndRestoreFocus()
+              void this.engine
+                .respondQuestion({ requestId: event.requestId, answer })
+                .catch((err: unknown) => this.appendRpcFailure(err))
+            },
+            onCancel: () => {
+              this.closeCardAndRestoreFocus()
+              void this.requestCancelTurn()
+            },
+          },
+        )
+        this.cardSlot.mount(card)
+        this.editor.disableSubmit = true
+        this.statusBar.setHint('问卷待回答 · Esc 取消轮次')
+        this.scheduleRender()
+        break
+      }
+
+      case 'mcp.updated':
+        this.mcpServers = event.servers.map((s) => ({ ...s }))
+        this.scheduleRender()
+        break
+
+      case 'status.updated':
+        this.currentStatus = { ...event.status }
+        this.statusBar.setStatus(this.currentStatus)
+        this.scheduleRender()
+        break
+
+      case 'turn.finished': {
+        if (event.turnId === this.lastFinishedTurnId) break
+        this.lastFinishedTurnId = event.turnId
+        this.runningState = false
+        this.cancellingState = false
+        this.turnId = null
+        this.activeAssistantMd = null
+        this.activeThinkingMd = null
+        this.toolBox.clear()
+        this.closeCardAndRestoreFocus()
+        this.statusBar.setRunning(false)
+        this.statusBar.setHint(null)
+        if (event.reason === 'cancelled') {
+          this.transcript.appendNotice('本轮已取消')
+        } else if (event.reason === 'error') {
+          this.transcript.appendError(`本轮出错: ${event.error ?? '未知错误'}`)
+        }
+        this.applyBudget()
+        this.scheduleRender()
+        this.flushNextQueuedTurn()
+        break
+      }
+    }
+  }
+
+  private handleDisconnect(info: DisconnectInfo): void {
+    if (this.disposed || this.disconnecting) return
+    this.disconnecting = true
+    this.runningState = false
+    this.cancellingState = false
+    this.followUpQueue.length = 0
+    this.toolBox.clear()
+    this.closeCardAndRestoreFocus()
+    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    this.statusBar.setRunning(false)
+    this.statusBar.setHint('后端已断开')
+    const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
+    const logPart = info.logPath ? ` — 日志: ${info.logPath}` : ''
+    this.transcript.appendError(`后端连接已断开: ${info.reason}${codePart}${logPart}`)
+    this.tui.requestRender()
+  }
+
+  private appendRpcFailure(err: unknown): void {
+    const message = err instanceof Error ? err.message : String(err)
+    if (this.disposed) return
+    if (this.disconnecting || /SOCKET_CLOSED|closed|ECONNRESET|EPIPE/i.test(message)) {
+      this.handleDisconnect({ reason: message })
+      return
+    }
+    this.transcript.appendError(`操作失败: ${message}`)
+    this.scheduleRender()
+  }
+
+  private handleKeyPriority(data: string): { consume?: boolean } | undefined {
+    if (this.disposed) return { consume: true }
+
+    if (matchesKey(data, 'shift+tab')) {
+      void this.togglePlanMode()
+      return { consume: true }
+    }
+
+    if (matchesKey(data, 'escape')) {
+      if (this.tui.hasOverlay()) {
+        this.tui.hideOverlay()
+        this.activeOverlay = null
+        this.scheduleRender()
+        return { consume: true }
+      }
+      if (this.editor.isShowingAutocomplete()) return undefined
+      if (this.hasActiveCard() || this.runningState) {
+        this.closeCardAndRestoreFocus()
+        if (this.runningState) void this.requestCancelTurn()
+        else this.scheduleRender()
+      }
+      return { consume: true }
+    }
+
+    if (matchesKey(data, 'ctrl+c')) {
+      if (this.runningState) {
+        this.lastCtrlCAt = 0
+        this.closeCardAndRestoreFocus()
+        void this.requestCancelTurn()
+        return { consume: true }
+      }
+      const now = Date.now()
+      if (this.lastCtrlCAt > 0 && now - this.lastCtrlCAt <= DOUBLE_CTRL_C_MS) {
+        this.lastCtrlCAt = 0
+        if (this.hintTimer) clearTimeout(this.hintTimer)
+        void this.exitGracefully()
+        return { consume: true }
+      }
+      this.lastCtrlCAt = now
+      this.statusBar.setHint('再按一次 Ctrl+C 退出')
+      if (this.hintTimer) clearTimeout(this.hintTimer)
+      this.hintTimer = setTimeout(() => {
+        this.statusBar.setHint(null)
+        if (!this.disposed) this.tui.requestRender()
+      }, DOUBLE_CTRL_C_MS)
+      this.hintTimer.unref()
+      this.scheduleRender()
+      return { consume: true }
+    }
+
+    return undefined
+  }
+
+  private async requestCancelTurn(): Promise<void> {
+    if (this.cancellingState || !this.runningState) return
+    this.cancellingState = true
+    this.scheduleRender()
+    try {
+      const res = await this.engine.cancelTurn({ sessionId: this.currentSessionId })
+      if (!res.cancelled && this.runningState) {
+        this.runningState = false
+        this.cancellingState = false
+        this.toolBox.clear()
+        this.statusBar.setRunning(false)
+        this.statusBar.setHint(null)
+        this.scheduleRender()
+      }
+    } catch (err) {
+      this.cancellingState = false
+      this.appendRpcFailure(err)
+    }
+  }
+
+  async submitPrompt(raw: string): Promise<void> {
+    return this.handleSubmittedInput(raw)
+  }
+
+  private async handleSubmittedInput(raw: string): Promise<void> {
+    if (this.disposed) return
+    const knownSkills = this.initResult.skills.map((s) => s.name)
+    const parsed = parseUserInput(raw, knownSkills, this.currentStatus.cwd)
+
+    if (parsed.kind === 'command') {
+      await this.runBuiltinCommand(parsed.name, parsed.args)
+      return
+    }
+
+    if (!parsed.text) return
+    const item: FollowUpItem = { text: parsed.text, files: parsed.files }
+    if (this.runningState || this.cancellingState) {
+      this.followUpQueue.push(item)
+      this.statusBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
+      this.scheduleRender()
+      return
+    }
+    await this.dispatchTurn(item)
+  }
+
+  private async dispatchTurn(item: FollowUpItem): Promise<void> {
+    this.transcript.appendUserMessage(item.text)
+    this.editor.addToHistory(item.text)
+    this.editor.disableSubmit = false
+    this.scheduleRender()
+    try {
+      await this.engine.sendTurn({
+        sessionId: this.currentSessionId,
+        text: item.text,
+        files: item.files,
+        mode: 'followup',
+      })
+    } catch (err) {
+      this.runningState = false
+      this.statusBar.setRunning(false)
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private flushNextQueuedTurn(): void {
+    if (this.runningState || this.disposed || this.disconnecting) return
+    const next = this.followUpQueue.shift()
+    if (!next) return
+    if (this.followUpQueue.length > 0) {
+      this.statusBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
+    } else {
+      this.statusBar.setHint(null)
+    }
+    void this.dispatchTurn(next)
+  }
+
+  private async runBuiltinCommand(name: BuiltinName, args: string): Promise<void> {
+    switch (name) {
+      case 'models': {
+        if (args) {
+          const [provider, model] = args.includes('/') ? args.split('/', 2) : [this.currentStatus.provider, args]
+          if (provider && model) await this.applyModelChoice(provider, model)
+          return
+        }
+        this.activeOverlay = showModelSelector(this.tui, this.initResult, this.currentStatus, (choice) => {
+          void this.applyModelChoice(choice.provider, choice.model)
+        })
+        this.scheduleRender()
+        return
+      }
+      case 'effort': {
+        if (args) {
+          await this.applyEffortChoice(args)
+          return
+        }
+        const efforts = this.resolveEffortOptions()
+        const effortCtrl = showEffortSelector(this.tui, efforts, this.currentStatus.effort, (effortId) => {
+          void this.applyEffortChoice(effortId)
+        })
+        this.activeOverlay = effortCtrl
+        this.scheduleRender()
+        return
+      }
+      case 'permission': {
+        if (args) {
+          await this.applyPermissionChoice(args)
+          return
+        }
+        this.activeOverlay = showPermissionSelector(this.tui, this.initResult.permissions, this.currentStatus.permission, (preset) => {
+          void this.applyPermissionChoice(preset)
+        })
+        this.scheduleRender()
+        return
+      }
+      case 'worktree': {
+        try {
+          const list = await this.engine.listWorktrees({ sessionId: this.currentSessionId })
+          this.activeOverlay = showWorktreeSelector(this.tui, list, (action, wtName) => {
+            void this.runWorktree(action, wtName)
+          })
+          this.scheduleRender()
+        } catch (err) {
+          this.appendRpcFailure(err)
+        }
+        return
+      }
+      case 'resume': {
+        if (args) {
+          await this.resumeById(args)
+          return
+        }
+        try {
+          const list = await this.engine.listSessions()
+          this.activeOverlay = showResumeSelector(this.tui, list.sessions, (id) => {
+            void this.resumeById(id)
+          })
+          this.scheduleRender()
+        } catch (err) {
+          this.appendRpcFailure(err)
+        }
+        return
+      }
+      case 'new':
+      case 'clear':
+        await this.createFreshSession(name === 'clear')
+        return
+      case 'compact':
+        try {
+          const res = await this.engine.compactSession({ sessionId: this.currentSessionId })
+          this.transcript.appendNotice(res.compacted ? '上下文已压缩' : '当前无需压缩上下文')
+          this.scheduleRender()
+        } catch (err) {
+          this.appendRpcFailure(err)
+        }
+        return
+      case 'status':
+      case 'context':
+        this.transcript.appendView(new StatusDetailView(this.currentStatus, this.initResult))
+        this.scheduleRender()
+        return
+      case 'mcp':
+        try {
+          const res = await this.engine.getMcpStatus()
+          this.mcpServers = res.servers
+          this.transcript.appendView(new McpStatusView(this.mcpServers))
+          this.scheduleRender()
+        } catch (err) {
+          this.appendRpcFailure(err)
+        }
+        return
+      case 'plan':
+        await this.togglePlanMode()
+        return
+    }
+  }
+
+  private resolveEffortOptions(): ReasoningEffortOption[] {
+    if (
+      this.lastModelEfforts &&
+      this.lastModelEfforts.provider === this.currentStatus.provider &&
+      this.lastModelEfforts.model === this.currentStatus.model
+    ) {
+      return this.lastModelEfforts.efforts
+    }
+    return (
+      this.initResult.providers
+        .find((p) => p.id === this.currentStatus.provider)
+        ?.models.find((m) => m.id === this.currentStatus.model)?.reasoning?.efforts ?? []
+    )
+  }
+
+  private async applyModelChoice(provider: string, model: string): Promise<void> {
+    try {
+      const res = await this.engine.setModel({ sessionId: this.currentSessionId, provider, model })
+      this.currentStatus = { ...res.status }
+      this.lastModelEfforts = { provider, model, efforts: res.efforts }
+      this.statusBar.setStatus(this.currentStatus)
+      this.scheduleRender()
+      this.maybeSavePrefs({ provider: this.currentStatus.provider, model: this.currentStatus.model, effort: this.currentStatus.effort })
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private async applyEffortChoice(effort: string): Promise<void> {
+    try {
+      const res = await this.engine.setEffort({ sessionId: this.currentSessionId, effort })
+      this.currentStatus = { ...res.status }
+      this.statusBar.setStatus(this.currentStatus)
+      this.scheduleRender()
+      this.maybeSavePrefs({ effort })
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private async applyPermissionChoice(preset: string): Promise<void> {
+    try {
+      const res = await this.engine.setPermission({ sessionId: this.currentSessionId, preset })
+      this.currentStatus = { ...res.status }
+      this.statusBar.setStatus(this.currentStatus)
+      this.scheduleRender()
+      this.maybeSavePrefs({ permission: preset })
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private maybeSavePrefs(prefs: SavePrefsPayload): void {
+    if (this.options.ephemeral || !this.options.onSavePrefs) return
+    void Promise.resolve(this.options.onSavePrefs(prefs)).catch(() => {})
+  }
+
+  private async runWorktree(action: 'enter' | 'create' | 'exit', wtName?: string): Promise<void> {
+    try {
+      const params =
+        action === 'create'
+          ? { sessionId: this.currentSessionId, action: 'create' as const, name: wtName ?? `wt-${Date.now().toString(36).slice(-4)}` }
+          : action === 'enter'
+            ? { sessionId: this.currentSessionId, action: 'enter' as const, name: wtName ?? 'main' }
+            : { sessionId: this.currentSessionId, action: 'exit' as const }
+      const res = await this.engine.runWorktreeAction(params)
+      this.currentStatus = { ...res.status }
+      this.statusBar.setStatus(this.currentStatus)
+      this.scheduleRender()
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  async togglePlanMode(): Promise<void> {
+    const baseTarget = this.pendingPlanTarget ?? this.currentStatus.planMode
+    const active = !baseTarget
+    this.pendingPlanTarget = active
+    try {
+      const res = await this.engine.setPlanMode({ sessionId: this.currentSessionId, active })
+      if (res.result !== 'queued') this.pendingPlanTarget = null
+      this.currentStatus = {
+        ...res.status,
+        planPending: res.result === 'queued' ? true : res.status.planPending,
+      }
+      this.statusBar.setStatus(this.currentStatus)
+      this.scheduleRender()
+    } catch (err) {
+      this.pendingPlanTarget = null
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private async createFreshSession(clearScreen: boolean): Promise<void> {
+    if (this.runningState || this.cancellingState) {
+      this.transcript.appendNotice('请先等待当前轮结束或取消后再新建会话')
+      this.scheduleRender()
+      return
+    }
+    this.closeCardAndRestoreFocus()
+    try {
+      const res = await this.engine.createSession({
+        cwd: this.currentStatus.cwd,
+        initialSelection: {
+          provider: this.currentStatus.provider,
+          model: this.currentStatus.model,
+          ...(this.currentStatus.effort !== undefined ? { effort: this.currentStatus.effort } : {}),
+        },
+        initialPermission: this.currentStatus.permission,
+      })
+      this.currentSessionId = res.sessionId
+      this.currentStatus = { ...res.status }
+      this.toolBox.clear()
+      this.followUpQueue.length = 0
+      this.editor.setText('')
+      this.statusBar.setRunning(false)
+      this.statusBar.setHint(null)
+      this.statusBar.setStatus(this.currentStatus)
+      this.tui.setFocus(this.editor)
+
+      if (clearScreen) {
+        this.tui.clear()
+        const freshBanner = new BannerHeader({
+          version: this.options.version,
+          status: this.currentStatus,
+          init: this.initResult,
+          ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
+        })
+        this.transcript.resetWithBanner(freshBanner)
+        this.tui.addChild(this.transcript)
+        this.tui.addChild(this.toolBox)
+        this.tui.addChild(this.cardSlot)
+        this.tui.addChild(this.statusBar)
+        this.tui.addChild(this.editor)
+      } else {
+        this.transcript.appendDivider(`新会话 ${res.sessionId}`)
+      }
+      this.applyBudget()
+      this.scheduleRender()
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private async resumeById(id: string): Promise<void> {
+    if (this.runningState) {
+      this.transcript.appendNotice('运行中不可切换会话，请先取消当前轮')
+      this.scheduleRender()
+      return
+    }
+    try {
+      const res = await this.engine.resumeSession({ sessionId: id })
+      this.currentSessionId = res.sessionId
+      this.currentStatus = { ...res.status }
+      this.statusBar.setStatus(this.currentStatus)
+      this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
+      this.appendResumeHistory(res.history)
+      this.applyBudget()
+      this.scheduleRender()
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
+  private appendResumeHistory(history: SessionResumeResult['history']): void {
+    if (history.omittedTurns > 0) {
+      this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
+    }
+    for (const turn of history.turns as HistoryTurn[]) {
+      this.transcript.appendUserMessage(turn.userText)
+      if (turn.thinkingText) this.transcript.appendThinking(turn.thinkingText)
+      if (turn.assistantText) this.transcript.appendAssistantMarkdown(turn.assistantText)
+      for (const tool of turn.tools) {
+        this.transcript.appendToolSummary(`${tool.name}: ${tool.summary}`, tool.ok, tool.diffs)
+      }
+    }
+  }
+
+  private closeCardAndRestoreFocus(): void {
+    this.cardSlot.dismiss()
+    this.editor.disableSubmit = false
+    this.editor.closeAutocomplete()
+    this.tui.setFocus(this.editor)
+  }
+
+  private estimateEditorOccupiedRows(b: MutableBandBudget, width: number): number {
+    if (b.mode === 'tiny') return 0
+    if (b.mode === 'card') return 1
+    const contentWidth = Math.max(10, width - 4)
+    let textLines = 0
+    for (const l of this.editor.getLines()) {
+      const w = visibleWidth(l)
+      textLines += Math.max(1, Math.ceil(w / contentWidth))
+    }
+    const bodyEst = Math.min(b.editorMaxRows, 2 + Math.min(textLines, b.editorMaxRows))
+    const autoEst = this.editor.isShowingAutocomplete() && b.autocompleteMaxRows > 0
+      ? Math.min(b.autocompleteMaxRows, 3)
+      : 0
+    return Math.max(1, bodyEst + autoEst)
+  }
+
+  applyBudget(): MutableBandBudget {
+    const rows = this.tui.terminal.rows
+    const width = this.tui.terminal.columns
+    const cardActive = this.cardSlot.activeCard !== null
+    let b = computeMutableBandBudget(rows, {
+      cardActive,
+      desiredCardRows: 8,
+    })
+    if (b.mode === 'normal') {
+      b = computeMutableBandBudget(rows, {
+        cardActive: false,
+        editorOccupiedRows: this.estimateEditorOccupiedRows(b, width),
+      })
+    }
+    this.lastBudget = b
+
+    this.toolBox.setMaxRows(b.toolBoxMaxRows)
+    this.cardSlot.setBandHidden(b.mode === 'tiny')
+    const activeCard = this.cardSlot.activeCard as (typeof this.cardSlot.activeCard & { setMaxRows?: (r: number) => void }) | null
+    activeCard?.setMaxRows?.(b.cardMaxRows)
+
+    const autoReserve = this.editor.isShowingAutocomplete() && b.autocompleteMaxRows > 0
+      ? Math.min(b.autocompleteMaxRows, 3)
+      : 0
+    const edBodyCap = b.mode === 'normal'
+      ? Math.max(1, Math.min(b.editorMaxRows, b.editorOccupiedRows - autoReserve))
+      : b.editorMaxRows
+    this.editor.setRenderLimits({
+      maxEditorRows: edBodyCap,
+      maxAutocompleteRows: b.autocompleteMaxRows,
+      maxTotalRows: b.editorOccupiedRows,
+    })
+    return b
+  }
+
+  private scheduleRender(): void {
+    if (this.disposed) return
+    this.applyBudget()
+    this.tui.requestRender()
+  }
+}

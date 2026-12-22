@@ -225,16 +225,27 @@ export function showResumeSelector(
 
 export interface InlineCard {
   handleInput(data: string): void
+  setMaxRows?(rows: number): void
 }
 
 export class InlineCardSlot extends Container {
   activeCard: (Component & InlineCard) | null = null
+  private bandHidden = false
 
   constructor(
     private readonly tui: TUI,
     private readonly focusRestoreTarget: Component,
   ) {
     super()
+  }
+
+  setBandHidden(hidden: boolean): void {
+    this.bandHidden = hidden
+  }
+
+  override render(width: number): readonly string[] {
+    if (this.bandHidden) return []
+    return super.render(width)
   }
 
   mount(card: Component & InlineCard): void {

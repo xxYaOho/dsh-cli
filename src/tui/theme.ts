@@ -10,6 +10,8 @@ import {
   type TextAttributes,
 } from '@earendil-works/pi-tui'
 
+export type { EditorTheme, MarkdownTheme, SelectListTheme } from '@earendil-works/pi-tui'
+
 export type ThemeColorInput = number | string
 
 export interface SemanticStyleOptions extends TextAttributes {

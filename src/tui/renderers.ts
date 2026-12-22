@@ -140,6 +140,22 @@ export class TranscriptContainer extends Container {
     this.logicalBlocks += 1
   }
 
+  resetWithBanner(banner: BannerHeader): void {
+    this.clear()
+    this.logicalBlocks = 0
+    this.appendBanner(banner)
+  }
+
+  override clear(): void {
+    super.clear()
+    this.logicalBlocks = 0
+  }
+
+  appendView(view: Component): void {
+    this.addChild(view)
+    this.logicalBlocks += 1
+  }
+
   appendUserMessage(text: string): Component {
     const lines = text.split('\n').map((line, idx) => (idx === 0 ? `${paint('❯ ', { color: 4, bold: true })}${line}` : `  ${line}`))
     const block = new ImmutableBlock(lines, true)
