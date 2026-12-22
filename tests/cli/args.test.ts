@@ -1,0 +1,176 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import test from 'node:test'
+import {
+  CliArgError,
+  DEFAULT_STARTUP_TIMEOUT_MS,
+  formatHelpText,
+  loadUserPrefs,
+  parseCliArgs,
+  readCliVersion,
+  saveUserPrefs,
+} from '../../dist/cli/args.js'
+
+function makeTempDir(prefix: string): string {
+  return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+}
+
+test('readCliVersion reads single source of truth from package.json and help uses dst', () => {
+  const pkg = JSON.parse(
+    fs.readFileSync(path.resolve(import.meta.dirname, '../../package.json'), 'utf8'),
+  ) as { version: string }
+  assert.equal(readCliVersion(), pkg.version)
+  assert.match(formatHelpText(), new RegExp(`dst v${pkg.version.replace(/\./g, '\\.')}`))
+})
+
+test('enforces 5-level priority: CLI > DSH_CLI_* env > project .dsh-cli.json > user prefs > DSH default', () => {
+  const tmp = makeTempDir('dsh-args-')
+  const projDir = path.join(tmp, 'repo')
+  const subDir = path.join(projDir, 'packages', 'sub')
+  const configDir = path.join(tmp, 'config')
+  fs.mkdirSync(path.join(projDir, '.git'), { recursive: true })
+  fs.mkdirSync(subDir, { recursive: true })
+
+  try {
+    // 1. Bare run -> DSH default
+    const bare = parseCliArgs([], { cwd: subDir, env: { DSH_CLI_CONFIG_DIR: configDir }, homedir: tmp })
+    assert.equal(bare.routeSource, 'dsh default')
+    assert.equal(bare.ephemeral, false)
+    assert.equal(bare.useEphemeralCredentials, false)
+    assert.equal(bare.startupTimeoutMs, DEFAULT_STARTUP_TIMEOUT_MS)
+    assert.deepEqual(bare.selection, {})
+
+    // 2. User prefs win over DSH default
+    assert.equal(
+      saveUserPrefs(configDir, { provider: 'user-p', model: 'user-m', effort: 'low', permission: 'workspace-write' }, { ephemeral: false }),
+      true,
+    )
+    const fromUser = parseCliArgs([], { cwd: subDir, env: { DSH_CLI_CONFIG_DIR: configDir }, homedir: tmp })
+    assert.equal(fromUser.selection.provider, 'user-p')
+    assert.equal(fromUser.selection.model, 'user-m')
+    assert.equal(fromUser.selection.effort, 'low')
+    assert.equal(fromUser.routeSource, 'user prefs')
+    assert.equal(fromUser.ephemeral, false)
+
+    // 3. Project config wins over user prefs
+    fs.writeFileSync(
+      path.join(projDir, '.dsh-cli.json'),
+      JSON.stringify({ provider: 'proj-p', model: 'proj-m', effort: 'medium' }),
+    )
+    const fromProj = parseCliArgs([], { cwd: subDir, env: { DSH_CLI_CONFIG_DIR: configDir }, homedir: tmp })
+    assert.equal(fromProj.selection.provider, 'proj-p')
+    assert.equal(fromProj.selection.model, 'proj-m')
+    assert.equal(fromProj.selection.effort, 'medium')
+    assert.equal(fromProj.routeSource, 'project .dsh-cli.json')
+    assert.equal(fromProj.ephemeral, false)
+
+    // 4. DSH_CLI_* env wins over project config and marks ephemeral
+    const fromEnv = parseCliArgs([], {
+      cwd: subDir,
+      env: {
+        DSH_CLI_CONFIG_DIR: configDir,
+        DSH_CLI_PROVIDER: 'env-p',
+        DSH_CLI_MODEL: 'env-m',
+        DSH_CLI_EFFORT: 'high',
+      },
+      homedir: tmp,
+    })
+    assert.equal(fromEnv.selection.provider, 'env-p')
+    assert.equal(fromEnv.selection.model, 'env-m')
+    assert.equal(fromEnv.selection.effort, 'high')
+    assert.equal(fromEnv.ephemeral, true)
+    assert.equal(fromEnv.useEphemeralCredentials, false)
+
+    // Ephemeral guard refuses to overwrite user prefs
+    assert.equal(saveUserPrefs(configDir, { model: 'should-not-write' }, { ephemeral: true }), false)
+    assert.equal(loadUserPrefs(configDir).model, 'user-m')
+
+    // 5. CLI args win over env, --auto normalizes to --permission auto
+    const fromCli = parseCliArgs(['--provider', 'cli-p', '-m', 'cli-m', '-e', 'xhigh', '--auto', '--cwd', projDir], {
+      cwd: tmp,
+      env: {
+        DSH_CLI_CONFIG_DIR: configDir,
+        DSH_CLI_PROVIDER: 'env-p',
+        DSH_CLI_MODEL: 'env-m',
+      },
+      homedir: tmp,
+    })
+    assert.equal(fromCli.selection.provider, 'cli-p')
+    assert.equal(fromCli.selection.model, 'cli-m')
+    assert.equal(fromCli.selection.effort, 'xhigh')
+    assert.equal(fromCli.permission, 'auto')
+    assert.equal(fromCli.resolvedCwd, path.resolve(projDir))
+    assert.equal(fromCli.ephemeral, true)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('validates custom route, --reasoning-efforts, --no-reasoning, --env-credentials, -c/-r conflicts and bare -r', () => {
+  const tmp = makeTempDir('dsh-args-val-')
+  try {
+    // Custom route with explicit --reasoning-efforts
+    const custom = parseCliArgs(
+      [
+        '--provider',
+        'teatin',
+        '-m',
+        'my-model',
+        '-e',
+        'high',
+        '--api-key-env',
+        'TEATIN_KEY',
+        '--base-url',
+        'http://127.0.0.1:9999/v1',
+        '--models',
+        'extra-1,extra-2',
+        '--reasoning-efforts',
+        'low,high',
+      ],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp },
+    )
+    assert.equal(custom.useEphemeralCredentials, true)
+    assert.equal(custom.ephemeral, true)
+    assert.deepEqual(custom.customRoute?.models, ['my-model', 'extra-1', 'extra-2'])
+    assert.deepEqual(custom.customRoute?.reasoningEfforts, ['low', 'high'])
+
+    // --env-credentials flips useEphemeralCredentials even without custom route
+    const mcpOnly = parseCliArgs(['--env-credentials'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.equal(mcpOnly.useEphemeralCredentials, true)
+    assert.equal(mcpOnly.customRoute, undefined)
+
+    // Invalid thinking level rejected
+    assert.throws(
+      () => parseCliArgs(['--reasoning-efforts', 'low,turbo'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'INVALID_ARG',
+    )
+
+    // -e not in --reasoning-efforts rejected
+    assert.throws(
+      () => parseCliArgs(['-e', 'max', '--reasoning-efforts', 'low,high'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'CONFLICTING_ARGS',
+    )
+
+    // --no-reasoning + --reasoning-efforts rejected
+    assert.throws(
+      () => parseCliArgs(['--no-reasoning', '--reasoning-efforts', 'low'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'CONFLICTING_ARGS',
+    )
+
+    // Bare -r without <sessionId> rejected with guidance
+    assert.throws(
+      () => parseCliArgs(['-r'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'MISSING_SESSION_ID' && /use -c/.test(e.message),
+    )
+
+    // -c and -r conflict rejected
+    assert.throws(
+      () => parseCliArgs(['-c', '-r', 'sess-1'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'CONFLICTING_ARGS',
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
