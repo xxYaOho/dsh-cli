@@ -2,6 +2,7 @@ import { execFile } from 'node:child_process'
 import path from 'node:path'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
+import { getOptionalService } from './dsh-types.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
@@ -36,13 +37,19 @@ import {
 import type {
   DshAgent,
   DshApprovalRequest,
+  DshCompaction,
   DshContext,
   DshDisposer,
   DshLlmResolvedModelInfo,
+  DshMcpManager,
   DshMcpServerView,
+  DshPermissionPresets,
+  DshPlanMode,
   DshSession,
   DshSessionEvent,
+  DshTokenMeter,
   DshUserQuestionRequest,
+  DshWorktrees,
 } from './dsh-types.js'
 import type { ActiveSession, SessionAdapter } from './session-adapter.js'
 
@@ -222,7 +229,14 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
 
-  const permissions = (): PermissionCatalogEntry[] => ctx.permissionPresets?.catalog().options.map((option) => ({
+  const permissionService = (): DshPermissionPresets | undefined => getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
+  const mcpService = (): DshMcpManager | undefined => getOptionalService<DshMcpManager>(ctx, 'mcpManager')
+  const planService = (): DshPlanMode | undefined => getOptionalService<DshPlanMode>(ctx, 'planMode')
+  const tokenService = (): DshTokenMeter | undefined => getOptionalService<DshTokenMeter>(ctx, 'tokenMeter')
+  const compactionService = (): DshCompaction | undefined => getOptionalService<DshCompaction>(ctx, 'compaction')
+  const worktreeService = (): DshWorktrees | undefined => getOptionalService<DshWorktrees>(ctx, 'worktrees')
+
+  const permissions = (): PermissionCatalogEntry[] => permissionService()?.catalog().options.map((option) => ({
     name: option.value,
     ...(option.name === undefined ? {} : { label: option.name }),
     ...(option.description === undefined ? {} : { description: option.description }),
@@ -230,21 +244,21 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   const skills = async (): Promise<SkillCatalogEntry[]> => {
     try {
-      const entries = await ctx.skills.list()
+      const entries = await ctx.skills.list({ cwd: process.cwd() })
       return entries.map((entry) => ({ name: entry.name, description: entry.description ?? '' }))
     } catch {
       return []
     }
   }
 
-  const mcpServers = (): McpServerStatus[] => mapMcpServers(ctx.mcpManager?.list() ?? [])
+  const mcpServers = (): McpServerStatus[] => mapMcpServers(mcpService()?.list() ?? [])
 
   const capabilities = (): RuntimeCapabilities => ({
-    autoReview: ctx.permissionPresets?.catalog().options.some((option) => option.value === 'auto') ?? false,
-    worktree: ctx.worktrees !== undefined,
-    mcp: ctx.mcpManager !== undefined,
-    planMode: ctx.planMode !== undefined,
-    compaction: ctx.compaction !== undefined,
+    autoReview: permissionService()?.catalog().options.some((option) => option.value === 'auto') ?? false,
+    worktree: worktreeService() !== undefined,
+    mcp: mcpService() !== undefined,
+    planMode: planService() !== undefined,
+    compaction: compactionService() !== undefined,
   })
 
   const buildStatus = async (agent: DshAgent, session: DshSession): Promise<StatusSnapshot> => {
@@ -262,8 +276,8 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     const worktreePath = topLevel !== undefined && mainPath !== undefined && path.resolve(topLevel) !== path.resolve(mainPath)
       ? topLevel
       : undefined
-    const plan = ctx.planMode?.get(agent)
-    const pressure = ctx.tokenMeter?.contextPressure(session)
+    const plan = planService()?.get(agent)
+    const pressure = tokenService()?.contextPressure(session)
     const contextWindow = pressure?.contextWindow
     const contextTokens = pressure?.pressureTokens
     const contextPercent = contextWindow !== undefined && contextWindow > 0 && contextTokens !== undefined
@@ -274,7 +288,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       model: selection.model,
       ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
       routeSource: deps.routeSource,
-      permission: ctx.permissionPresets?.current(session) ?? 'unknown',
+      permission: permissionService()?.current(session) ?? 'unknown',
       planMode: plan?.active ?? false,
       ...(plan?.pending === undefined ? {} : { planPending: plan.pending }),
       cwd,
@@ -313,7 +327,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   disposers.push(ctx.on('approval/request', async (request: DshApprovalRequest, next: () => Promise<ApprovalOutcome>) => {
     const active = deps.sessions.active()
-    if (active === undefined || request.agent?.id !== active.sessionId) return next()
+    if (active === undefined) return next()
     if (request.signal?.aborted === true) return 'cancelled'
     const requestId = randomUUID()
     deps.emit({
@@ -383,7 +397,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
     const active = deps.sessions.active()
-    if (active === undefined || active.sessionId !== session.id || ctx.planMode === undefined) return
+    if (active === undefined || active.sessionId !== session.id || planService() === undefined) return
     if (event.type !== 'plan/mode' && event.type !== 'step/start' && event.type !== 'step/end') return
     void buildStatus(active.agent, active.session)
       .then((status) => deps.emit({ kind: 'status.updated', status }))
@@ -499,17 +513,19 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
     async setPermission(params) {
       const active = requireActive(params.sessionId)
-      if (ctx.permissionPresets === undefined) {
+      const permissionPresets = permissionService()
+      if (permissionPresets === undefined) {
         throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
       }
-      ctx.permissionPresets.set(active.session, params.preset)
+      permissionPresets.set(active.session, params.preset)
       return { status: await buildStatus(active.agent, active.session) }
     },
 
     async setPlanMode(params) {
       const active = requireActive(params.sessionId)
-      if (ctx.planMode === undefined) throw new ProtocolError('PLAN_MODE_UNAVAILABLE', 'planMode service is not available')
-      const result = ctx.planMode.set(active.agent, params.active)
+      const planMode = planService()
+      if (planMode === undefined) throw new ProtocolError('PLAN_MODE_UNAVAILABLE', 'planMode service is not available')
+      const result = planMode.set(active.agent, params.active)
       const status = await buildStatus(active.agent, active.session)
       deps.emit({ kind: 'status.updated', status })
       return { result, status }
@@ -540,17 +556,18 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
     async runWorktreeAction(params) {
       const active = requireActive(params.sessionId)
-      if (ctx.worktrees === undefined) throw new ProtocolError('WORKTREE_UNAVAILABLE', 'worktrees service is not available')
+      const worktrees = worktreeService()
+      if (worktrees === undefined) throw new ProtocolError('WORKTREE_UNAVAILABLE', 'worktrees service is not available')
       let result
       if (params.action === 'create') {
-        result = await ctx.worktrees.create(active.agent, {
+        result = await worktrees.create(active.agent, {
           ...(params.name === undefined ? {} : { name: params.name }),
           ...(params.from === undefined ? {} : { from: params.from }),
         })
       } else if (params.action === 'enter') {
-        result = await ctx.worktrees.enter(active.agent, { name: params.name })
+        result = await worktrees.enter(active.agent, { name: params.name })
       } else {
-        result = await ctx.worktrees.exit(active.agent)
+        result = await worktrees.exit(active.agent)
       }
       const currentPath = await ctx.workingDirectory.ensure(active.agent)
       const status = await buildStatus(active.agent, active.session)
@@ -565,10 +582,11 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
     async mcpStatus(params) {
       if (params.restart !== undefined) {
-        if (ctx.mcpManager === undefined) throw new ProtocolError('MCP_UNAVAILABLE', 'mcpManager service is not available')
-        await ctx.mcpManager.restart(params.restart)
+        const mcpManager = mcpService()
+        if (mcpManager === undefined) throw new ProtocolError('MCP_UNAVAILABLE', 'mcpManager service is not available')
+        await mcpManager.restart(params.restart)
         try {
-          await ctx.mcpManager.whenSettled(AbortSignal.timeout(8_000))
+          await mcpManager.whenSettled(AbortSignal.timeout(8_000))
         } catch {
           // A timed-out status read still returns every server's latest known state.
         }

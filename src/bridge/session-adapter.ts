@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { ProtocolError } from '../protocol/types.js'
+import { getOptionalService } from './dsh-types.js'
 import type {
   BridgeEvent,
   FileDiff,
@@ -30,6 +31,8 @@ import type {
   DshModelSelection,
   DshSession,
   DshSessionEvent,
+  DshCompaction,
+  DshPermissionPresets,
 } from './dsh-types.js'
 
 export interface ActiveSession {
@@ -384,8 +387,9 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         mapAgentError(error)
       }
       const installed = installActive(sessionId, handle)
+      installed.agent.model.select(selection)
       if (params.initialPermission !== undefined) {
-        const permissionPresets = ctx.permissionPresets
+        const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
         if (permissionPresets === undefined) {
           await releaseActive()
           throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
@@ -439,7 +443,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (needsSelection && selection !== undefined) installed.agent.model.select(selection)
 
       if (params.overridePermission !== undefined) {
-        const permissionPresets = ctx.permissionPresets
+        const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
         if (permissionPresets === undefined) {
           throw new ProtocolError('PERMISSION_UNAVAILABLE', 'permissionPresets service is not available')
         }
@@ -464,7 +468,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (active.agent.status !== 'idle') {
         throw new ProtocolError('AGENT_BUSY', 'The active agent is not idle')
       }
-      const compaction = ctx.compaction
+      const compaction = getOptionalService<DshCompaction>(ctx, 'compaction')
       if (compaction === undefined) throw new ProtocolError('COMPACTION_UNAVAILABLE', 'compaction service is not available')
       let result
       try {

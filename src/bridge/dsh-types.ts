@@ -289,6 +289,14 @@ export interface DshContext {
   readonly loader?: DshLoader
 }
 
+export function getOptionalService<T>(ctx: DshContext, key: string): T | undefined {
+  try {
+    return ctx.get?.(key) as T | undefined
+  } catch {
+    return undefined
+  }
+}
+
 export type DshApprovalAnswer = ApprovalOutcome
 export type DshQuestionAnswer = AskUserQuestionAnswer
 export type DshFileDiff = FileDiff

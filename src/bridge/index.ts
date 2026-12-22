@@ -11,7 +11,7 @@ import type {
 } from '../protocol/types.js'
 import { NdjsonSocketServer } from '../protocol/ndjson.js'
 import { createControlAdapter, type ControlAdapter } from './control-adapter.js'
-import type { DshContext, DshLoader, DshMcpManager } from './dsh-types.js'
+import { getOptionalService, type DshContext, type DshLoader, type DshMcpManager } from './dsh-types.js'
 import { createSessionAdapter } from './session-adapter.js'
 
 export const name = 'dsh-cli-bridge'
@@ -92,9 +92,7 @@ function resolveDshVersion(configured: string | undefined): string {
 }
 
 function optionalService<T>(ctx: DshContext, key: string): T | undefined {
-  const fromGet = ctx.get?.(key)
-  if (fromGet !== undefined) return fromGet as T
-  return (ctx as unknown as Record<string, unknown>)[key] as T | undefined
+  return getOptionalService<T>(ctx, key)
 }
 
 function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
