@@ -107,7 +107,6 @@ export class BannerHeader implements Component {
   readonly #logoWidth: number
   readonly #topLines: readonly [string, string]
   readonly #infoLines: readonly [string, string, string]
-  readonly #maxContentWidth: number
   readonly logoRowCount: number
   #cachedWidth = -1
   #cachedLines: string[] = []
@@ -130,10 +129,6 @@ export class BannerHeader implements Component {
 
     this.#topLines = [line1, line2]
     this.#infoLines = [line4, line5, line6]
-    this.#maxContentWidth = [line1, line2, line4, line5, line6].reduce(
-      (max, l) => Math.max(max, visibleWidth(l)),
-      0,
-    )
   }
 
   invalidate(): void {
@@ -141,7 +136,7 @@ export class BannerHeader implements Component {
   }
 
   private buildRightLines(availableWidth: number): string[] {
-    const waveLen = Math.max(1, Math.min(availableWidth, Math.max(this.#maxContentWidth, 40)))
+    const waveLen = Math.max(1, availableWidth)
     const waveLine = semantic.muted('~'.repeat(waveLen))
     return [
       this.#topLines[0],
