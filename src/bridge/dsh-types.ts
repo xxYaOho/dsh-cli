@@ -49,6 +49,7 @@ export interface DshAgentModel {
 
 export interface DshAgent {
   readonly id: string
+  readonly ctx: DshContext
   readonly session: DshSession
   readonly status: string
   readonly model: DshAgentModel
@@ -72,16 +73,33 @@ export interface DshAgentOptions {
 export interface DshAgents {
   create(options: {
     readonly sessionId: string
-    readonly meta?: { readonly cwd?: string }
+    readonly meta?: { readonly cwd?: string; readonly agentPreset?: string }
     readonly agentOptions?: DshAgentOptions
+    readonly setup?: (agentCtx: DshContext, agent: DshAgent) => Promise<void> | void
     readonly signal?: AbortSignal
   }): Promise<DshAgentHandle>
   resume(options: {
     readonly resumeSessionId: string
     readonly agentOptions?: DshAgentOptions
+    readonly setup?: (agentCtx: DshContext, agent: DshAgent) => Promise<void> | void
     readonly signal?: AbortSignal
   }): Promise<DshAgentHandle>
   get?(id: string): DshAgent | undefined
+}
+
+export interface DshAgentPresetInfo {
+  readonly id: string
+  readonly error?: unknown
+}
+
+export interface DshAgentPresets {
+  readonly defaultId?: string
+  list(): Promise<readonly DshAgentPresetInfo[]>
+  resolve(id?: string): Promise<DshAgentPresetInfo>
+  mount(agentCtx: DshContext, id?: string): Promise<DshAgentPresetInfo>
+  composedPreset(agentCtx: DshContext): string | undefined
+  presetForSession(session: DshSession): string | null
+  serviceFor<T = unknown>(agent: { readonly ctx: DshContext }, name: string): T | undefined
 }
 
 export interface DshAgentDefaultModel {

@@ -40,6 +40,8 @@ export interface StatusSnapshot {
   effort?: string
   routeSource: string
   permission: string
+  /** Active DSH agent preset id (e.g. standard / chat / ptc / minimal). */
+  mode?: string
   planMode: boolean
   planPending?: boolean
   cwd: string
@@ -111,6 +113,13 @@ export interface PermissionCatalogEntry {
   description?: string
 }
 
+export interface AgentModeEntry {
+  id: string
+  name: string
+  description?: string
+  supportsPlan: boolean
+}
+
 export interface SkillCatalogEntry {
   name: string
   description: string
@@ -143,6 +152,7 @@ export interface RuntimeInitResult {
   routeSource: string
   providers: ProviderCatalogEntry[]
   permissions: PermissionCatalogEntry[]
+  modes?: AgentModeEntry[]
   skills: SkillCatalogEntry[]
   mcpServers: McpServerStatus[]
   capabilities: RuntimeCapabilities
@@ -156,6 +166,7 @@ export interface SessionCreateParams {
   cwd: string
   initialSelection?: ModelSelectionOverride
   initialPermission?: string
+  initialMode?: string
 }
 
 export interface SessionCreateResult {

@@ -3,6 +3,7 @@ import path from 'node:path'
 export const BUILTINS = [
   'models',
   'effort',
+  'mode',
   'worktree',
   'permission',
   'new',
@@ -20,6 +21,7 @@ export type BuiltinName = (typeof BUILTINS)[number]
 export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = {
   models: '选择模型',
   effort: '切换推理强度',
+  mode: '切换预设模式（standard/chat/ptc/minimal，将创建新会话）',
   worktree: '管理工作树',
   permission: '切换权限预设',
   new: '新建会话（保留 scrollback）',
@@ -29,7 +31,7 @@ export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = {
   status: '查看状态详情',
   context: '查看上下文状态（status 别名）',
   mcp: 'MCP 连接状态',
-  plan: '切换 Plan 模式',
+  plan: '切换 Plan 规划模式',
 }
 
 export type ParsedUserInput =

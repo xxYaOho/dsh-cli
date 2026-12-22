@@ -12,7 +12,11 @@ const MINIMAL_PROFILE_MANIFEST = {
   private: true,
   dsh: {
     profile: {
-      bundles: ['@deepseek-ai/dsh-base'],
+      bundles: [
+        '@deepseek-ai/dsh-base',
+        '@deepseek-ai/dsh-sdk-app',
+        '@deepseek-ai/dsh-sdk-preset',
+      ],
     },
   },
 }
@@ -27,10 +31,26 @@ export interface ProfileBootstrapResult {
 export function ensureBaseProfile(dshHome: string, profileName = DSH_CLI_PROFILE_NAME): ProfileBootstrapResult {
   const profileDir = path.join(dshHome, 'profiles', profileName)
   const manifestPath = path.join(profileDir, 'package.json')
+  const expectedJson = `${JSON.stringify(MINIMAL_PROFILE_MANIFEST, null, 2)}\n`
   if (fs.existsSync(manifestPath)) {
+    try {
+      const current = JSON.parse(fs.readFileSync(manifestPath, 'utf8')) as {
+        dsh?: { profile?: { bundles?: unknown } }
+      }
+      const bundles = current.dsh?.profile?.bundles
+      if (
+        Array.isArray(bundles) &&
+        bundles.length === 1 &&
+        bundles[0] === '@deepseek-ai/dsh-base'
+      ) {
+        fs.writeFileSync(manifestPath, expectedJson, { mode: 0o600 })
+      }
+    } catch {
+      // Preserve custom/non-standard manifest untouched
+    }
     return { profileName, profileDir, manifestPath, created: false }
   }
   fs.mkdirSync(profileDir, { recursive: true, mode: 0o700 })
-  fs.writeFileSync(manifestPath, `${JSON.stringify(MINIMAL_PROFILE_MANIFEST, null, 2)}\n`, { mode: 0o600 })
+  fs.writeFileSync(manifestPath, expectedJson, { mode: 0o600 })
   return { profileName, profileDir, manifestPath, created: true }
 }

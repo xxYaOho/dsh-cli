@@ -9,6 +9,7 @@ import {
 } from '@earendil-works/pi-tui'
 import {
   ProtocolError,
+  type AgentModeEntry,
   type BridgeEvent,
   type ClientEngine,
   type DisconnectInfo,
@@ -26,6 +27,7 @@ import { parseUserInput, type BuiltinName } from './input-parser.js'
 import {
   computeMutableBandBudget,
   TranscriptContainer,
+  ViewportSpacer,
   WindowedToolBox,
   type MutableBandBudget,
 } from './renderers.js'
@@ -35,6 +37,7 @@ import {
   InlineCardSlot,
   QuestionCard,
   showEffortSelector,
+  showModeSelector,
   showModelSelector,
   showPermissionSelector,
   showResumeSelector,
@@ -78,6 +81,7 @@ export class DshTuiApp {
   private readonly initResult: RuntimeInitResult
   private readonly options: DshTuiAppOptions
   private readonly cardSlot: InlineCardSlot
+  private readonly spacer: ViewportSpacer
   private readonly autocompleteProvider: DshAutocompleteProvider
 
   private currentSessionId: string
@@ -89,6 +93,7 @@ export class DshTuiApp {
   private exited = false
   private disposed = false
   private started = false
+  private inBudgetSync = false
   private turnId: string | null = null
   private lastFinishedTurnId: string | null = null
   private activeAssistantMd: Markdown | null = null
@@ -140,8 +145,6 @@ export class DshTuiApp {
       this.appendResumeHistory(initialSession.history)
     }
 
-    this.tui.addChild(this.transcript)
-    this.tui.addChild(this.toolBox)
     this.editor = new DshEditor(this.tui, editorTheme, { paddingX: 1 })
     this.cardSlot = new InlineCardSlot(this.tui, this.editor)
     this.autocompleteProvider = new DshAutocompleteProvider({
@@ -150,9 +153,26 @@ export class DshTuiApp {
       ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     })
     this.editor.setAutocompleteProvider(this.autocompleteProvider)
-    this.tui.addChild(this.cardSlot)
-    this.tui.addChild(this.statusBar)
-    this.tui.addChild(this.editor)
+    this.editor.onChange = () => {
+      this.syncBudgetBeforeRender()
+    }
+    this.editor.onBeforeRender = () => {
+      this.syncBudgetBeforeRender()
+    }
+    this.spacer = new ViewportSpacer(
+      () => this.tui.terminal.rows,
+      (width) => this.transcript.render(width).length,
+      (width) => {
+        this.syncBudgetBeforeRender()
+        return (
+          this.toolBox.render(width).length +
+          this.cardSlot.render(width).length +
+          this.editor.render(width).length +
+          this.statusBar.render(width).length
+        )
+      },
+    )
+    this.mountRootChildren()
 
     this.editor.onSubmit = (text) => {
       void this.handleSubmittedInput(text)
@@ -168,6 +188,15 @@ export class DshTuiApp {
 
     this.tui.setFocus(this.editor)
     this.applyBudget()
+  }
+
+  private mountRootChildren(): void {
+    this.tui.addChild(this.transcript)
+    this.tui.addChild(this.spacer)
+    this.tui.addChild(this.toolBox)
+    this.tui.addChild(this.cardSlot)
+    this.tui.addChild(this.editor)
+    this.tui.addChild(this.statusBar)
   }
 
   get sessionId(): string {
@@ -430,7 +459,7 @@ export class DshTuiApp {
     if (this.disposed) return { consume: true }
 
     if (matchesKey(data, 'shift+tab')) {
-      void this.togglePlanMode()
+      void this.cyclePermissionPreset()
       return { consume: true }
     }
 
@@ -621,6 +650,26 @@ export class DshTuiApp {
         this.scheduleRender()
         return
       }
+      case 'mode': {
+        if (args) {
+          await this.switchAgentMode(args.trim())
+          return
+        }
+        this.activeOverlay = showModeSelector(
+          this.tui,
+          this.resolveModes(),
+          this.currentStatus.mode ?? 'standard',
+          (modeId) => {
+            this.activeOverlay = null
+            void this.switchAgentMode(modeId)
+          },
+          () => {
+            this.activeOverlay = null
+          },
+        )
+        this.scheduleRender()
+        return
+      }
       case 'permission': {
         if (args) {
           await this.applyPermissionChoice(args)
@@ -797,7 +846,87 @@ export class DshTuiApp {
     }
   }
 
+  private resolveModes(): AgentModeEntry[] {
+    if (this.initResult.modes && this.initResult.modes.length > 0) {
+      return this.initResult.modes.filter((m) => m.id !== 'cordis')
+    }
+    return [
+      { id: 'standard', name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
+      { id: 'chat', name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
+      { id: 'ptc', name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
+      { id: 'minimal', name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
+    ]
+  }
+
+  async cyclePermissionPreset(): Promise<void> {
+    const safeOrder = ['read-only', 'workspace-write', 'auto']
+    const available = new Set(this.initResult.permissions.map((p) => p.name))
+    const cycle = available.size > 0 ? safeOrder.filter((name) => available.has(name)) : safeOrder
+    if (cycle.length === 0) return
+    const idx = cycle.indexOf(this.currentStatus.permission)
+    const next = cycle[(idx + 1) % cycle.length] ?? cycle[0]!
+    await this.applyPermissionChoice(next)
+  }
+
+  async switchAgentMode(targetMode: string): Promise<void> {
+    if (this.runningState || this.cancellingState) {
+      this.transcript.appendNotice('运行中不可切换模式，请先等待当前轮结束或取消')
+      this.scheduleRender()
+      return
+    }
+    const modes = this.resolveModes()
+    const match = modes.find((m) => m.id === targetMode)
+    if (!match) {
+      this.transcript.appendError(`不支持的模式 "${targetMode}"（可用：${modes.map((m) => m.id).join(', ')}）`)
+      this.scheduleRender()
+      return
+    }
+    const currentMode = this.currentStatus.mode ?? 'standard'
+    if (currentMode === match.id) {
+      this.transcript.appendNotice(`当前已是 ${match.name}（${match.id}）`)
+      this.scheduleRender()
+      return
+    }
+    this.closeCardAndRestoreFocus()
+    try {
+      const res = await this.engine.createSession({
+        cwd: this.currentStatus.cwd,
+        initialMode: match.id,
+        initialSelection: {
+          provider: this.currentStatus.provider,
+          model: this.currentStatus.model,
+          ...(this.currentStatus.effort !== undefined ? { effort: this.currentStatus.effort } : {}),
+        },
+        initialPermission: this.currentStatus.permission,
+      })
+      this.currentSessionId = res.sessionId
+      this.lastFinishedTurnId = null
+      this.pendingPlanTarget = null
+      this.currentStatus = { ...res.status }
+      this.autocompleteProvider.setCwd(this.currentStatus.cwd)
+      this.toolBox.clear()
+      this.followUpQueue.length = 0
+      this.editor.setText('')
+      this.statusBar.setRunning(false)
+      this.statusBar.setHint(null)
+      this.statusBar.setStatus(this.currentStatus)
+      this.tui.setFocus(this.editor)
+      this.transcript.appendDivider(`切换模式: ${match.name} (${match.id}) · 已创建新会话 ${res.sessionId}`)
+      this.applyBudget()
+      this.scheduleRender()
+    } catch (err) {
+      this.appendRpcFailure(err)
+    }
+  }
+
   async togglePlanMode(): Promise<void> {
+    const currentMode = this.currentStatus.mode ?? 'standard'
+    const modeInfo = this.resolveModes().find((m) => m.id === currentMode)
+    if (modeInfo && !modeInfo.supportsPlan) {
+      this.transcript.appendNotice(`当前 ${modeInfo.name}（${currentMode}）不支持 Plan 模式，请先使用 /mode standard 或 /mode ptc`)
+      this.scheduleRender()
+      return
+    }
     const baseTarget = this.pendingPlanTarget ?? this.currentStatus.planMode
     const active = !baseTarget
     this.pendingPlanTarget = active
@@ -826,6 +955,7 @@ export class DshTuiApp {
     try {
       const res = await this.engine.createSession({
         cwd: this.currentStatus.cwd,
+        ...(this.currentStatus.mode ? { initialMode: this.currentStatus.mode } : {}),
         initialSelection: {
           provider: this.currentStatus.provider,
           model: this.currentStatus.model,
@@ -855,11 +985,7 @@ export class DshTuiApp {
           ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
         })
         this.transcript.resetWithBanner(freshBanner)
-        this.tui.addChild(this.transcript)
-        this.tui.addChild(this.toolBox)
-        this.tui.addChild(this.cardSlot)
-        this.tui.addChild(this.statusBar)
-        this.tui.addChild(this.editor)
+        this.mountRootChildren()
       } else {
         this.transcript.appendDivider(`新会话 ${res.sessionId}`)
       }
@@ -925,9 +1051,19 @@ export class DshTuiApp {
     }
     const bodyEst = Math.min(b.editorMaxRows, 2 + Math.min(textLines, b.editorMaxRows))
     const autoEst = this.editor.isShowingAutocomplete() && b.autocompleteMaxRows > 0
-      ? Math.min(b.autocompleteMaxRows, 3)
+      ? b.autocompleteMaxRows
       : 0
     return Math.max(1, bodyEst + autoEst)
+  }
+
+  private syncBudgetBeforeRender(): void {
+    if (this.inBudgetSync || this.disposed) return
+    this.inBudgetSync = true
+    try {
+      this.applyBudget()
+    } finally {
+      this.inBudgetSync = false
+    }
   }
 
   applyBudget(): MutableBandBudget {
@@ -952,7 +1088,7 @@ export class DshTuiApp {
     activeCard?.setMaxRows?.(b.cardMaxRows)
 
     const autoReserve = this.editor.isShowingAutocomplete() && b.autocompleteMaxRows > 0
-      ? Math.min(b.autocompleteMaxRows, 3)
+      ? b.autocompleteMaxRows
       : 0
     const edBodyCap = b.mode === 'normal'
       ? Math.max(1, Math.min(b.editorMaxRows, b.editorOccupiedRows - autoReserve))

@@ -267,6 +267,7 @@ export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
   private maxTotalRows: number
+  onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
@@ -322,6 +323,7 @@ export class DshEditor extends Editor {
   }
 
   override render(width: number): string[] {
+    this.onBeforeRender?.()
     const w = Math.max(1, Math.floor(width))
     if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
 

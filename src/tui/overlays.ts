@@ -13,6 +13,7 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui'
 import type {
+  AgentModeEntry,
   ApprovalOutcome,
   AskUserQuestionAnswer,
   AskUserQuestionItem,
@@ -41,6 +42,28 @@ export function bottomLeftOverlayOptions(termWidth: number, maxVisible = 8): Ove
   }
 }
 
+class TitledSelectOverlay implements Component, Focusable {
+  focused = false
+
+  constructor(
+    private readonly headerLine: string,
+    readonly list: SelectList,
+  ) {}
+
+  handleInput(data: string): void {
+    this.list.handleInput(data)
+  }
+
+  invalidate(): void {
+    this.list.invalidate()
+  }
+
+  render(width: number): string[] {
+    const w = Math.max(1, Math.floor(width))
+    return [truncateToWidth(this.headerLine, w, ''), ...this.list.render(w)]
+  }
+}
+
 function makeSelectController(
   tui: TUI,
   items: SelectItem[],
@@ -49,6 +72,7 @@ function makeSelectController(
     onCancel?: () => void
     preselectValue?: string
     maxVisible?: number
+    header?: string
   },
 ): SelectOverlayController {
   const list = new SelectList(items, opts.maxVisible ?? 8, selectListTheme)
@@ -56,7 +80,9 @@ function makeSelectController(
     const idx = items.findIndex((i) => i.value === opts.preselectValue)
     if (idx >= 0) list.setSelectedIndex(idx)
   }
-  const handle = tui.showOverlay(list, bottomLeftOverlayOptions(tui.terminal.columns, opts.maxVisible))
+  const overlayComponent: Component = opts.header ? new TitledSelectOverlay(opts.header, list) : list
+  const maxVisible = (opts.maxVisible ?? 8) + (opts.header ? 1 : 0)
+  const handle = tui.showOverlay(overlayComponent, bottomLeftOverlayOptions(tui.terminal.columns, maxVisible))
   let closed = false
   const close = () => {
     if (closed) return
@@ -72,6 +98,40 @@ function makeSelectController(
     opts.onCancel?.()
   }
   return { handle, list, close }
+}
+
+export function buildModeItems(
+  modes: readonly AgentModeEntry[],
+  currentMode: string | undefined,
+): SelectItem[] {
+  const active = currentMode ?? 'standard'
+  return modes.map((m) => {
+    const isCurrent = m.id === active
+    const parts = [m.name]
+    if (m.description) parts.push(m.description)
+    parts.push(isCurrent ? '当前模式' : '切换将创建新会话')
+    return {
+      value: m.id,
+      label: m.id,
+      description: parts.join(' · '),
+    }
+  })
+}
+
+export function showModeSelector(
+  tui: TUI,
+  modes: readonly AgentModeEntry[],
+  currentMode: string | undefined,
+  onSelect: (modeId: string) => void,
+  onCancel?: () => void,
+): SelectOverlayController {
+  const active = currentMode ?? 'standard'
+  return makeSelectController(tui, buildModeItems(modes, active), {
+    preselectValue: active,
+    header: paint('切换预设模式 · 注意：切换模式将创建新会话（保留当前历史）', { color: 3, bold: true }),
+    onPick: (item) => onSelect(item.value),
+    onCancel,
+  })
 }
 
 export function showModelSelector(

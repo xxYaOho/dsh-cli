@@ -182,20 +182,35 @@ test('FileDiffComponent renders path header and +/- colored lines', () => {
   assert.ok(comp.render(80).some((l) => l.includes('\x1b[38;5;2m')))
 })
 
-test('StatusBar shows ctx -- when context missing (never fake 0%) and plan pending vs committed labels', () => {
-  const bar = new StatusBar(status)
-  const text = stripTerminalSequences(bar.render(120)[0] ?? '')
+test('StatusBar shows ctx -- when context missing, hides plan when off and highlights purple plan beside permission when on, hides default standard mode', () => {
+  const bar = new StatusBar({ ...status, permission: 'auto', mode: 'standard', planMode: false })
+  const rawIdle = bar.render(120)[0] ?? ''
+  const text = stripTerminalSequences(rawIdle)
   assert.ok(text.includes('ctx --'), text)
   assert.ok(!text.includes('ctx 0%'), text)
+  assert.ok(text.includes('▶▶ auto'), text)
+  assert.ok(!text.includes('plan'), 'plan label must be hidden when planMode is off')
+  assert.ok(!text.includes('standard'), 'default standard mode must not show a mode badge')
   assert.equal(formatContextLabel(status), 'ctx --')
+  assert.equal(formatPlanLabel({ ...status, planMode: false }), '')
 
-  bar.setStatus({ ...status, planMode: true, planPending: true })
-  assert.ok(formatPlanLabel({ ...status, planMode: false, planPending: true }).includes('pending'))
-  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('pending'))
-  bar.setStatus({ ...status, planMode: true, planPending: false })
-  const committedText = stripTerminalSequences(bar.render(120)[0] ?? '')
-  assert.ok(!committedText.includes('pending'))
-  assert.ok(committedText.includes('plan:on'))
+  // Non-standard mode shows badge
+  bar.setStatus({ ...status, permission: 'auto', mode: 'ptc', planMode: false })
+  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('ptc'))
+
+  // Plan queued / active renders side-by-side with permission in purple (#c084fc -> 38;2;192;132;252)
+  bar.setStatus({ ...status, permission: 'auto', mode: 'standard', planMode: false, planPending: true })
+  assert.equal(formatPlanLabel({ ...status, planMode: false, planPending: true }), 'plan(queued)')
+  const queuedRaw = bar.render(120)[0] ?? ''
+  assert.ok(stripTerminalSequences(queuedRaw).includes('plan(queued)'))
+  assert.ok(queuedRaw.includes('38;2;192;132;252'), 'plan badge uses purple truecolor highlight')
+
+  bar.setStatus({ ...status, permission: 'auto', mode: 'standard', planMode: true, planPending: false })
+  const committedRaw = bar.render(120)[0] ?? ''
+  const committedText = stripTerminalSequences(committedRaw)
+  assert.ok(!committedText.includes('queued'))
+  assert.ok(committedText.includes('▶▶ auto · plan'), committedText)
+  assert.ok(committedRaw.includes('38;2;192;132;252'), 'active plan badge uses purple truecolor highlight')
 
   assertWidths(new StatusDetailView(status, init).render(40), 40, 'statusDetail')
   const mcpLines = new McpStatusView(init.mcpServers).render(120).map(stripTerminalSequences).join('\n')

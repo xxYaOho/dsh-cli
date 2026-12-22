@@ -358,3 +358,27 @@ export class FileDiffComponent implements Component {
 export function textBlock(text: string): Component {
   return new Text(text)
 }
+
+/**
+ * Dynamic vertical spacer between append-only transcript and bottom-docked input band.
+ * Keeps the input area pinned to the bottom of the terminal viewport (like Claude Code / Codex)
+ * and shrinks to 0 rows once transcript fills the screen, preserving zero full-screen clears.
+ */
+export class ViewportSpacer implements Component {
+  constructor(
+    private readonly getTerminalRows: () => number,
+    private readonly getTopRows: (width: number) => number,
+    private readonly getBottomRows: (width: number) => number,
+  ) {}
+
+  invalidate(): void {}
+
+  render(width: number): readonly string[] {
+    const rows = Math.max(0, Math.floor(this.getTerminalRows()))
+    if (rows <= 0) return []
+    const top = this.getTopRows(width)
+    const bottom = this.getBottomRows(width)
+    const pad = Math.max(0, rows - top - bottom)
+    return pad > 0 ? Array<string>(pad).fill('') : []
+  }
+}

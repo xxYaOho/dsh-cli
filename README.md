@@ -99,15 +99,16 @@ TEATIN_KEY="sk-..." dst \
 - **行首内置斜杠命令**（所有选择浮层统一锚定在左下角 `bottom-left`）：
   - `/models` — 切换 provider 与模型（按目标模型能力自动校验/回退 effort）
   - `/effort` — 选择当前模型暴露的推理档位
+  - `/mode` — 切换 DSH 预设模式（`standard` 默认无底栏标识 / `chat` / `ptc` / `minimal`，不含 `cordis`；切换将创建新会话并保留当前历史）
   - `/worktree` — 列出、创建、进入或退出 git worktree（复用 DSH 原生 `ctx.worktrees`）
-  - `/permission` — 切换 `read-only` / `workspace-write` / `auto` / `danger-full-access`
+  - `/permission`（快捷键 `Shift+Tab` 循环 `read-only` / `workspace-write` / `auto`）— 切换权限预设（`danger-full-access` 仅支持命令手动选择）
   - `/new` — 创建全新会话并追加分隔线（保留终端历史滚动）
   - `/clear` — 创建全新会话、清屏并重绘顶部标题头
   - `/resume` — 选择并恢复历史会话（回放近期对话）
   - `/compact` — 触发 DSH 原生上下文压缩（仅空闲态）
-  - `/status`（别名 `/context`）— 查看当前路由来源、上下文用量、技能与 MCP 状态
-  - `/mcp` — 查看 MCP 连接状态、`lastError` 并支持重启失败服务
-  - `/plan`（快捷键 `Shift+Tab`）— 切换 Plan / Build 模式
+  - `/status`（别名 `/context`）— 查看当前路由来源、预设模式、上下文用量、技能与 MCP 状态
+  - `/mcp` — 查看 MCP 连接状态、`lastError` 并支持 `/mcp restart <name>` 重启失败服务
+  - `/plan` — 切换 Plan 规划模式（仅 `standard` / `ptc` 支持；关闭时底栏隐藏，开启时与权限并列紫色高亮）
 - **安全取消与退出**：模型运行期间按 `Esc` 或 `Ctrl+C` 仅取消当前轮次，不会终止后端；空闲态 1.5 秒内双击 `Ctrl+C` 优雅退出。
 
 ## 自定义启动标题头像素 Logo

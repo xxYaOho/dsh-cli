@@ -1,8 +1,11 @@
 import { truncateToWidth, type Component } from '@earendil-works/pi-tui'
 import type { McpServerStatus, RuntimeInitResult, StatusSnapshot } from '../protocol/types.js'
-import { paint, semantic } from './theme.js'
+import { paint, paintTruecolor, semantic } from './theme.js'
 
 export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
+
+const PLAN_PURPLE_HEX = '#c084fc'
+const AUTO_AMBER_HEX = '#f0b429'
 
 export function formatContextLabel(status: StatusSnapshot): string {
   if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
@@ -19,9 +22,28 @@ export function formatContextLabel(status: StatusSnapshot): string {
   return 'ctx --'
 }
 
+/**
+ * Returns a non-empty plan badge ONLY when plan mode is active or queued.
+ * Default off state returns '' so idle status bar stays clean.
+ */
 export function formatPlanLabel(status: StatusSnapshot): string {
-  if (status.planPending) return 'plan:pending(queued)'
-  return status.planMode ? 'plan:on' : 'plan:off'
+  if (status.planPending) return 'plan(queued)'
+  return status.planMode ? 'plan' : ''
+}
+
+function formatPermissionBadge(permission: string): string {
+  switch (permission) {
+    case 'auto':
+      return paintTruecolor('▶▶ auto', { color: AUTO_AMBER_HEX, bold: true })
+    case 'workspace-write':
+      return paint('▶▶ workspace-write', { color: 2, bold: true })
+    case 'read-only':
+      return paint('▶▶ read-only', { color: 6, bold: true })
+    case 'danger-full-access':
+      return paint('▶▶ danger-full-access', { color: 1, bold: true })
+    default:
+      return paint(`▶▶ ${permission}`, { color: 3, bold: true })
+  }
 }
 
 export class StatusBar implements Component {
@@ -68,15 +90,25 @@ export class StatusBar implements Component {
 
   render(width: number): readonly string[] {
     const w = Math.max(1, Math.floor(width))
-    const spin = this.running ? semantic.accent(SPINNER_FRAMES[this.spinnerIndex] ?? '⠋') : semantic.muted('○')
+    const spin = this.running ? `${semantic.accent(SPINNER_FRAMES[this.spinnerIndex] ?? '⠋')} ` : ''
     const effort = this.status.effort ?? '-'
     const loc = this.status.worktreePath
       ? `wt:${this.status.worktreePath.split('/').filter(Boolean).pop() ?? this.status.worktreePath}`
       : (this.status.branch ?? 'no-git')
-    const parts = [
-      `${spin} ${paint(this.status.model, { bold: true })}(${effort})`,
-      `perm:${this.status.permission}`,
-      formatPlanLabel(this.status),
+
+    const badgeParts: string[] = [formatPermissionBadge(this.status.permission)]
+    const planLabel = formatPlanLabel(this.status)
+    if (planLabel) {
+      badgeParts.push(paintTruecolor(planLabel, { color: PLAN_PURPLE_HEX, bold: true }))
+    }
+    if (this.status.mode && this.status.mode !== 'standard') {
+      badgeParts.push(paint(this.status.mode, { color: 4, bold: true }))
+    }
+    const leftLead = `${spin}${badgeParts.join(' · ')} ${semantic.muted('(shift+tab)')}`
+
+    const parts: string[] = [
+      leftLead,
+      `${paint(this.status.model, { bold: true })}(${effort})`,
       loc,
       formatContextLabel(this.status),
     ]
@@ -112,10 +144,11 @@ class CachedLinesView implements Component {
 export class StatusDetailView extends CachedLinesView {
   constructor(status: StatusSnapshot, init: RuntimeInitResult) {
     const caps = init.capabilities
+    const planState = status.planPending ? 'queued' : status.planMode ? 'on' : 'off'
     super([
       paint('会话状态', { color: 6, bold: true }),
       `provider/model: ${status.provider} / ${status.model} (effort=${status.effort ?? '-'})`,
-      `routeSource: ${status.routeSource}  permission: ${status.permission}  plan: ${formatPlanLabel(status)}`,
+      `routeSource: ${status.routeSource}  mode: ${status.mode ?? 'standard'}  permission: ${status.permission}  plan: ${planState}`,
       `cwd: ${status.cwd}${status.branch ? `  branch: ${status.branch}` : ''}${status.worktreePath ? `  worktree: ${status.worktreePath}` : ''}`,
       `context: ${formatContextLabel(status)} (tokens=${status.contextTokens ?? 'n/a'}, window=${status.contextWindow ?? 'n/a'})`,
       `dsh: ${init.dshVersion}  capabilities: autoReview=${caps.autoReview} worktree=${caps.worktree} mcp=${caps.mcp} plan=${caps.planMode} compact=${caps.compaction}`,

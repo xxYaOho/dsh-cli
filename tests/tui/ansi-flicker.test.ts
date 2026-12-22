@@ -446,7 +446,7 @@ test('ANSI 4: reverse regression — mutating component above viewport does trig
   }
 })
 
-test('State machine: MAJOR M-4 plan queued -> committed via status.updated, plus idle Shift+Tab', async () => {
+test('State machine: MAJOR M-4 plan queued -> committed via /plan, Shift+Tab cycles 3 safe permissions', async () => {
   const slowDriver: MockTurnDriver = async (ctx) => {
     for (let i = 0; i < 30; i++) {
       if (ctx.signal.aborted) return
@@ -454,27 +454,44 @@ test('State machine: MAJOR M-4 plan queued -> committed via status.updated, plus
       await sleep(20)
     }
   }
-  const h = await createHarness({ cols: 80, rows: 24, driver: slowDriver })
+  const h = await createHarness({ cols: 100, rows: 24, driver: slowDriver })
   try {
-    assert.ok(statusBarPlain(h.app).includes('plan:off'))
+    // Plan badge hidden when off
+    assert.ok(!statusBarPlain(h.app).includes('plan'))
 
     await h.app.submitPrompt('长轮次以排队 plan')
     assert.equal(h.app.isRunning, true)
     await h.app.submitPrompt('/plan')
     await waitFor(() => h.app.status.planPending === true, 2000, 'plan pending set via /plan command')
-    await waitFor(() => statusBarPlain(h.app).includes('pending'), 1000, 'status bar shows pending')
+    await waitFor(() => statusBarPlain(h.app).includes('plan(queued)'), 1000, 'status bar shows plan(queued)')
 
     await waitFor(() => !h.app.isRunning, 3000, 'turn finished')
     await waitFor(
-      () => h.app.status.planPending === false && !statusBarPlain(h.app).includes('pending') && statusBarPlain(h.app).includes('plan:on'),
+      () => h.app.status.planPending === false && !statusBarPlain(h.app).includes('queued') && statusBarPlain(h.app).includes('plan'),
       2000,
       'status.updated refreshed plan to committed on',
     )
     assert.equal(h.app.status.planMode, true)
 
+    // /plan toggles plan off and hides badge again
+    await h.app.submitPrompt('/plan')
+    await waitFor(() => h.app.status.planMode === false, 1000, '/plan toggles plan off')
+    assert.ok(!statusBarPlain(h.app).includes('plan'))
+
+    // Shift+Tab cycles workspace-write -> auto -> read-only -> workspace-write (never danger-full-access)
+    assert.equal(h.app.status.permission, 'workspace-write')
     h.mt.emitInput('\x1b[Z')
-    await waitFor(() => h.app.status.planMode === false, 1000, 'idle Shift+Tab toggles plan off')
-    assert.ok(statusBarPlain(h.app).includes('plan:off'))
+    await waitFor(() => h.app.status.permission === 'auto', 1000, 'Shift+Tab -> auto')
+    h.mt.emitInput('\x1b[Z')
+    await waitFor(() => h.app.status.permission === 'read-only', 1000, 'Shift+Tab -> read-only')
+    h.mt.emitInput('\x1b[Z')
+    await waitFor(() => h.app.status.permission === 'workspace-write', 1000, 'Shift+Tab -> workspace-write')
+
+    // From danger-full-access, Shift+Tab steps back safely to read-only
+    await h.app.submitPrompt('/permission danger-full-access')
+    assert.equal(h.app.status.permission, 'danger-full-access')
+    h.mt.emitInput('\x1b[Z')
+    await waitFor(() => h.app.status.permission === 'read-only', 1000, 'Shift+Tab steps down from danger')
   } finally {
     await h.close()
   }
@@ -609,8 +626,9 @@ test('Session lifecycle: /new appends divider keeping scrollback; /clear calls c
     await h.app.submitPrompt('/clear')
     assert.equal(createCalls, 2, '/clear creates a brand new session via engine.createSession')
     assert.notEqual(h.app.sessionId, initialSessionId)
-    assert.equal(h.app.tui.children.length, 5, 'tui bottom structure rebuilt after tui.clear()')
+    assert.equal(h.app.tui.children.length, 6, 'tui bottom-dock structure rebuilt after tui.clear()')
     assert.equal(h.app.tui.children[0], h.app.transcript)
+    assert.equal(h.app.tui.children[5], h.app.statusBar, 'statusBar stays pinned below editor')
     assert.equal(h.app.transcript.children.length, 1, 'transcript reset with single fresh BannerHeader')
     assert.notEqual(h.app.transcript.children[0], originalBanner)
     h.app.tui.renderNow()
@@ -754,6 +772,49 @@ test('Benign RPC error containing "closed" does not trigger permanent disconnect
     const text = transcriptPlain(h.app, 200)
     assert.ok(text.includes('操作失败: MCP transport stream closed remotely'))
     assert.ok(!text.includes('后端连接已断开'), 'domain error containing "closed" must not disconnect session')
+  } finally {
+    await h.close()
+  }
+})
+
+test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-dock pins input, and /mode switches preset with new session', async () => {
+  const h = await createHarness({ cols: 100, rows: 30 })
+  try {
+    // Bottom-dock layout fills viewport height (30 rows) with statusBar at the very bottom row
+    const initialLines = h.app.tui.render(100)
+    assert.equal(initialLines.length, 30, 'ViewportSpacer pins input dock to bottom of 30-row terminal')
+    assert.ok(stripTerminalSequences(initialLines[29] ?? '').includes('workspace-write'), 'statusBar is bottom-most row')
+
+    // Typing /pro while completely IDLE must render autocomplete suggestions (never clipped to 0 rows)
+    for (const ch of '/pro') {
+      h.mt.emitInput(ch)
+      await sleep(15)
+    }
+    await waitFor(() => h.app.editor.isShowingAutocomplete(), 1500, 'idle /pro opens autocomplete')
+    const editorLines = h.app.editor.render(100).map(stripTerminalSequences).join('\n')
+    assert.ok(editorLines.includes('[cmd] /permission'), `expected /permission suggestion in idle autocomplete:\n${editorLines}`)
+    h.mt.emitInput('\x1b')
+    h.app.editor.setText('')
+    await sleep(30)
+    await h.flush()
+    assertNoClear(h, 'idle autocomplete open/close with ViewportSpacer triggers 0 clears')
+
+    // /mode overlay shows explicit new-session warning & /mode chat creates a new session
+    const beforeId = h.app.sessionId
+    await h.app.submitPrompt('/mode')
+    assert.equal(h.app.tui.hasOverlay(), true)
+    h.mt.emitInput('\x1b')
+
+    await h.app.submitPrompt('/mode chat')
+    assert.notEqual(h.app.sessionId, beforeId, '/mode creates a new session')
+    assert.equal(h.app.status.mode, 'chat')
+    assert.ok(statusBarPlain(h.app).includes('chat'))
+    assert.ok(transcriptPlain(h.app, 100).includes('已创建新会话'))
+
+    // /plan in chat mode prints friendly unsupported notice instead of erroring
+    await h.app.submitPrompt('/plan')
+    assert.ok(transcriptPlain(h.app, 100).includes('不支持 Plan 模式'))
+    assert.equal(h.app.status.planMode, false)
   } finally {
     await h.close()
   }

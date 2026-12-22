@@ -42,7 +42,10 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
   fs.chmodSync(runDir, 0o700)
 
-  const patchDocument: unknown[] = []
+  const patchDocument: unknown[] = [
+    { id: 'sdk-jsonrpc-server', disabled: true },
+    { id: 'preset-cordis', disabled: true },
+  ]
   let ephemeralCredentialsPath: string | null = null
 
   if (config.useEphemeralCredentials) {
@@ -104,9 +107,8 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
   }
 
   if (Object.keys(mcpServers).length > 0) {
-    inserts.push({
+    patchDocument.push({
       id: 'mcp-manager',
-      name: '@deepseek-ai/dsh-mcp-manager',
       config: {
         servers: mcpServers,
       },

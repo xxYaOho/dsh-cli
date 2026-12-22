@@ -6,6 +6,7 @@ import { getOptionalService } from './dsh-types.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
+  type AgentModeEntry,
   type ApprovalOutcome,
   type AskUserQuestionAnswer,
   type AskUserQuestionItem,
@@ -36,6 +37,7 @@ import {
 } from '../protocol/types.js'
 import type {
   DshAgent,
+  DshAgentPresets,
   DshApprovalRequest,
   DshCompaction,
   DshContext,
@@ -231,10 +233,46 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   const permissionService = (): DshPermissionPresets | undefined => getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
   const mcpService = (): DshMcpManager | undefined => getOptionalService<DshMcpManager>(ctx, 'mcpManager')
-  const planService = (): DshPlanMode | undefined => getOptionalService<DshPlanMode>(ctx, 'planMode')
+  const agentPresetsService = (): DshAgentPresets | undefined => getOptionalService<DshAgentPresets>(ctx, 'agentPresets')
+  const planServiceFor = (agent?: DshAgent): DshPlanMode | undefined =>
+    (agent !== undefined ? agentPresetsService()?.serviceFor<DshPlanMode>(agent, 'planMode') : undefined)
+    ?? getOptionalService<DshPlanMode>(ctx, 'planMode')
   const tokenService = (): DshTokenMeter | undefined => getOptionalService<DshTokenMeter>(ctx, 'tokenMeter')
-  const compactionService = (): DshCompaction | undefined => getOptionalService<DshCompaction>(ctx, 'compaction')
+  const compactionServiceFor = (agent?: DshAgent): DshCompaction | undefined =>
+    (agent !== undefined ? agentPresetsService()?.serviceFor<DshCompaction>(agent, 'compaction') : undefined)
+    ?? getOptionalService<DshCompaction>(ctx, 'compaction')
   const worktreeService = (): DshWorktrees | undefined => getOptionalService<DshWorktrees>(ctx, 'worktrees')
+
+  const MODE_METADATA: Record<string, { name: string; description: string; supportsPlan: boolean }> = {
+    standard: { name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
+    chat: { name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
+    ptc: { name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
+    minimal: { name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
+  }
+
+  const modes = async (): Promise<AgentModeEntry[]> => {
+    const presets = agentPresetsService()
+    if (presets === undefined) {
+      return [{ id: 'standard', ...MODE_METADATA.standard! }]
+    }
+    try {
+      const listed = await presets.list()
+      const items: AgentModeEntry[] = []
+      for (const preset of listed) {
+        if (preset.id === 'cordis' || preset.error !== undefined) continue
+        const meta = MODE_METADATA[preset.id]
+        items.push({
+          id: preset.id,
+          name: meta?.name ?? preset.id,
+          ...(meta?.description ? { description: meta.description } : {}),
+          supportsPlan: meta?.supportsPlan ?? false,
+        })
+      }
+      return items.length > 0 ? items : [{ id: 'standard', ...MODE_METADATA.standard! }]
+    } catch {
+      return [{ id: 'standard', ...MODE_METADATA.standard! }]
+    }
+  }
 
   const permissions = (): PermissionCatalogEntry[] => permissionService()?.catalog().options.map((option) => ({
     name: option.value,
@@ -257,8 +295,8 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     autoReview: permissionService()?.catalog().options.some((option) => option.value === 'auto') ?? false,
     worktree: worktreeService() !== undefined,
     mcp: mcpService() !== undefined,
-    planMode: planService() !== undefined,
-    compaction: compactionService() !== undefined,
+    planMode: planServiceFor(deps.sessions.active()?.agent) !== undefined || agentPresetsService() !== undefined,
+    compaction: compactionServiceFor(deps.sessions.active()?.agent) !== undefined || agentPresetsService() !== undefined,
   })
 
   const buildStatus = async (agent: DshAgent, session: DshSession): Promise<StatusSnapshot> => {
@@ -276,7 +314,9 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     const worktreePath = topLevel !== undefined && mainPath !== undefined && path.resolve(topLevel) !== path.resolve(mainPath)
       ? topLevel
       : undefined
-    const plan = planService()?.get(agent)
+    const presets = agentPresetsService()
+    const mode = presets?.composedPreset(agent.ctx) ?? presets?.presetForSession(session) ?? undefined
+    const plan = planServiceFor(agent)?.get(agent)
     const pressure = tokenService()?.contextPressure(session)
     const contextWindow = pressure?.contextWindow
     const contextTokens = pressure?.pressureTokens
@@ -289,6 +329,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       ...(selection.reasoningEffort === undefined ? {} : { effort: selection.reasoningEffort }),
       routeSource: deps.routeSource,
       permission: permissionService()?.current(session) ?? 'unknown',
+      ...(mode === undefined ? {} : { mode }),
       planMode: plan?.active ?? false,
       ...(plan?.pending === undefined ? {} : { planPending: plan.pending }),
       cwd,
@@ -400,7 +441,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     const active = deps.sessions.active()
     if (active === undefined || active.sessionId !== session.id) return
     if (event.type !== 'plan/mode' && event.type !== 'step/start' && event.type !== 'step/end') return
-    if (event.type === 'plan/mode' && planService() === undefined) return
+    if (event.type === 'plan/mode' && planServiceFor(active.agent) === undefined) return
     const seq = ++statusEmitSeq
     void buildStatus(active.agent, active.session)
       .then((status) => {
@@ -451,6 +492,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
         routeSource: deps.routeSource,
         providers,
         permissions: permissions(),
+        modes: await modes(),
         skills: await skills(),
         mcpServers: mcpServers(),
         capabilities: capabilities(),
@@ -530,7 +572,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
     async setPlanMode(params) {
       const active = requireActive(params.sessionId)
-      const planMode = planService()
+      const planMode = planServiceFor(active.agent)
       if (planMode === undefined) throw new ProtocolError('PLAN_MODE_UNAVAILABLE', 'planMode service is not available')
       const result = planMode.set(active.agent, params.active)
       const status = await buildStatus(active.agent, active.session)

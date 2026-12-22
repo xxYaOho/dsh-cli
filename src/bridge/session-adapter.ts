@@ -24,6 +24,7 @@ import type {
 import type {
   DshAgent,
   DshAgentHandle,
+  DshAgentPresets,
   DshAssistantStreamEvent,
   DshContext,
   DshDisposer,
@@ -377,14 +378,42 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (selection === undefined) {
         throw new ProtocolError('NO_MODEL_SELECTED', 'No model was selected by the caller or default profile')
       }
+      if (params.initialMode === 'cordis') {
+        throw new ProtocolError('INVALID_MODE', 'Mode "cordis" is disabled in dst')
+      }
+      const presets = getOptionalService<DshAgentPresets>(ctx, 'agentPresets')
+      let resolvedPresetId: string | undefined
+      if (presets !== undefined) {
+        try {
+          const resolved = await presets.resolve(params.initialMode)
+          resolvedPresetId = resolved.id
+        } catch (error) {
+          throw new ProtocolError(
+            'INVALID_MODE',
+            error instanceof Error ? error.message : `Unknown mode: ${String(params.initialMode)}`,
+          )
+        }
+      } else if (params.initialMode !== undefined && params.initialMode !== 'standard') {
+        throw new ProtocolError('MODE_UNAVAILABLE', 'agentPresets service is not available')
+      }
       await releaseActive()
       const sessionId = randomUUID()
       let handle: DshAgentHandle
       try {
         handle = await ctx.agents.create({
           sessionId,
-          meta: { cwd: params.cwd },
+          meta: {
+            cwd: params.cwd,
+            ...(resolvedPresetId === undefined ? {} : { agentPreset: resolvedPresetId }),
+          },
           agentOptions: selection,
+          ...(presets === undefined
+            ? {}
+            : {
+                setup: async (agentCtx) => {
+                  await presets.mount(agentCtx, resolvedPresetId)
+                },
+              }),
         })
       } catch (error) {
         mapAgentError(error)
@@ -429,9 +458,19 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         installed = activeSession
       } else {
         await releaseActive()
+        const presets = getOptionalService<DshAgentPresets>(ctx, 'agentPresets')
         let handle: DshAgentHandle
         try {
-          handle = await ctx.agents.resume({ resumeSessionId: params.sessionId })
+          handle = await ctx.agents.resume({
+            resumeSessionId: params.sessionId,
+            ...(presets === undefined
+              ? {}
+              : {
+                  setup: async (agentCtx, agent) => {
+                    await presets.mount(agentCtx, presets.presetForSession(agent.session) ?? undefined)
+                  },
+                }),
+          })
         } catch (error) {
           mapAgentError(error)
         }
@@ -477,7 +516,9 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (active.agent.status !== 'idle') {
         throw new ProtocolError('AGENT_BUSY', 'The active agent is not idle')
       }
-      const compaction = getOptionalService<DshCompaction>(ctx, 'compaction')
+      const presets = getOptionalService<DshAgentPresets>(ctx, 'agentPresets')
+      const compaction = presets?.serviceFor<DshCompaction>(active.agent, 'compaction')
+        ?? getOptionalService<DshCompaction>(ctx, 'compaction')
       if (compaction === undefined) throw new ProtocolError('COMPACTION_UNAVAILABLE', 'compaction service is not available')
       let result
       try {

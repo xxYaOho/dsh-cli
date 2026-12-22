@@ -24,10 +24,29 @@ test('ensureBaseProfile creates minimal dsh-base profile idempotently without to
     const manifest = JSON.parse(fs.readFileSync(first.manifestPath, 'utf8')) as {
       dsh: { profile: { bundles: string[] } }
     }
-    assert.deepEqual(manifest.dsh.profile.bundles, ['@deepseek-ai/dsh-base'])
+    assert.deepEqual(manifest.dsh.profile.bundles, [
+      '@deepseek-ai/dsh-base',
+      '@deepseek-ai/dsh-sdk-app',
+      '@deepseek-ai/dsh-sdk-preset',
+    ])
 
     const second = ensureBaseProfile(dshHome)
     assert.equal(second.created, false)
+
+    // Upgrades legacy 1-bundle dsh-base profile manifest in place
+    fs.writeFileSync(
+      first.manifestPath,
+      JSON.stringify({ private: true, dsh: { profile: { bundles: ['@deepseek-ai/dsh-base'] } } }) + '\n',
+    )
+    ensureBaseProfile(dshHome)
+    const upgraded = JSON.parse(fs.readFileSync(first.manifestPath, 'utf8')) as {
+      dsh: { profile: { bundles: string[] } }
+    }
+    assert.deepEqual(upgraded.dsh.profile.bundles, [
+      '@deepseek-ai/dsh-base',
+      '@deepseek-ai/dsh-sdk-app',
+      '@deepseek-ai/dsh-sdk-preset',
+    ])
 
     // Verify existing files untouched
     assert.equal(fs.readFileSync(path.join(dshHome, '.credentials.yaml'), 'utf8'), 'refs:\n  KEEP: secret\n')

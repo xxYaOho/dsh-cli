@@ -132,6 +132,7 @@ export class MockEngine implements ClientEngine {
       effort: options.initialStatus?.effort ?? firstModel?.reasoning?.defaultEffort ?? 'medium',
       routeSource: options.routeSource ?? options.initialStatus?.routeSource ?? 'default',
       permission: options.initialStatus?.permission ?? 'workspace-write',
+      mode: options.initialStatus?.mode ?? 'standard',
       planMode: options.initialStatus?.planMode ?? false,
       cwd: options.initialStatus?.cwd ?? '/tmp/mock-repo',
       branch: options.initialStatus?.branch ?? 'main',
@@ -149,6 +150,12 @@ export class MockEngine implements ClientEngine {
         { name: 'workspace-write', label: 'Workspace Write' },
         { name: 'auto', label: 'Auto Review' },
         { name: 'danger-full-access', label: 'Full Access' },
+      ],
+      modes: [
+        { id: 'standard', name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
+        { id: 'chat', name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
+        { id: 'ptc', name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
+        { id: 'minimal', name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
       ],
       skills: options.skills ?? [
         { name: 'go-spec', description: 'Layered spec planning' },
@@ -225,6 +232,9 @@ export class MockEngine implements ClientEngine {
       model: params.initialSelection?.model ?? this.baseStatus.model,
       effort: params.initialSelection?.effort ?? this.baseStatus.effort,
       permission: params.initialPermission ?? this.baseStatus.permission,
+      mode: params.initialMode ?? this.baseStatus.mode ?? 'standard',
+      planMode: false,
+      planPending: undefined,
     }
     this.sessions.set(sessionId, { status, history: [] })
     this.worktrees.set(sessionId, [
@@ -442,6 +452,9 @@ export class MockEngine implements ClientEngine {
   async setPlanMode(params: ConfigSetPlanModeParams) {
     this.assertOpen()
     const record = this.requireSession(params.sessionId)
+    if (record.status.mode === 'chat' || record.status.mode === 'minimal') {
+      throw new ProtocolError('PLAN_MODE_UNAVAILABLE', `planMode is not available in ${record.status.mode} mode`)
+    }
     if (record.status.planMode === params.active && !record.status.planPending) {
       return { result: 'noop' as const, status: { ...record.status } }
     }
