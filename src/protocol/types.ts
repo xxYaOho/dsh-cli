@@ -1,0 +1,514 @@
+/**
+ * Shared protocol and domain contracts for dsh-cli.
+ * Zero @deepseek-ai/* dependencies — serves as the sole boundary between
+ * frontend (cli/tui) and backend (bridge).
+ */
+
+export const PI_AI_THINKING_LEVELS = [
+  'off',
+  'minimal',
+  'low',
+  'medium',
+  'high',
+  'xhigh',
+  'max',
+] as const
+
+export type PiAiThinkingLevel = (typeof PI_AI_THINKING_LEVELS)[number]
+
+export const APPROVAL_OUTCOMES = [
+  'allowed-once',
+  'rejected',
+  'cancelled',
+  'unavailable',
+] as const
+
+export type ApprovalOutcome = (typeof APPROVAL_OUTCOMES)[number]
+
+export type PlanModeResult = 'committed' | 'queued' | 'cancelled' | 'noop'
+
+export interface ModelSelectionOverride {
+  provider?: string
+  model?: string
+  /** Adapter-owned opaque ReasoningEffortId */
+  effort?: string
+}
+
+export interface StatusSnapshot {
+  provider: string
+  model: string
+  effort?: string
+  routeSource: string
+  permission: string
+  planMode: boolean
+  planPending?: boolean
+  cwd: string
+  branch?: string
+  worktreePath?: string
+  contextTokens?: number
+  contextWindow?: number
+  contextPercent?: number
+}
+
+export interface FileDiff {
+  path: string
+  oldText: string | null
+  newText: string
+}
+
+export interface AskUserQuestionOption {
+  label: string
+  description?: string
+}
+
+export interface AskUserQuestionItem {
+  id: string
+  question: string
+  detail?: string
+  header?: string
+  options?: AskUserQuestionOption[]
+  multiSelect?: boolean
+}
+
+export interface AskUserQuestionAnswerItem {
+  id: string
+  selected: string[]
+  custom?: string
+}
+
+export interface AskUserQuestionAnswer {
+  answers: AskUserQuestionAnswerItem[]
+}
+
+export interface ReasoningEffortOption {
+  /** Opaque stable ReasoningEffortId accepted by DSH */
+  id: string
+  name: string
+  description?: string
+}
+
+export interface ProviderModelEntry {
+  id: string
+  name: string
+  description?: string
+  contextWindow?: number
+  reasoning?: {
+    efforts: ReasoningEffortOption[]
+    defaultEffort?: string
+  }
+}
+
+export interface ProviderCatalogEntry {
+  id: string
+  displayName?: string
+  models: ProviderModelEntry[]
+  error?: string
+}
+
+export interface PermissionCatalogEntry {
+  name: string
+  label?: string
+  description?: string
+}
+
+export interface SkillCatalogEntry {
+  name: string
+  description: string
+}
+
+export interface McpServerStatus {
+  name: string
+  status: string
+  toolCount?: number
+  lastError?: string
+}
+
+export interface RuntimeCapabilities {
+  autoReview: boolean
+  worktree: boolean
+  mcp: boolean
+  planMode: boolean
+  compaction: boolean
+}
+
+export interface RuntimeInitParams {
+  /** Remaining startup budget in ms shared from supervisor */
+  timeoutMs?: number
+  /** Human-readable description of effective CLI/Env route source */
+  routeSource?: string
+}
+
+export interface RuntimeInitResult {
+  dshVersion: string
+  routeSource: string
+  providers: ProviderCatalogEntry[]
+  permissions: PermissionCatalogEntry[]
+  skills: SkillCatalogEntry[]
+  mcpServers: McpServerStatus[]
+  capabilities: RuntimeCapabilities
+}
+
+export interface RuntimeShutdownResult {
+  ok: true
+}
+
+export interface SessionCreateParams {
+  cwd: string
+  initialSelection?: ModelSelectionOverride
+  initialPermission?: string
+}
+
+export interface SessionCreateResult {
+  sessionId: string
+  status: StatusSnapshot
+}
+
+export interface SessionListItem {
+  id: string
+  title?: string
+  cwd?: string
+  updatedAt?: string
+  live?: boolean
+}
+
+export interface SessionListResult {
+  sessions: SessionListItem[]
+}
+
+export interface HistoryToolEntry {
+  callId: string
+  name: string
+  ok: boolean
+  summary: string
+  diffs?: FileDiff[]
+  error?: string
+}
+
+export interface HistoryTurn {
+  turnId: string
+  userText: string
+  thinkingText?: string
+  assistantText: string
+  tools: HistoryToolEntry[]
+}
+
+export interface SessionResumeParams {
+  sessionId: string
+  maxRecentTurns?: number
+  overrideSelection?: ModelSelectionOverride
+  overridePermission?: string
+}
+
+export interface SessionResumeResult {
+  sessionId: string
+  status: StatusSnapshot
+  history: {
+    totalTurns: number
+    omittedTurns: number
+    turns: HistoryTurn[]
+  }
+}
+
+export interface SessionCompactParams {
+  sessionId: string
+}
+
+export interface SessionCompactResult {
+  compacted: boolean
+  summarySeq?: number
+  shadowedTokenCount?: number
+}
+
+export interface TurnSendParams {
+  sessionId: string
+  /** Original prompt text (preserves /skill /skill and normalized @path tokens) */
+  text: string
+  files: string[]
+  mode: 'followup' | 'steer'
+}
+
+export interface TurnSendResult {
+  accepted: true
+}
+
+export interface TurnCancelParams {
+  sessionId: string
+}
+
+export interface TurnCancelResult {
+  cancelled: boolean
+}
+
+export interface ApprovalRespondParams {
+  requestId: string
+  outcome: ApprovalOutcome
+}
+
+export interface ApprovalRespondResult {
+  ok: true
+}
+
+export interface QuestionRespondParams {
+  requestId: string
+  answer: AskUserQuestionAnswer
+}
+
+export interface QuestionRespondResult {
+  ok: true
+}
+
+export interface ConfigSetModelParams {
+  sessionId: string
+  provider: string
+  model: string
+}
+
+export interface ConfigSetModelResult {
+  status: StatusSnapshot
+  efforts: ReasoningEffortOption[]
+  defaultEffort?: string
+}
+
+export interface ConfigSetEffortParams {
+  sessionId: string
+  effort: string
+}
+
+export interface ConfigSetEffortResult {
+  status: StatusSnapshot
+}
+
+export interface ConfigSetPermissionParams {
+  sessionId: string
+  preset: string
+}
+
+export interface ConfigSetPermissionResult {
+  status: StatusSnapshot
+}
+
+export interface ConfigSetPlanModeParams {
+  sessionId: string
+  active: boolean
+}
+
+export interface ConfigSetPlanModeResult {
+  result: PlanModeResult
+  status: StatusSnapshot
+}
+
+export interface WorktreeEntry {
+  path: string
+  branch?: string
+  name?: string
+  active: boolean
+  managed: boolean
+}
+
+export interface WorktreeListParams {
+  sessionId: string
+}
+
+export interface WorktreeListResult {
+  isGitRepo: boolean
+  repositoryRoot?: string
+  currentPath: string
+  items: WorktreeEntry[]
+}
+
+export type WorktreeActionParams =
+  | { sessionId: string; action: 'create'; name?: string; from?: string }
+  | { sessionId: string; action: 'enter'; name: string }
+  | { sessionId: string; action: 'exit' }
+
+export interface WorktreeActionResult {
+  path: string
+  branch?: string
+  repositoryRoot?: string
+  status: StatusSnapshot
+}
+
+export interface McpStatusParams {
+  restart?: string
+}
+
+export interface McpStatusResult {
+  servers: McpServerStatus[]
+}
+
+export interface BridgeMethodMap {
+  'runtime.init': { params: RuntimeInitParams; result: RuntimeInitResult }
+  'runtime.shutdown': { params: Record<string, never>; result: RuntimeShutdownResult }
+  'session.create': { params: SessionCreateParams; result: SessionCreateResult }
+  'session.list': { params: Record<string, never>; result: SessionListResult }
+  'session.resume': { params: SessionResumeParams; result: SessionResumeResult }
+  'session.compact': { params: SessionCompactParams; result: SessionCompactResult }
+  'turn.send': { params: TurnSendParams; result: TurnSendResult }
+  'turn.cancel': { params: TurnCancelParams; result: TurnCancelResult }
+  'approval.respond': { params: ApprovalRespondParams; result: ApprovalRespondResult }
+  'question.respond': { params: QuestionRespondParams; result: QuestionRespondResult }
+  'config.setModel': { params: ConfigSetModelParams; result: ConfigSetModelResult }
+  'config.setEffort': { params: ConfigSetEffortParams; result: ConfigSetEffortResult }
+  'config.setPermission': { params: ConfigSetPermissionParams; result: ConfigSetPermissionResult }
+  'config.setPlanMode': { params: ConfigSetPlanModeParams; result: ConfigSetPlanModeResult }
+  'worktree.list': { params: WorktreeListParams; result: WorktreeListResult }
+  'worktree.action': { params: WorktreeActionParams; result: WorktreeActionResult }
+  'mcp.status': { params: McpStatusParams; result: McpStatusResult }
+}
+
+export type BridgeMethod = keyof BridgeMethodMap
+
+export const BRIDGE_METHODS = [
+  'runtime.init',
+  'runtime.shutdown',
+  'session.create',
+  'session.list',
+  'session.resume',
+  'session.compact',
+  'turn.send',
+  'turn.cancel',
+  'approval.respond',
+  'question.respond',
+  'config.setModel',
+  'config.setEffort',
+  'config.setPermission',
+  'config.setPlanMode',
+  'worktree.list',
+  'worktree.action',
+  'mcp.status',
+] as const satisfies readonly BridgeMethod[]
+
+export type BridgeEvent =
+  | { kind: 'turn.started'; sessionId: string; turnId: string }
+  | { kind: 'text.delta'; turnId: string; channel: 'assistant' | 'thinking'; text: string }
+  | { kind: 'tool.call.delta'; turnId: string; callId: string; name?: string; argumentsDelta: string }
+  | { kind: 'tool.started'; turnId: string; callId: string; name: string; argumentsJson: string }
+  | {
+      kind: 'tool.finished'
+      turnId: string
+      callId: string
+      name: string
+      ok: boolean
+      summary: string
+      diffs?: FileDiff[]
+      error?: string
+    }
+  | {
+      kind: 'approval.requested'
+      requestId: string
+      toolName: string
+      callId?: string
+      reason?: string
+      displayReason?: string
+    }
+  | { kind: 'question.requested'; requestId: string; questions: AskUserQuestionItem[] }
+  | { kind: 'mcp.updated'; servers: McpServerStatus[] }
+  | { kind: 'status.updated'; status: StatusSnapshot }
+  | { kind: 'turn.finished'; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string }
+
+export interface WireError {
+  code: string
+  message: string
+}
+
+export type WireMessage =
+  | { type: 'req'; id: string; method: BridgeMethod; params: unknown }
+  | { type: 'res'; id: string; ok: true; result: unknown }
+  | { type: 'res'; id: string; ok: false; error: WireError }
+  | { type: 'event'; seq: number; event: BridgeEvent }
+
+export class ProtocolError extends Error {
+  readonly code: string
+
+  constructor(code: string, message: string, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'ProtocolError'
+    this.code = code
+  }
+}
+
+export interface DisconnectInfo {
+  reason: string
+  code?: number | null
+  signal?: string | null
+  logPath?: string
+}
+
+export interface ClientEngine {
+  init(params?: RuntimeInitParams): Promise<RuntimeInitResult>
+  shutdown(): Promise<RuntimeShutdownResult>
+  createSession(params: SessionCreateParams): Promise<SessionCreateResult>
+  listSessions(): Promise<SessionListResult>
+  resumeSession(params: SessionResumeParams): Promise<SessionResumeResult>
+  compactSession(params: SessionCompactParams): Promise<SessionCompactResult>
+  sendTurn(params: TurnSendParams): Promise<TurnSendResult>
+  cancelTurn(params: TurnCancelParams): Promise<TurnCancelResult>
+  respondApproval(params: ApprovalRespondParams): Promise<ApprovalRespondResult>
+  respondQuestion(params: QuestionRespondParams): Promise<QuestionRespondResult>
+  setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>
+  setEffort(params: ConfigSetEffortParams): Promise<ConfigSetEffortResult>
+  setPermission(params: ConfigSetPermissionParams): Promise<ConfigSetPermissionResult>
+  setPlanMode(params: ConfigSetPlanModeParams): Promise<ConfigSetPlanModeResult>
+  listWorktrees(params: WorktreeListParams): Promise<WorktreeListResult>
+  runWorktreeAction(params: WorktreeActionParams): Promise<WorktreeActionResult>
+  getMcpStatus(params?: McpStatusParams): Promise<McpStatusResult>
+  onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void
+  onDisconnect(listener: (info: DisconnectInfo) => void): () => void
+  close(): void
+}
+
+export type McpServerSpec =
+  | {
+      transport: 'stdio'
+      command: string
+      args?: string[]
+      env?: Record<string, string>
+      cwd?: string
+      enabled?: boolean
+      startupTimeoutMs?: number
+      reconnect?: {
+        enabled: boolean
+        initialDelayMs: number
+        maxDelayMs: number
+        maxAttempts: number
+      }
+      toolLoading?: 'eager' | 'lazy'
+    }
+  | {
+      transport: 'streamable-http'
+      url: string
+      headers?: Record<string, string>
+      enabled?: boolean
+      startupTimeoutMs?: number
+    }
+
+export interface CustomRouteConfig {
+  provider: string
+  displayName?: string
+  apiKeyEnv: string
+  api: string
+  baseURL: string
+  models: string[]
+  contextWindow?: number
+  maxTokens?: number
+  reasoningEfforts: PiAiThinkingLevel[] | false
+}
+
+export interface LaunchConfig {
+  resolvedCwd: string
+  dshBin: string
+  dshHome: string
+  configDir: string
+  startupTimeoutMs: number
+  routeSource: string
+  ephemeral: boolean
+  useEphemeralCredentials: boolean
+  selection: ModelSelectionOverride
+  customRoute?: CustomRouteConfig
+  permission?: string
+  continueLatest: boolean
+  resumeSessionId?: string
+  worktreeName?: string | true
+  showHelp: boolean
+  showVersion: boolean
+}

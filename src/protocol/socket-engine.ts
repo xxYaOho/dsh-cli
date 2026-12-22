@@ -1,0 +1,92 @@
+/**
+ * High-level ClientEngine adapter over NdjsonSocketClient.
+ * Exposes all 17 typed Bridge RPCs, event subscriptions, and disconnect handling.
+ */
+
+import type { NdjsonSocketClient } from './ndjson.js'
+import type {
+  ApprovalRespondParams,
+  BridgeEvent,
+  ClientEngine,
+  ConfigSetEffortParams,
+  ConfigSetModelParams,
+  ConfigSetPermissionParams,
+  ConfigSetPlanModeParams,
+  DisconnectInfo,
+  McpStatusParams,
+  QuestionRespondParams,
+  RuntimeInitParams,
+  SessionCompactParams,
+  SessionCreateParams,
+  SessionResumeParams,
+  TurnCancelParams,
+  TurnSendParams,
+  WorktreeActionParams,
+  WorktreeListParams,
+} from './types.js'
+
+export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngine {
+  return {
+    init(params: RuntimeInitParams = {}) {
+      const timeoutMs = params.timeoutMs && params.timeoutMs > 0 ? params.timeoutMs + 2000 : undefined
+      return client.request('runtime.init', params, timeoutMs ? { timeoutMs } : undefined)
+    },
+    shutdown() {
+      return client.request('runtime.shutdown', {}, { timeoutMs: 10_000 })
+    },
+    createSession(params: SessionCreateParams) {
+      return client.request('session.create', params)
+    },
+    listSessions() {
+      return client.request('session.list', {})
+    },
+    resumeSession(params: SessionResumeParams) {
+      return client.request('session.resume', params)
+    },
+    compactSession(params: SessionCompactParams) {
+      return client.request('session.compact', params, { timeoutMs: 45_000 })
+    },
+    sendTurn(params: TurnSendParams) {
+      return client.request('turn.send', params)
+    },
+    cancelTurn(params: TurnCancelParams) {
+      return client.request('turn.cancel', params, { timeoutMs: 15_000 })
+    },
+    respondApproval(params: ApprovalRespondParams) {
+      return client.request('approval.respond', params)
+    },
+    respondQuestion(params: QuestionRespondParams) {
+      return client.request('question.respond', params)
+    },
+    setModel(params: ConfigSetModelParams) {
+      return client.request('config.setModel', params)
+    },
+    setEffort(params: ConfigSetEffortParams) {
+      return client.request('config.setEffort', params)
+    },
+    setPermission(params: ConfigSetPermissionParams) {
+      return client.request('config.setPermission', params)
+    },
+    setPlanMode(params: ConfigSetPlanModeParams) {
+      return client.request('config.setPlanMode', params)
+    },
+    listWorktrees(params: WorktreeListParams) {
+      return client.request('worktree.list', params)
+    },
+    runWorktreeAction(params: WorktreeActionParams) {
+      return client.request('worktree.action', params, { timeoutMs: 30_000 })
+    },
+    getMcpStatus(params: McpStatusParams = {}) {
+      return client.request('mcp.status', params, { timeoutMs: 20_000 })
+    },
+    onEvent(listener: (event: BridgeEvent, seq: number) => void) {
+      return client.onEvent(listener)
+    },
+    onDisconnect(listener: (info: DisconnectInfo) => void) {
+      return client.onDisconnect(listener)
+    },
+    close() {
+      client.close()
+    },
+  }
+}
