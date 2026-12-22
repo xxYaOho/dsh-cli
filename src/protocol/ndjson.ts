@@ -272,6 +272,7 @@ export class NdjsonSocketClient {
   private readonly socketPath: string
   private readonly maxLineBytes: number
   private readonly defaultTimeoutMs: number
+  private readonly defaultLogPath?: string
   private socket: net.Socket | null = null
   private nextId = 0
   private readonly pending = new Map<string, PendingRequest>()
@@ -282,11 +283,12 @@ export class NdjsonSocketClient {
 
   constructor(
     socketPath: string,
-    options?: { maxLineBytes?: number; defaultTimeoutMs?: number },
+    options?: { maxLineBytes?: number; defaultTimeoutMs?: number; logPath?: string },
   ) {
     this.socketPath = socketPath
     this.maxLineBytes = options?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES
     this.defaultTimeoutMs = options?.defaultTimeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS
+    this.defaultLogPath = options?.logPath
   }
 
   async connect(signal?: AbortSignal): Promise<void> {
@@ -460,13 +462,17 @@ export class NdjsonSocketClient {
   private handleDisconnect(info: DisconnectInfo): void {
     if (this.disconnected) return
     this.disconnected = true
-    const err = new ProtocolError('SOCKET_CLOSED', info.reason)
+    const enriched: DisconnectInfo =
+      info.logPath === undefined && this.defaultLogPath !== undefined
+        ? { ...info, logPath: this.defaultLogPath }
+        : info
+    const err = new ProtocolError('SOCKET_CLOSED', enriched.reason)
     for (const [id, entry] of this.pending) {
       this.pending.delete(id)
       entry.reject(err)
     }
     for (const listener of this.disconnectListeners) {
-      listener(info)
+      listener(enriched)
     }
   }
 }

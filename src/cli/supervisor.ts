@@ -184,7 +184,7 @@ async function waitForSocketAndConnect(
       )
     }
     if (fs.existsSync(socketPath)) {
-      const client = new NdjsonSocketClient(socketPath)
+      const client = new NdjsonSocketClient(socketPath, { logPath })
       try {
         await client.connect(signal)
         return client

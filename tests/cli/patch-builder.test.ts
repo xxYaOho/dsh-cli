@@ -99,6 +99,7 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
 
     assert.ok(overrideBuilt.ephemeralCredentialsPath)
     assert.equal(fs.statSync(overrideBuilt.ephemeralCredentialsPath).mode & 0o777, 0o600)
+    assert.equal(fs.readFileSync(overrideBuilt.ephemeralCredentialsPath, 'utf8'), 'version: 1\nrefs: {}\n')
     assert.equal(fs.statSync(overrideBuilt.patchPath).mode & 0o777, 0o600)
 
     const patchText = fs.readFileSync(overrideBuilt.patchPath, 'utf8')

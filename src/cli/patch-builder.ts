@@ -47,7 +47,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
 
   if (config.useEphemeralCredentials) {
     ephemeralCredentialsPath = path.join(runDir, 'ephemeral-credentials.yaml')
-    fs.writeFileSync(ephemeralCredentialsPath, 'refs: {}\n', { mode: 0o600 })
+    fs.writeFileSync(ephemeralCredentialsPath, 'version: 1\nrefs: {}\n', { mode: 0o600 })
     fs.chmodSync(ephemeralCredentialsPath, 0o600)
     patchDocument.push({
       id: 'credentials',

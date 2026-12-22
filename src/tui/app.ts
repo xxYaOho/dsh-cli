@@ -244,11 +244,8 @@ export class DshTuiApp {
   async exitGracefully(): Promise<void> {
     if (this.exited) return
     this.exited = true
-    try {
-      await this.options.onRequestExit?.()
-    } finally {
-      this.tui.stop()
-    }
+    await this.dispose()
+    await this.options.onRequestExit?.()
   }
 
   handleEvent(event: BridgeEvent): void {
@@ -259,6 +256,7 @@ export class DshTuiApp {
         this.runningState = true
         this.cancellingState = false
         this.turnId = event.turnId
+        this.lastFinishedTurnId = null
         this.activeAssistantMd = null
         this.activeThinkingMd = null
         this.assistantText = ''
@@ -369,8 +367,9 @@ export class DshTuiApp {
         break
 
       case 'turn.finished': {
-        if (event.turnId === this.lastFinishedTurnId) break
-        this.lastFinishedTurnId = event.turnId
+        const finishKey = `${this.currentSessionId}:${event.turnId}`
+        if (finishKey === this.lastFinishedTurnId) break
+        this.lastFinishedTurnId = finishKey
         this.runningState = false
         this.cancellingState = false
         this.turnId = null
@@ -405,8 +404,10 @@ export class DshTuiApp {
     this.statusBar.setRunning(false)
     this.statusBar.setHint('后端已断开')
     const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
-    const logPart = info.logPath ? ` — 日志: ${info.logPath}` : ''
-    this.transcript.appendError(`后端连接已断开: ${info.reason}${codePart}${logPart}`)
+    this.transcript.appendError(`后端连接已断开: ${info.reason}${codePart}`)
+    if (info.logPath) {
+      this.transcript.appendNotice(`日志: ${info.logPath}`)
+    }
     this.tui.requestRender()
   }
 
@@ -520,6 +521,9 @@ export class DshTuiApp {
   }
 
   private async dispatchTurn(item: FollowUpItem): Promise<void> {
+    this.runningState = true
+    this.cancellingState = false
+    this.statusBar.setRunning(true)
     this.transcript.appendUserMessage(item.text)
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
@@ -761,6 +765,7 @@ export class DshTuiApp {
         initialPermission: this.currentStatus.permission,
       })
       this.currentSessionId = res.sessionId
+      this.lastFinishedTurnId = null
       this.currentStatus = { ...res.status }
       this.toolBox.clear()
       this.followUpQueue.length = 0
@@ -803,6 +808,7 @@ export class DshTuiApp {
     try {
       const res = await this.engine.resumeSession({ sessionId: id })
       this.currentSessionId = res.sessionId
+      this.lastFinishedTurnId = null
       this.currentStatus = { ...res.status }
       this.statusBar.setStatus(this.currentStatus)
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
