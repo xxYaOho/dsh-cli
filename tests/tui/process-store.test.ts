@@ -1,7 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import type { HistoryTurn } from '../../dist/protocol/types.js'
-import { TurnProcessStore } from '../../dist/tui/process-store.js'
+import {
+  foldProcessStepsForDisplay,
+  TurnProcessStore,
+  type ProcessBlock,
+  type ProcessPhaseBlock,
+} from '../../dist/tui/process-store.js'
 
 function readStarted(callId: string, path = `${callId}.ts`) {
   return { callId, name: 'read', argumentsJson: JSON.stringify({ path }) }
@@ -11,167 +16,195 @@ function readFinished(callId: string, ok = true, summary = 'ok') {
   return { callId, name: 'read', ok, summary, ...(ok ? {} : { error: summary }) }
 }
 
-function blockKinds(blocks: ReturnType<TurnProcessStore['flushAllPending']>): string[] {
-  return blocks.map((block) => block.kind)
+function firstPhase(blocks: readonly ProcessBlock[]): ProcessPhaseBlock {
+  const block = blocks[0]
+  assert.equal(block?.kind, 'phase')
+  assert.equal(blocks.length, 1)
+  return block as ProcessPhaseBlock
 }
 
-test('thinking and successful read-only tools flush at their barriers with deterministic timing', () => {
-  let now = 100
+test('phase aggregation folds thinking and successful work until the assistant barrier while preserving detailed steps', () => {
+  let now = 1000
   const store = new TurnProcessStore({ now: () => now })
   store.startTurn('turn-1', 'inspect')
 
-  store.appendThinkingDelta('# inspect\n')
-  now = 130
-  const first = store.recordToolStarted(readStarted('read-a'))
-  assert.deepEqual(first, [{ kind: 'thinking', text: '# inspect\n', durationMs: 30 }])
-
-  now = 145
-  assert.deepEqual(store.recordToolFinished(readFinished('read-a')), [])
-  now = 150
-  const flushed = store.flushExploreGroup()
-  assert.equal(flushed.length, 1)
-  assert.equal(flushed[0]?.kind, 'explore')
-  const tool = flushed[0]?.kind === 'explore' ? flushed[0].tools[0] : undefined
-  assert.equal(tool?.argumentsJson, '{"path":"read-a.ts"}')
-  assert.equal(tool?.finished, true)
-  assert.equal(tool?.ok, true)
-
-  const step = store.turns[0]?.steps.find((candidate) => candidate.kind === 'tool')
-  assert.equal(step?.kind === 'tool' ? step.durationMs : -1, 15)
-})
-
-test('only ok read-only tools enter pendingExplore; failed read flushes prior success before reporting itself', () => {
-  const store = new TurnProcessStore()
-  store.startTurn('turn-2')
-
-  store.recordToolStarted(readStarted('read-a'))
+  store.appendThinkingDelta('first thought ')
+  store.appendThinkingDelta('continued')
+  now = 1200
+  assert.deepEqual(store.recordToolStarted(readStarted('read-a')), [])
+  now = 1250
   assert.deepEqual(store.recordToolFinished(readFinished('read-a')), [])
   store.recordToolStarted(readStarted('read-b'))
-
-  const failed = store.recordToolFinished(readFinished('read-b', false, 'permission denied'))
-  assert.deepEqual(blockKinds(failed), ['explore', 'tool'])
-  const explored = failed[0]?.kind === 'explore' ? failed[0].tools : []
-  assert.deepEqual(explored.map((tool) => tool.callId), ['read-a'])
-  const error = failed[1]?.kind === 'tool' ? failed[1].tool : undefined
-  assert.equal(error?.callId, 'read-b')
-  assert.equal(error?.ok, false)
-  assert.equal(error?.error, 'permission denied')
-
-  assert.deepEqual(store.flushExploreGroup(), [])
-  const webResult = store.recordToolFinished({
-    callId: 'search-ok',
+  store.recordToolFinished(readFinished('read-b'))
+  store.appendThinkingDelta('second thought')
+  now = 1400
+  store.recordToolStarted({
+    callId: 'bash-1',
+    name: 'bash',
+    argumentsJson: '{"command":"pnpm test"}',
+  })
+  now = 1500
+  store.recordToolFinished({ callId: 'bash-1', name: 'bash', ok: true, summary: 'ok output' })
+  store.recordToolStarted({
+    callId: 'skill-1',
+    name: 'skill',
+    argumentsJson: '{"name":"yes-wiki"}',
+  })
+  store.recordToolFinished({ callId: 'skill-1', name: 'skill', ok: true, summary: 'loaded' })
+  store.recordToolFinished({
+    callId: 'search-1',
     name: 'web_search',
     ok: true,
     summary: 'results',
   })
-  assert.deepEqual(blockKinds(webResult), ['tool'])
-  assert.equal(webResult[0]?.kind === 'tool' ? webResult[0].tool.callId : undefined, 'search-ok')
-})
-
-test('a non-read tool flushes only completed parallel reads and keeps unfinished reads active', () => {
-  const store = new TurnProcessStore()
-  store.startTurn('turn-3')
-  store.recordToolStarted(readStarted('read-a'))
-  store.recordToolStarted(readStarted('read-b'))
-  assert.deepEqual(store.recordToolFinished(readFinished('read-a')), [])
-
-  const barrier = store.recordToolStarted({
+  store.recordToolStarted({
     callId: 'edit-1',
     name: 'edit',
-    argumentsJson: '{"path":"app.ts"}',
+    argumentsJson: '{"path":"src/a.ts"}',
   })
-  assert.deepEqual(blockKinds(barrier), ['explore'])
-  assert.deepEqual(
-    barrier[0]?.kind === 'explore' ? barrier[0].tools.map((tool) => tool.callId) : [],
-    ['read-a'],
-  )
-
-  const edited = store.recordToolFinished({
+  store.recordToolFinished({
     callId: 'edit-1',
     name: 'edit',
     ok: true,
     summary: 'edited',
-    diffs: [{ path: 'app.ts', oldText: 'old', newText: 'new' }],
+    diffs: [{ path: 'src/a.ts', oldText: 'a', newText: 'b' }],
   })
-  assert.deepEqual(blockKinds(edited), ['edited'])
+  store.recordToolStarted(readStarted('read-fail'))
+  store.recordToolFinished(readFinished('read-fail', false, 'permission denied'))
 
-  assert.deepEqual(store.recordToolFinished(readFinished('read-b')), [])
-  const assistantBarrier = store.appendAssistantDelta('answer')
-  assert.deepEqual(blockKinds(assistantBarrier), ['explore'])
-  assert.deepEqual(
-    assistantBarrier[0]?.kind === 'explore' ? assistantBarrier[0].tools.map((tool) => tool.callId) : [],
-    ['read-b'],
-  )
-})
+  now = 2000
+  const blocks = store.appendAssistantDelta('answer')
+  const phase = firstPhase(blocks)
+  assert.equal(phase.durationMs, 1000)
+  assert.equal(phase.hadThinking, true)
+  assert.deepEqual(phase.counts, { commands: 1, reads: 2, searches: 1, skills: 1, tools: 0 })
+  assert.deepEqual(phase.edits.map((tool) => tool.callId), ['edit-1'])
+  assert.deepEqual(phase.failures.map((tool) => tool.callId), ['read-fail'])
+  assert.equal(phase.failures[0]?.error, 'permission denied')
+  assert.deepEqual(store.appendAssistantDelta(' continued'), [])
+  assert.deepEqual(store.finishTurn(), [])
 
-test('alternating segments flush in event order', () => {
-  const store = new TurnProcessStore()
-  store.startTurn('turn-4')
-  const outputs: string[] = []
-  store.appendThinkingDelta('first thought')
-  outputs.push(...blockKinds(store.recordToolStarted(readStarted('read-a'))))
-  store.recordToolFinished(readFinished('read-a'))
-  outputs.push(...blockKinds(store.appendThinkingDelta('second thought')))
-  outputs.push(...blockKinds(store.recordToolStarted({ callId: 'edit-1', name: 'edit', argumentsJson: '{}' })))
-  outputs.push(...blockKinds(store.recordToolFinished({
-    callId: 'edit-1',
-    name: 'edit',
-    ok: true,
-    summary: 'edited',
-    diffs: [{ path: 'a.ts', oldText: 'a', newText: 'b' }],
-  })))
-  store.appendAssistantDelta('final answer')
-  store.appendAssistantDelta(' continued')
-
-  assert.deepEqual(outputs, ['thinking', 'explore', 'thinking', 'edited'])
-  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), [
+  const steps = store.turns[0]?.steps ?? []
+  assert.deepEqual(steps.map((step) => step.kind), [
     'thinking',
     'tool',
+    'tool',
     'thinking',
+    'tool',
+    'tool',
+    'tool',
+    'tool',
     'tool',
     'assistant',
   ])
-  const assistant = store.turns[0]?.steps.at(-1)
-  assert.equal(assistant?.kind === 'assistant' ? assistant.text : '', 'final answer continued')
+  assert.equal(steps[0]?.kind === 'thinking' ? steps[0].text : '', 'first thought continued')
+  assert.equal(steps[1]?.kind === 'tool' ? steps[1].tool.argumentsJson : '', '{"path":"read-a.ts"}')
+  assert.equal(steps[5]?.kind === 'tool' ? steps[5].tool.argumentsJson : '', '{"name":"yes-wiki"}')
+  const lastStep = steps[steps.length - 1]
+  assert.equal(
+    lastStep?.kind === 'assistant' ? lastStep.text : '',
+    'answer continued',
+  )
 })
 
-test('a read completed during a write flushes before the write result in completion order', () => {
-  const store = new TurnProcessStore()
-  store.startTurn('turn-4b')
-  store.recordToolStarted(readStarted('read-a'))
-  store.recordToolStarted(readStarted('read-b'))
-  store.recordToolFinished(readFinished('read-a'))
-  assert.deepEqual(blockKinds(store.recordToolStarted({ callId: 'edit-1', name: 'edit', argumentsJson: '{}' })), ['explore'])
+test('thinking-only phases stay minimal and assistant deltas only flush once', () => {
+  let now = 500
+  const store = new TurnProcessStore({ now: () => now })
+  store.startTurn('turn-2')
+  store.appendThinkingDelta('only thinking')
+  now = 750
+  const blocks = store.finishTurn()
+  const phase = firstPhase(blocks)
+  assert.equal(phase.hadThinking, true)
+  assert.deepEqual(phase.counts, { commands: 0, reads: 0, searches: 0, skills: 0, tools: 0 })
+  assert.equal(phase.durationMs, 250)
+  assert.deepEqual(phase.edits, [])
+  assert.deepEqual(phase.failures, [])
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['thinking'])
 
-  assert.deepEqual(store.recordToolFinished(readFinished('read-b')), [])
-  const blocks = store.recordToolFinished({
+  const second = new TurnProcessStore({ now: () => now })
+  second.startTurn('turn-2b')
+  second.appendThinkingDelta('before answer')
+  now = 1000
+  assert.equal(firstPhase(second.appendAssistantDelta('answer')).hadThinking, true)
+  assert.deepEqual(second.appendAssistantDelta(' more'), [])
+  assert.deepEqual(second.finishTurn(), [])
+})
+
+test('phase buffers keep edits, failures and unfinished tools as high-signal items without double flushing', () => {
+  const store = new TurnProcessStore()
+  store.startTurn('turn-3')
+  store.recordToolStarted(readStarted('read-ok'))
+  store.recordToolFinished(readFinished('read-ok'))
+  store.recordToolStarted(readStarted('read-fail'))
+  store.recordToolFinished(readFinished('read-fail', false, 'permission denied'))
+  store.recordToolStarted({ callId: 'edit-1', name: 'edit', argumentsJson: '{"path":"a.ts"}' })
+  store.recordToolFinished({
     callId: 'edit-1',
     name: 'edit',
     ok: true,
     summary: 'edited',
-    diffs: [{ path: 'a.ts', oldText: 'a', newText: 'b' }],
+    diffs: [
+      { path: 'a.ts', oldText: 'a', newText: 'b' },
+      { path: 'b.ts', oldText: 'x', newText: 'y' },
+    ],
   })
-  assert.deepEqual(blockKinds(blocks), ['explore', 'edited'])
-  assert.equal(blocks[0]?.kind === 'explore' ? blocks[0].tools[0]?.callId : undefined, 'read-b')
+  store.recordToolStarted({ callId: 'edit-nodiff', name: 'edit', argumentsJson: '{"path":"c.ts"}' })
+  store.recordToolFinished({ callId: 'edit-nodiff', name: 'edit', ok: true, summary: 'no change' })
+  store.recordToolStarted({ callId: 'bash-ok', name: 'bash', argumentsJson: '{"command":"true"}' })
+  store.recordToolFinished({ callId: 'bash-ok', name: 'bash', ok: true, summary: 'ok' })
+  store.recordToolStarted({ callId: 'skill-ok', name: 'skill', argumentsJson: '{"skill":"yes-wiki"}' })
+  store.recordToolFinished({ callId: 'skill-ok', name: 'skill', ok: true, summary: 'ok' })
+  store.recordToolStarted({ callId: 'pending', name: 'bash', argumentsJson: '{"command":"sleep 10"}' })
+
+  const phase = firstPhase(store.flushAllPending())
+  assert.deepEqual(phase.counts, { commands: 1, reads: 1, searches: 0, skills: 1, tools: 1 })
+  assert.equal(phase.edits[0]?.diffs?.length, 2)
+  assert.deepEqual(phase.failures.map((tool) => tool.callId), ['read-fail', 'pending'])
+  assert.equal(phase.failures[1]?.finished, false)
+  assert.deepEqual(store.flushAllPending(), [])
+  assert.deepEqual(store.finishTurn('cancelled'), [])
+  assert.equal(store.turns[0]?.status, 'cancelled')
+  assert.equal(store.turns[0]?.steps.filter((step) => step.kind === 'tool').length, 7)
 })
 
-test('flushAllPending and finishTurn close active work once without losing unfinished tools', () => {
+test('assistant output closes a phase and subsequent work starts a new one', () => {
+  let now = 100
+  const store = new TurnProcessStore({ now: () => now })
+  store.startTurn('turn-4')
+  store.recordToolStarted(readStarted('read-a'))
+  store.recordToolFinished(readFinished('read-a'))
+  now = 200
+  const first = firstPhase(store.appendAssistantDelta('middle'))
+  assert.equal(first.counts.reads, 1)
+  assert.equal(first.durationMs, 100)
+
+  now = 250
+  store.recordToolStarted({ callId: 'bash-a', name: 'bash', argumentsJson: '{"command":"ls"}' })
+  now = 400
+  store.recordToolFinished({ callId: 'bash-a', name: 'bash', ok: true, summary: 'ok' })
+  const second = firstPhase(store.appendAssistantDelta('final'))
+  assert.equal(second.counts.commands, 1)
+  assert.equal(second.durationMs, 150)
+  assert.deepEqual(store.finishTurn(), [])
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['tool', 'assistant', 'tool', 'assistant'])
+})
+
+test('phase barriers flush completed work without swallowing active tools at turn end', () => {
   const store = new TurnProcessStore()
   store.startTurn('turn-5')
   store.recordToolStarted(readStarted('read-a'))
-  store.recordToolStarted(readStarted('read-b'))
   store.recordToolFinished(readFinished('read-a'))
+  store.recordToolStarted(readStarted('read-b'))
 
-  const blocks = store.flushAllPending()
-  assert.deepEqual(blockKinds(blocks), ['explore', 'tool'])
-  assert.deepEqual(blocks[0]?.kind === 'explore' ? blocks[0].tools.map((tool) => tool.callId) : [], ['read-a'])
-  const unfinished = blocks[1]?.kind === 'tool' ? blocks[1].tool : undefined
-  assert.equal(unfinished?.callId, 'read-b')
-  assert.equal(unfinished?.finished, false)
+  const atApproval = firstPhase(store.flushPhase())
+  assert.equal(atApproval.counts.reads, 1)
+  assert.deepEqual(atApproval.failures, [])
+  assert.deepEqual(store.flushPhase(), [])
 
-  assert.deepEqual(store.finishTurn('cancelled'), [])
-  assert.deepEqual(store.finishTurn('error'), [])
-  assert.equal(store.turns[0]?.status, 'cancelled')
+  const atEnd = firstPhase(store.finishTurn('cancelled'))
+  assert.deepEqual(atEnd.failures.map((tool) => tool.callId), ['read-b'])
+  assert.equal(atEnd.failures[0]?.finished, false)
   assert.equal(store.turns[0]?.steps.filter((step) => step.kind === 'tool').length, 2)
 })
 
@@ -181,8 +214,7 @@ test('duplicate tool results are ignored and time never becomes negative', () =>
   store.startTurn('turn-6')
   store.recordToolStarted({ callId: 'bash-1', name: 'bash', argumentsJson: '{"command":"true"}' })
   now = 150
-  const first = store.recordToolFinished({ callId: 'bash-1', name: 'bash', ok: true, summary: 'ok' })
-  assert.deepEqual(blockKinds(first), ['tool'])
+  store.recordToolFinished({ callId: 'bash-1', name: 'bash', ok: true, summary: 'ok' })
   assert.deepEqual(store.recordToolFinished({ callId: 'bash-1', name: 'bash', ok: true, summary: 'duplicate' }), [])
 
   const step = store.turns[0]?.steps.find((candidate) => candidate.kind === 'tool')
@@ -190,24 +222,25 @@ test('duplicate tool results are ignored and time never becomes negative', () =>
   assert.equal(step?.kind === 'tool' ? step.durationMs : -1, 0)
 
   now = 120
-  assert.deepEqual(store.finishTurn(), [])
+  assert.equal(firstPhase(store.finishTurn()).durationMs, 0)
   assert.equal(store.turns[0]?.endedAt, 200)
 })
 
 test('tool deltas are retained when the full started arguments are empty', () => {
   const store = new TurnProcessStore()
   store.startTurn('turn-7')
-  store.recordToolDelta('call-a', 'read', '{"path":"')
-  store.recordToolDelta('call-a', undefined, 'src/a.ts"}')
-  store.recordToolStarted({ callId: 'call-a', name: 'read', argumentsJson: '' })
-  store.recordToolFinished(readFinished('call-a'))
-  const block = store.flushExploreGroup()[0]
-  assert.equal(block?.kind === 'explore' ? block.tools[0]?.argumentsJson : undefined, '{"path":"src/a.ts"}')
+  store.recordToolDelta('call-a', 'skill', '{"name":"')
+  store.recordToolDelta('call-a', undefined, 'yes-wiki"}')
+  store.recordToolStarted({ callId: 'call-a', name: 'skill', argumentsJson: '' })
+  store.recordToolFinished({ callId: 'call-a', name: 'skill', ok: true, summary: 'loaded' })
+  const phase = firstPhase(store.finishTurn())
+  assert.equal(phase.counts.skills, 1)
+  const step = store.turns[0]?.steps[0]
+  assert.equal(step?.kind === 'tool' ? step.tool.argumentsJson : '', '{"name":"yes-wiki"}')
 })
 
-test('importResumeHistory replaces prior state, prefers steps and degrades to legacy fields', () => {
-  let now = 300
-  const store = new TurnProcessStore({ now: () => now })
+test('history phases fold the same way while importResumeHistory keeps every detailed step', () => {
+  const store = new TurnProcessStore()
   store.startTurn('live-turn')
   store.appendAssistantDelta('stale')
 
@@ -219,19 +252,41 @@ test('importResumeHistory replaces prior state, prefers steps and degrades to le
       assistantText: 'legacy answer',
       tools: [],
       steps: [
-        { kind: 'thinking', text: 'step thought' },
+        { kind: 'thinking', text: 'first thought' },
         {
           kind: 'tool',
           tool: {
-            callId: 'call-a',
+            callId: 'read-1',
+            name: 'read',
+            argumentsJson: '{"path":"a.ts"}',
+            ok: true,
+            summary: 'file',
+          },
+        },
+        {
+          kind: 'tool',
+          tool: {
+            callId: 'bash-1',
             name: 'bash',
-            argumentsJson: '{"command":"sleep 10"}',
-            finished: false,
-            ok: false,
-            summary: '',
+            argumentsJson: '{"command":"pnpm test"}',
+            ok: true,
+            summary: 'ok stdout',
           },
         },
         { kind: 'assistant', text: 'step answer' },
+        { kind: 'thinking', text: 'second thought' },
+        {
+          kind: 'tool',
+          tool: {
+            callId: 'bash-fail',
+            name: 'bash',
+            argumentsJson: '{"command":"false"}',
+            ok: false,
+            summary: 'command failed',
+            error: 'exit 1',
+          },
+        },
+        { kind: 'assistant', text: 'final answer' },
       ],
     },
     {
@@ -245,16 +300,28 @@ test('importResumeHistory replaces prior state, prefers steps and degrades to le
   store.importResumeHistory(history)
 
   assert.deepEqual(store.turns.map((turn) => turn.turnId), ['history-1', 'history-2'])
-  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['thinking', 'tool', 'assistant'])
-  const resumedTool = store.turns[0]?.steps[1]
-  assert.equal(resumedTool?.kind === 'tool' ? resumedTool.tool.argumentsJson : undefined, '{"command":"sleep 10"}')
-  assert.equal(resumedTool?.kind === 'tool' ? resumedTool.tool.finished : undefined, false)
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), [
+    'thinking',
+    'tool',
+    'tool',
+    'assistant',
+    'thinking',
+    'tool',
+    'assistant',
+  ])
+  const firstDisplay = foldProcessStepsForDisplay(store.turns[0]?.steps ?? [])
+  assert.deepEqual(firstDisplay.map((block) => block.kind), ['phase', 'assistant', 'phase', 'assistant'])
+  const phaseOne = firstDisplay[0]
+  assert.equal(phaseOne?.kind === 'phase' ? phaseOne.counts.reads : -1, 1)
+  assert.equal(phaseOne?.kind === 'phase' ? phaseOne.counts.commands : -1, 1)
+  assert.equal(phaseOne?.kind === 'phase' ? phaseOne.durationMs : 1, undefined)
+  const phaseTwo = firstDisplay[2]
+  assert.equal(phaseTwo?.kind === 'phase' ? phaseTwo.failures[0]?.callId : '', 'bash-fail')
+  assert.equal(phaseTwo?.kind === 'phase' ? phaseTwo.failures[0]?.error : '', 'exit 1')
 
   assert.deepEqual(store.turns[1]?.steps.map((step) => step.kind), ['thinking', 'tool', 'assistant'])
-  const legacyTool = store.turns[1]?.steps[1]
-  assert.equal(legacyTool?.kind === 'tool' ? legacyTool.tool.finished : undefined, true)
+  assert.equal(store.turns[1]?.steps[1]?.kind === 'tool' ? store.turns[1].steps[1].tool.finished : undefined, true)
 
   store.clear()
   assert.equal(store.turns.length, 0)
-  now += 1
 })

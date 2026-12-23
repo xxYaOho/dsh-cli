@@ -333,6 +333,7 @@ function extractTarget(name: string, argsText: string, args: JsonRecord | undefi
   if (name === 'bash' || name === 'pwsh' || name === 'run_code') {
     return stringArg(['command', 'code'])
   }
+  if (name === 'skill') return stringArg(['name', 'skill'])
   if (name === 'send_message') return stringArg(['message', 'target', 'agent', 'name'])
   if (name === 'wait_agent') return stringArg(['ids', 'id', 'name', 'agent'])
   if (name.includes('subagent')) return stringArg(['agent', 'description', 'prompt', 'task'])

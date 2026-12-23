@@ -36,11 +36,31 @@ export interface ProcessTurnRecord {
   steps: ProcessStep[]
 }
 
+export interface ProcessPhaseCounts {
+  commands: number
+  reads: number
+  searches: number
+  skills: number
+  tools: number
+}
+
+export interface ProcessPhaseBlock {
+  kind: 'phase'
+  durationMs?: number
+  hadThinking: boolean
+  counts: ProcessPhaseCounts
+  edits: HistoryToolEntry[]
+  failures: HistoryToolEntry[]
+}
+
 export type ProcessBlock =
+  | ProcessPhaseBlock
   | { kind: 'thinking'; text: string; durationMs: number }
   | { kind: 'explore'; tools: HistoryToolEntry[] }
   | { kind: 'edited'; tool: HistoryToolEntry }
   | { kind: 'tool'; tool: HistoryToolEntry }
+
+export type ProcessDisplayBlock = ProcessPhaseBlock | { kind: 'assistant'; text: string }
 
 export interface TurnProcessStoreOptions {
   now?: () => number
@@ -66,10 +86,6 @@ interface ThinkingBuffer {
   startedAt: number
 }
 
-interface PendingExploreEntry {
-  tool: HistoryToolEntry
-}
-
 interface ActiveTool {
   name: string
   argumentsJson: string
@@ -79,8 +95,8 @@ interface ActiveTool {
 
 interface ActiveTurn {
   record: ProcessTurnRecord
+  phase: PhaseAccumulator
   thinking: ThinkingBuffer | null
-  pendingExplore: PendingExploreEntry[]
   activeTools: Map<string, ActiveTool>
   toolDeltas: Map<string, { name?: string; text: string }>
   terminalTools: Set<string>
@@ -102,6 +118,101 @@ function historyStepToProcessStep(step: HistoryStep): ProcessStep {
   if (step.kind === 'thinking') return { kind: 'thinking', text: step.text, durationMs: 0 }
   if (step.kind === 'assistant') return { kind: 'assistant', text: step.text }
   return { kind: 'tool', tool: copyTool(step.tool), durationMs: 0 }
+}
+
+function emptyPhaseCounts(): ProcessPhaseCounts {
+  return { commands: 0, reads: 0, searches: 0, skills: 0, tools: 0 }
+}
+
+class PhaseAccumulator {
+  private startedAt: number | undefined
+  private hadThinking = false
+  private counts: ProcessPhaseCounts = emptyPhaseCounts()
+  private edits: HistoryToolEntry[] = []
+  private failures: HistoryToolEntry[] = []
+
+  start(at: number | undefined): void {
+    if (at === undefined || !Number.isFinite(at)) return
+    if (this.startedAt === undefined || at < this.startedAt) this.startedAt = at
+  }
+
+  noteThinking(at?: number): void {
+    this.start(at)
+    this.hadThinking = true
+  }
+
+  noteTool(tool: HistoryToolEntry, at?: number): void {
+    this.start(at)
+    const copied = copyTool(tool)
+    if (copied.finished === false || copied.ok !== true) {
+      this.failures.push(copied)
+      return
+    }
+    const activity = classifyToolActivity(copied.name, copied.argumentsJson)
+    if (activity.verb === 'Editing' && copied.diffs !== undefined && copied.diffs.length > 0) {
+      this.edits.push(copied)
+      return
+    }
+    const name = copied.name.trim().toLowerCase()
+    if (name === 'bash' || name === 'pwsh') {
+      this.counts.commands += 1
+    } else if (name === 'read' || name === 'read_image') {
+      this.counts.reads += 1
+    } else if (name === 'glob' || name === 'grep' || name === 'web_search' || name === 'web_fetch') {
+      this.counts.searches += 1
+    } else if (name === 'skill') {
+      this.counts.skills += 1
+    } else {
+      this.counts.tools += 1
+    }
+  }
+
+  take(now?: number): ProcessPhaseBlock | undefined {
+    const hasTools = Object.values(this.counts).some((count) => count > 0)
+      || this.edits.length > 0
+      || this.failures.length > 0
+    const hasContent = this.hadThinking || hasTools
+    const durationMs = this.startedAt !== undefined && now !== undefined
+      ? nonNegativeElapsed(this.startedAt, now)
+      : undefined
+    const block: ProcessPhaseBlock | undefined = hasContent
+      ? {
+          kind: 'phase',
+          ...(durationMs === undefined ? {} : { durationMs }),
+          hadThinking: this.hadThinking,
+          counts: { ...this.counts },
+          edits: this.edits,
+          failures: this.failures,
+        }
+      : undefined
+    this.startedAt = undefined
+    this.hadThinking = false
+    this.counts = emptyPhaseCounts()
+    this.edits = []
+    this.failures = []
+    return block
+  }
+}
+
+export function foldProcessStepsForDisplay(steps: readonly ProcessStep[]): ProcessDisplayBlock[] {
+  const blocks: ProcessDisplayBlock[] = []
+  const phase = new PhaseAccumulator()
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      phase.noteThinking()
+      continue
+    }
+    if (step.kind === 'tool') {
+      phase.noteTool(step.tool)
+      continue
+    }
+    const folded = phase.take()
+    if (folded !== undefined) blocks.push(folded)
+    if (step.text !== '') blocks.push({ kind: 'assistant', text: step.text })
+  }
+  const folded = phase.take()
+  if (folded !== undefined) blocks.push(folded)
+  return blocks
 }
 
 export class TurnProcessStore {
@@ -127,10 +238,12 @@ export class TurnProcessStore {
       steps: [],
     }
     this.records.push(record)
+    const phase = new PhaseAccumulator()
+    phase.start(startedAt)
     this.active = {
       record,
+      phase,
       thinking: null,
-      pendingExplore: [],
       activeTools: new Map(),
       toolDeltas: new Map(),
       terminalTools: new Set(),
@@ -139,23 +252,13 @@ export class TurnProcessStore {
 
   appendThinkingDelta(text: string): ProcessBlock[] {
     if (text === '' || this.active === null) return []
-    const blocks: ProcessBlock[] = []
     if (this.active.thinking === null) {
-      blocks.push(...this.flushExploreGroup())
-      this.active.thinking = { text: '', startedAt: this.now() }
+      const startedAt = this.now()
+      this.active.thinking = { text: '', startedAt }
+      this.active.phase.start(startedAt)
     }
     this.active.thinking.text += text
-    return blocks
-  }
-
-  flushThinking(): ProcessBlock[] {
-    if (this.active === null || this.active.thinking === null) return []
-    const thinking = this.active.thinking
-    this.active.thinking = null
-    if (thinking.text === '') return []
-    const durationMs = nonNegativeElapsed(thinking.startedAt, this.now())
-    this.active.record.steps.push({ kind: 'thinking', text: thinking.text, durationMs })
-    return [{ kind: 'thinking', text: thinking.text, durationMs }]
+    return []
   }
 
   recordToolDelta(callId: string, name: string | undefined, argumentsDelta: string): void {
@@ -172,10 +275,7 @@ export class TurnProcessStore {
     if (this.active === null) return []
     if (this.active.activeTools.has(input.callId) || this.active.terminalTools.has(input.callId)) return []
 
-    const blocks = this.flushThinking()
-    const activity = classifyToolActivity(input.name, input.argumentsJson)
-    if (!activity.readOnlyExplore) blocks.push(...this.flushExploreGroup())
-
+    this.commitThinking()
     const delta = this.active.toolDeltas.get(input.callId)
     this.active.toolDeltas.delete(input.callId)
     const argumentsJson = input.argumentsJson === '' && delta !== undefined ? delta.text : input.argumentsJson
@@ -189,27 +289,24 @@ export class TurnProcessStore {
     }
     const step: ProcessToolStep = { kind: 'tool', tool, durationMs: 0 }
     this.active.record.steps.push(step)
+    const startedAt = this.now()
+    this.active.phase.start(startedAt)
     this.active.activeTools.set(input.callId, {
       name: input.name,
       argumentsJson,
-      startedAt: this.now(),
+      startedAt,
       step,
     })
-    return blocks
+    return []
   }
 
   recordToolFinished(input: ToolFinishedInput): ProcessBlock[] {
     if (this.active === null || this.active.terminalTools.has(input.callId)) return []
 
-    const blocks: ProcessBlock[] = []
     const activeTool = this.active.activeTools.get(input.callId)
     const delta = this.active.toolDeltas.get(input.callId)
     const name = activeTool?.name ?? input.name
     const argumentsJson = activeTool?.argumentsJson ?? delta?.text ?? '{}'
-    const activity = classifyToolActivity(name, argumentsJson)
-
-    if (activeTool === undefined) blocks.push(...this.flushThinking())
-    if (!(activity.readOnlyExplore && input.ok)) blocks.push(...this.flushExploreGroup())
 
     let step: ProcessToolStep
     let startedAt: number
@@ -242,53 +339,41 @@ export class TurnProcessStore {
     step.durationMs = nonNegativeElapsed(startedAt, this.now())
     this.active.toolDeltas.delete(input.callId)
     this.active.terminalTools.add(input.callId)
-
-    if (activity.readOnlyExplore && input.ok) {
-      this.active.pendingExplore.push({ tool })
-      return blocks
-    }
-
-    if (activity.verb === 'Editing' && input.ok && input.diffs !== undefined && input.diffs.length > 0) {
-      blocks.push({ kind: 'edited', tool })
-    } else {
-      blocks.push({ kind: 'tool', tool })
-    }
-    return blocks
+    this.active.phase.noteTool(tool, startedAt)
+    return []
   }
 
-  flushExploreGroup(): ProcessBlock[] {
-    if (this.active === null || this.active.pendingExplore.length === 0) return []
-    const tools = this.active.pendingExplore.map((entry) => entry.tool)
-    this.active.pendingExplore = []
-    return [{ kind: 'explore', tools }]
+  flushPhase(includeActive = false): ProcessBlock[] {
+    if (this.active === null) return []
+    this.commitThinking()
+    if (includeActive) {
+      for (const activeTool of this.active.activeTools.values()) {
+        if (this.active.terminalTools.has(activeTool.step.tool.callId)) continue
+        this.active.terminalTools.add(activeTool.step.tool.callId)
+        this.active.phase.noteTool(activeTool.step.tool, activeTool.startedAt)
+      }
+      this.active.activeTools.clear()
+      this.active.toolDeltas.clear()
+    }
+    const block = this.active.phase.take(this.now())
+    return block === undefined ? [] : [block]
   }
 
   flushAllPending(): ProcessBlock[] {
-    if (this.active === null) return []
-    const blocks: ProcessBlock[] = []
-    blocks.push(...this.flushThinking())
-    blocks.push(...this.flushExploreGroup())
-    for (const activeTool of this.active.activeTools.values()) {
-      this.active.terminalTools.add(activeTool.step.tool.callId)
-      blocks.push({ kind: 'tool', tool: activeTool.step.tool })
-    }
-    this.active.activeTools.clear()
-    this.active.toolDeltas.clear()
-    return blocks
+    return this.flushPhase(true)
   }
 
   appendAssistantDelta(text: string): ProcessBlock[] {
     if (text === '' || this.active === null) return []
-    const blocks: ProcessBlock[] = []
-    blocks.push(...this.flushThinking())
-    blocks.push(...this.flushExploreGroup())
+    this.commitThinking()
+    const block = this.active.phase.take(this.now())
     const last = this.active.record.steps[this.active.record.steps.length - 1]
     if (last?.kind === 'assistant') {
       last.text += text
     } else {
       this.active.record.steps.push({ kind: 'assistant', text })
     }
-    return blocks
+    return block === undefined ? [] : [block]
   }
 
   finishTurn(reason: ProcessTurnEndReason = 'completed'): ProcessBlock[] {
@@ -321,6 +406,16 @@ export class TurnProcessStore {
   clear(): void {
     this.records.length = 0
     this.active = null
+  }
+
+  private commitThinking(): void {
+    if (this.active === null || this.active.thinking === null) return
+    const thinking = this.active.thinking
+    this.active.thinking = null
+    if (thinking.text === '') return
+    const durationMs = nonNegativeElapsed(thinking.startedAt, this.now())
+    this.active.record.steps.push({ kind: 'thinking', text: thinking.text, durationMs })
+    this.active.phase.noteThinking(thinking.startedAt)
   }
 
   private legacyHistorySteps(turn: HistoryTurn): ProcessStep[] {

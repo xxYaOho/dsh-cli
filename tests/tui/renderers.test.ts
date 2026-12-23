@@ -18,8 +18,9 @@ import {
   type MutableBandBudget,
 } from '../../dist/tui/renderers.js'
 import { computeLineChanges as computeDiffLinesRef } from '../../dist/tui/diff-lines.js'
-import { renderBeachSurfWave } from '../../dist/tui/activity-wave.js'
+import { classifyToolActivity, renderBeachSurfWave } from '../../dist/tui/activity-wave.js'
 import { BannerHeader } from '../../dist/tui/banner.js'
+import type { ProcessPhaseBlock } from '../../dist/tui/process-store.js'
 import {
   StatusBar,
   StatusDetailView,
@@ -566,6 +567,69 @@ test('renderers re-exports computeLineChanges from diff-lines and FileDiffCompon
   assert.ok(comp.render(80).length <= 125)
 })
 
+test('TranscriptContainer keeps adjacent process blocks gap-free while preserving content boundaries and blockCount', () => {
+  const thoughtOnly = new TranscriptContainer()
+  const thoughtPhase = thoughtOnly.appendPhaseSummary({
+    kind: 'phase',
+    durationMs: 6200,
+    hadThinking: true,
+    counts: { commands: 0, reads: 0, searches: 0, skills: 0, tools: 0 },
+    edits: [],
+    failures: [],
+  })
+  assert.equal(
+    stripTerminalSequences(thoughtPhase.render(80)[0] ?? ''),
+    '▸ Thought for 6s',
+    'thinking-only phases stay minimal',
+  )
+
+  const t = new TranscriptContainer()
+  const banner = new BannerHeader({ version: '0.1.0', status, init })
+  t.appendBanner(banner)
+  const thought = t.appendThinkingFolded(6200)
+  const phase = t.appendPhaseSummary({
+    kind: 'phase',
+    durationMs: 18_400,
+    hadThinking: true,
+    counts: { commands: 10, reads: 2, searches: 0, skills: 1, tools: 0 },
+    edits: [{
+      callId: 'edit-1',
+      name: 'edit',
+      ok: true,
+      summary: 'edited',
+      diffs: [{ path: 'src/tui/app.ts', oldText: 'a\nb\nc', newText: 'a\nx\nc\nnew' }],
+    }],
+    failures: [{
+      callId: 'skill-fail',
+      name: 'skill',
+      argumentsJson: '{"name":"yes-wiki"}',
+      ok: false,
+      summary: '<skill_content>' + 'x'.repeat(200),
+      error: 'permission denied',
+    }],
+  })
+  const edited = t.appendEditedSummary([{ path: 'src/tui/app.ts', oldText: 'a', newText: 'b' }])
+  t.appendToolSummary('bash false: exit 1', false)
+  const assistant = t.appendAssistantMarkdown('回答正文')
+  assert.equal(t.children[0], banner)
+  assert.equal(t.children[2], thought)
+  assert.equal(t.children[3], phase)
+  assert.equal(t.children[4], edited)
+  assert.equal(t.children[5]?.render(80).length, 1, 'tool summary stays directly adjacent to prior process blocks')
+  assert.equal(stripTerminalSequences(t.children[6]?.render(80)[0] ?? ''), '')
+  assert.equal(t.children[7], assistant)
+  assert.equal(t.blockCount, 6)
+  const phasePlain = phase.render(120).map(stripTerminalSequences)
+  assert.deepEqual(phasePlain, [
+    '▸ Worked for 18s · 10 commands · 2 reads · 1 skill',
+    '• Edited src/tui/app.ts +3 -2',
+    '✗ skill · yes-wiki: permission denied',
+  ])
+  assert.ok(!phasePlain.join('\n').includes('<skill_content'), 'raw skill content is never surfaced')
+  assert.ok(!phasePlain.some((line) => line === ''), 'phase block has zero internal blank lines')
+  for (const w of [10, 20, 40, 80, 120]) assertWidths(t.render(w), w, `gap-free process transcript w=${w}`)
+})
+
 test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock hanging indent, folded thinking, explore & edited summaries', () => {
   const t = new TranscriptContainer()
   const banner = new BannerHeader({ version: '0.1.0', status, init })
@@ -631,8 +695,8 @@ test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock han
   ])
   const edLines = edited.render(120).map(stripTerminalSequences)
   assert.equal(edLines.length, 2)
-  assert.ok(edLines[0]?.includes('• Edited src/tui/renderers.ts (+3 -2)'), edLines[0])
-  assert.ok(edLines[1]?.includes('• Edited 中文/路径🚀.ts (+0 -1)'), edLines[1])
+  assert.ok(edLines[0]?.includes('• Edited src/tui/renderers.ts +3 -2'), edLines[0])
+  assert.ok(edLines[1]?.includes('• Edited 中文/路径🚀.ts +0 -1'), edLines[1])
   for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(edited.render(w), w, `edited w=${w}`)
 
   const beforeCount = t.blockCount
@@ -784,6 +848,20 @@ test('LiveActivityBar keeps a Waiting… row during running gaps until assistant
   assert.equal(bar.render(80).length, 1, 'a fresh running turn starts waiting again')
   bar.setRunning(false)
   assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
+})
+
+test('skill activity extracts its readable name for the activity bar without exposing raw skill content', () => {
+  assert.equal(classifyToolActivity('skill', '{"name":"yes-wiki"}').target, 'yes-wiki')
+  assert.equal(classifyToolActivity('skill', '{"skill":"yes-wiki"}').target, 'yes-wiki')
+  assert.equal(classifyToolActivity('skill', '{"name":"yes-wiki').target, 'yes-wiki')
+  assert.equal(classifyToolActivity('skill', '{"content":"<skill_content>raw</skill_content>"}').target, undefined)
+
+  const bar = new LiveActivityBar({ now: () => 1_000_000 })
+  bar.setRunning(true)
+  bar.toolStarted('skill-1', 'skill', '{"name":"yes-wiki","content":"<skill_content>raw</skill_content>"}')
+  const plain = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(plain.includes('skill · yes-wiki'), plain)
+  assert.ok(!plain.includes('<skill_content'), plain)
 })
 
 function extractTruecolorCodes(line: string): string[] {

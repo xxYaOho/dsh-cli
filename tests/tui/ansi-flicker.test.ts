@@ -878,12 +878,13 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
   }
 })
 
-test('Process pipeline: folded thinking, explore barriers, visible failures, single-line edit and Ctrl+T round trip keep zero-clear main screen', async () => {
+test('Process pipeline: one-line phase summary, high-signal edits/failures, detailed Ctrl+T and zero-clear main screen', async () => {
   const driver: MockTurnDriver = async (ctx) => {
     const turnId = ctx.turnId
     ctx.emit({ kind: 'text.delta', turnId, channel: 'thinking', text: 'SECRET_THINKING_LINE\n## 深入排查' })
     ctx.emit({ kind: 'tool.started', turnId, callId: 'read-a', name: 'read', argumentsJson: '{"path":"src/a.ts"}' })
     ctx.emit({ kind: 'tool.finished', turnId, callId: 'read-a', name: 'read', ok: true, summary: 'read a' })
+    ctx.emit({ kind: 'text.delta', turnId, channel: 'thinking', text: 'SECOND_SECRET_THINKING' })
     ctx.emit({ kind: 'tool.started', turnId, callId: 'read-b', name: 'read', argumentsJson: '{"path":"src/b.ts"}' })
     ctx.emit({ kind: 'tool.finished', turnId, callId: 'read-b', name: 'read', ok: true, summary: 'read b' })
     ctx.emit({ kind: 'tool.started', turnId, callId: 'grep-a', name: 'grep', argumentsJson: '{"pattern":"needle"}' })
@@ -929,6 +930,21 @@ test('Process pipeline: folded thinking, explore barriers, visible failures, sin
     })
     ctx.emit({ kind: 'tool.started', turnId, callId: 'bash-ok', name: 'bash', argumentsJson: '{"command":"echo ok"}' })
     ctx.emit({ kind: 'tool.finished', turnId, callId: 'bash-ok', name: 'bash', ok: true, summary: 'ok output' })
+    ctx.emit({
+      kind: 'tool.started',
+      turnId,
+      callId: 'skill-ok',
+      name: 'skill',
+      argumentsJson: '{"name":"yes-wiki","content":"<skill_content>RAW_SKILL_BODY</skill_content>"}',
+    })
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId,
+      callId: 'skill-ok',
+      name: 'skill',
+      ok: true,
+      summary: '<skill_content>RAW_SKILL_BODY</skill_content>',
+    })
     ctx.emit({ kind: 'text.delta', turnId, channel: 'assistant', text: '最终答复 ASSISTANT_FINAL' })
   }
 
@@ -940,29 +956,133 @@ test('Process pipeline: folded thinking, explore barriers, visible failures, sin
 
     const beforeInspector = transcriptPlain(h.app, 140)
     assert.ok(!beforeInspector.includes('SECRET_THINKING_LINE'), 'main screen must not print raw thinking')
-    assert.ok(beforeInspector.includes('▸ Thought for'), 'thinking is folded to one line on main screen')
-    assert.ok(beforeInspector.includes('Explored 2 files, 1 searches'), 'successful read-only tools are grouped')
-    assert.ok(beforeInspector.includes('permission denied reading secret'), 'failed read error is not swallowed')
-    assert.ok(beforeInspector.includes('EACCES'))
-    assert.ok(beforeInspector.includes('edit: edit failed'))
-    assert.ok(beforeInspector.includes('edit: Applied edit without diff'))
-    assert.equal(countOccurrences(beforeInspector, '• Edited src/a.ts (+1 -1)'), 1)
+    assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
+    assert.match(
+      beforeInspector,
+      /▸ Worked for (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool/,
+      beforeInspector,
+    )
+    assert.equal(countOccurrences(beforeInspector, '• Edited src/a.ts +1 -1'), 1)
+    assert.ok(!beforeInspector.includes('• Edited src/a.ts (+1 -1)'), 'edited summaries no longer carry parentheses')
     assert.ok(!beforeInspector.includes('const a = 2'), 'main edit summary remains one line without diff body')
-    assert.ok(beforeInspector.includes('bash: ok output'))
+    assert.ok(beforeInspector.includes('✗ read secret: permission denied reading secret — EACCES'), beforeInspector)
+    assert.ok(beforeInspector.includes('✗ edit src/nope.ts: edit failed — not allowed'), beforeInspector)
+    assert.ok(!beforeInspector.includes('Applied edit without diff'), 'successful no-diff edits fold into the phase count')
+    assert.ok(!beforeInspector.includes('ok output'), 'successful command stdout stays out of the main screen')
+    assert.ok(!beforeInspector.includes('RAW_SKILL_BODY'), 'raw skill content stays out of the main screen')
     assert.ok(beforeInspector.includes('最终答复 ASSISTANT_FINAL'))
+    const mainLines = beforeInspector.split('\n')
+    const phaseLine = mainLines.findIndex((line) => line.includes('▸ Worked for'))
+    assert.ok(phaseLine >= 0)
+    assert.ok(mainLines[phaseLine + 1]?.includes('• Edited src/a.ts +1 -1'), mainLines.join('\n'))
+    assert.ok(mainLines[phaseLine + 2]?.includes('✗ read secret: permission denied reading secret — EACCES'))
+    assert.ok(mainLines[phaseLine + 3]?.includes('✗ edit src/nope.ts: edit failed — not allowed'))
+    assert.ok(mainLines[phaseLine + 4]?.trim() === '', 'process block ends before the assistant breathing gap')
 
     h.mt.emitInput('\x14')
     await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'process inspector open')
     h.mt.emitInput('e')
     const inspector = collectInspectorScreens(h.app, h.mt, '\x1b[5~', 12)
     assert.ok(inspector.includes('SECRET_THINKING_LINE'), inspector)
+    assert.ok(inspector.includes('SECOND_SECRET_THINKING'), inspector)
     assert.ok(inspector.includes('permission denied reading secret'), inspector)
+    assert.ok(inspector.includes('skill · yes-wiki'), 'skill target is readable in the detailed timeline')
     assert.ok(inspector.includes('const a = 2'), 'expanded process inspector shows the full diff body')
 
     h.mt.emitInput('\x1b')
     await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'process inspector closed')
     await h.flush()
     assertNoClear(h, 'full process pipeline and Ctrl+T round trip')
+  } finally {
+    await h.close()
+  }
+})
+
+test('Resume history folds multi-step turns into phase summaries without replaying raw tools or thinking', async () => {
+  const turns: HistoryTurn[] = [{
+    turnId: 'resume-phase-turn',
+    userText: '恢复历史折叠',
+    assistantText: '历史回答保留',
+    tools: [],
+    steps: [
+      { kind: 'thinking', text: 'RESUME_SECRET_THINKING' },
+      {
+        kind: 'tool',
+        tool: {
+          callId: 'h-bash',
+          name: 'bash',
+          argumentsJson: '{"command":"pnpm test"}',
+          ok: true,
+          summary: 'RESUME_RAW_BASH_STDOUT',
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          callId: 'h-read',
+          name: 'read',
+          argumentsJson: '{"path":"src/a.ts"}',
+          ok: true,
+          summary: 'file',
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          callId: 'h-skill',
+          name: 'skill',
+          argumentsJson: '{"name":"yes-wiki"}',
+          ok: true,
+          summary: '<skill_content>RESUME_RAW_SKILL</skill_content>',
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          callId: 'h-edit',
+          name: 'edit',
+          argumentsJson: '{"path":"src/a.ts"}',
+          ok: true,
+          summary: 'edited',
+          diffs: [{ path: 'src/a.ts', oldText: 'a', newText: 'b' }],
+        },
+      },
+      {
+        kind: 'tool',
+        tool: {
+          callId: 'h-fail',
+          name: 'read',
+          argumentsJson: '{"path":"secret.txt"}',
+          ok: false,
+          summary: 'permission denied',
+          error: 'EACCES',
+        },
+      },
+      { kind: 'assistant', text: '历史回答保留' },
+    ],
+  }]
+  const initialSession: SessionResumeResult = {
+    sessionId: 'resume-phase',
+    status: baseStatus(process.cwd()),
+    history: { totalTurns: 1, omittedTurns: 0, turns },
+  }
+  const h = await createHarness({ cols: 100, rows: 24, initialSession })
+  try {
+    await h.flush()
+    h.mt.emitInput('x')
+    await h.flush()
+    const main = transcriptPlain(h.app, 140)
+    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill'), main)
+    assert.ok(main.includes('• Edited src/a.ts +1 -1'), main)
+    assert.ok(main.includes('✗ read secret.txt: permission denied — EACCES'), main)
+    assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded phase')
+    assert.ok(!main.includes('RESUME_SECRET_THINKING'))
+    assert.ok(!main.includes('RESUME_RAW_BASH_STDOUT'))
+    assert.ok(!main.includes('RESUME_RAW_SKILL'))
+    assert.equal(countOccurrences(main, '• Edited src/a.ts +1 -1'), 1)
+    const ansi = h.ansiAll()
+    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'resume history must not clear the screen')
+    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'resume history must not clear scrollback')
   } finally {
     await h.close()
   }

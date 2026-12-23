@@ -26,10 +26,10 @@ import {
 } from '../protocol/types.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
-import { classifyToolActivity } from './activity-wave.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
 import {
+  foldProcessStepsForDisplay,
   TurnProcessStore,
   type ProcessBlock,
   type ProcessTurnEndReason,
@@ -94,10 +94,12 @@ type DeferredMainOp =
 const DOUBLE_CTRL_C_MS = 1500
 
 function formatToolSummary(tool: HistoryToolEntry): string {
-  const base = tool.finished === false
-    ? `${tool.name}: interrupted/pending`
-    : `${tool.name}: ${tool.summary}`
-  return tool.error !== undefined && tool.error !== '' ? `${base} — ${tool.error}` : base
+  const detail = tool.finished === false
+    ? tool.error ?? tool.summary ?? 'interrupted/pending'
+    : tool.error ?? tool.summary
+  const clean = detail.replace(/\s+/g, ' ').trim()
+  const compact = clean.length > 180 ? `${clean.slice(0, 179).trimEnd()}…` : clean
+  return `${tool.name}: ${compact || (tool.finished === false ? 'interrupted/pending' : 'done')}`
 }
 
 export class DshTuiApp {
@@ -1303,38 +1305,14 @@ export class DshTuiApp {
     for (const turn of this.processStore.turns) {
       this.transcript.appendUserMessage(turn.userText)
       if (turn.userText) this.sessionHistory.push({ role: 'user', text: turn.userText })
-      let pendingExplore: HistoryToolEntry[] = []
-      const flushExplore = (): void => {
-        if (pendingExplore.length === 0) return
-        this.transcript.appendExploreGroup(pendingExplore)
-        pendingExplore = []
+      for (const block of foldProcessStepsForDisplay(turn.steps)) {
+        if (block.kind === 'phase') {
+          this.transcript.appendPhaseSummary(block)
+          continue
+        }
+        this.transcript.appendAssistantMarkdown(block.text)
+        if (block.text) this.sessionHistory.push({ role: 'assistant', text: block.text })
       }
-      for (const step of turn.steps) {
-        if (step.kind === 'thinking') {
-          flushExplore()
-          this.transcript.appendThinkingFolded(step.durationMs)
-          continue
-        }
-        if (step.kind === 'assistant') {
-          flushExplore()
-          this.transcript.appendAssistantMarkdown(step.text)
-          if (step.text) this.sessionHistory.push({ role: 'assistant', text: step.text })
-          continue
-        }
-        const tool = step.tool
-        const activity = classifyToolActivity(tool.name, tool.argumentsJson)
-        if (activity.readOnlyExplore && tool.ok) {
-          pendingExplore.push(tool)
-          continue
-        }
-        flushExplore()
-        if (activity.verb === 'Editing' && tool.ok && tool.diffs !== undefined && tool.diffs.length > 0) {
-          this.transcript.appendEditedSummary(tool.diffs)
-        } else {
-          this.transcript.appendToolSummary(formatToolSummary(tool), tool.finished !== false && tool.ok, tool.diffs)
-        }
-      }
-      flushExplore()
     }
   }
 
@@ -1423,10 +1401,7 @@ export class DshTuiApp {
       this.dispatchProcessBlocks(blocks)
       return
     }
-    this.dispatchProcessBlocks([
-      ...this.processStore.flushThinking(),
-      ...this.processStore.flushExploreGroup(),
-    ])
+    this.dispatchProcessBlocks(this.processStore.flushPhase())
   }
 
   private dispatchProcessBlocks(blocks: readonly ProcessBlock[]): void {
@@ -1476,6 +1451,10 @@ export class DshTuiApp {
   }
 
   private appendProcessBlock(block: ProcessBlock): void {
+    if (block.kind === 'phase') {
+      this.transcript.appendPhaseSummary(block)
+      return
+    }
     if (block.kind === 'thinking') {
       this.transcript.appendThinkingFolded(block.durationMs)
       return

@@ -10,6 +10,7 @@ import {
 import type { FileDiff, HistoryToolEntry } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
 import { countDiffStats, computeLineChanges } from './diff-lines.js'
+import type { ProcessPhaseBlock } from './process-store.js'
 import {
   classifyToolActivity,
   extractThinkingHeadline,
@@ -202,19 +203,80 @@ function basenameOf(p: string): string {
   return parts[parts.length - 1] ?? clean ?? p
 }
 
+function compactInline(value: string, maxLength = 180): string {
+  const clean = value.replace(/\s+/g, ' ').trim()
+  if (clean.length <= maxLength) return clean
+  return `${clean.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`
+}
+
+function formatPhaseDuration(durationMs: number | undefined): string {
+  if (durationMs === undefined || !Number.isFinite(durationMs)) return ''
+  if (durationMs < 1000) return ' for <1s'
+  return ` for ${Math.max(1, Math.round(durationMs / 1000))}s`
+}
+
+function formatCount(count: number, singular: string, plural: string): string {
+  return `${count} ${count === 1 ? singular : plural}`
+}
+
+function formatEditedLines(diffs: readonly FileDiff[]): string[] {
+  return diffs.map((diff) => {
+    const { adds, dels } = countDiffStats(diff)
+    return `${semantic.processMuted('• Edited')} ${diff.path} ${paint(`+${adds}`, { color: 2 })} ${paint(`-${dels}`, { color: 1 })}`
+  })
+}
+
+function formatPhaseHeadline(block: ProcessPhaseBlock): string {
+  const parts: string[] = []
+  if (block.counts.commands > 0) parts.push(formatCount(block.counts.commands, 'command', 'commands'))
+  if (block.counts.reads > 0) parts.push(formatCount(block.counts.reads, 'read', 'reads'))
+  if (block.counts.searches > 0) parts.push(formatCount(block.counts.searches, 'search', 'searches'))
+  if (block.counts.skills > 0) parts.push(formatCount(block.counts.skills, 'skill', 'skills'))
+  if (block.counts.tools > 0) parts.push(formatCount(block.counts.tools, 'tool', 'tools'))
+  const hasTools = parts.length > 0 || block.edits.length > 0 || block.failures.length > 0
+  const duration = formatPhaseDuration(block.durationMs)
+  if (block.hadThinking && !hasTools) return `▸ Thought${duration}`
+  const headline = `▸ Worked${duration}`
+  return parts.length > 0 ? `${headline} · ${parts.join(' · ')}` : headline
+}
+
+function formatFailureDetail(tool: HistoryToolEntry): string {
+  const name = tool.name.trim().toLowerCase()
+  const rawSummary = compactInline(tool.summary, 100)
+  const summary = name === 'skill' && rawSummary.includes('<skill_content') ? '' : rawSummary
+  const error = compactInline(tool.error ?? '', 140)
+  if ((name === 'bash' || name === 'pwsh') && error !== '') return error
+  if (error !== '' && summary !== '' && summary !== error) return compactInline(`${summary} — ${error}`, 180)
+  return compactInline(error || summary || (tool.finished === false ? 'interrupted/pending' : 'failed'), 180)
+}
+
+function formatToolFailure(tool: HistoryToolEntry): string {
+  const name = tool.name.trim() || 'tool'
+  const target = classifyToolActivity(name, tool.argumentsJson).target
+  const compactTarget = target === undefined ? '' : compactInline(target, 80)
+  const head = name.toLowerCase() === 'skill' && compactTarget !== ''
+    ? `skill · ${compactTarget}`
+    : compactTarget === ''
+      ? name
+      : `${name} ${compactTarget}`
+  return `${head}: ${formatFailureDetail(tool)}`
+}
+
 export class TranscriptContainer extends Container {
   private logicalBlocks = 0
+  private lastLogicalKind: 'content' | 'process' | null = null
 
   get blockCount(): number {
     return this.logicalBlocks
   }
 
-  private appendLogical(view: Component): void {
-    if (this.logicalBlocks > 0) {
+  private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
+    if (this.logicalBlocks > 0 && !(this.lastLogicalKind === 'process' && kind === 'process')) {
       this.addChild(new ImmutableBlock([''], false))
     }
     this.addChild(view)
     this.logicalBlocks += 1
+    this.lastLogicalKind = kind
   }
 
   appendBanner(banner: BannerHeader): void {
@@ -229,6 +291,7 @@ export class TranscriptContainer extends Container {
   override clear(): void {
     super.clear()
     this.logicalBlocks = 0
+    this.lastLogicalKind = null
   }
 
   appendView(view: Component): void {
@@ -249,10 +312,18 @@ export class TranscriptContainer extends Container {
 
   appendThinkingFolded(durationMs: number): Component {
     const ms = Number.isFinite(durationMs) ? durationMs : 0
-    const seconds = Math.max(0, Math.round(ms / 1000))
-    const block = new ImmutableBlock([semantic.processMuted(`▸ Thought for ${seconds}s`)], false)
-    this.appendLogical(block)
+    const block = new ImmutableBlock([semantic.processMuted(`▸ Thought${formatPhaseDuration(ms)}`)], false)
+    this.appendLogical(block, 'process')
     return block
+  }
+
+  appendPhaseSummary(block: ProcessPhaseBlock): Component {
+    const lines = [semantic.processMuted(formatPhaseHeadline(block))]
+    for (const tool of block.edits) lines.push(...formatEditedLines(tool.diffs ?? []))
+    for (const tool of block.failures) lines.push(paint(`✗ ${formatToolFailure(tool)}`, { color: 1 }))
+    const view = new ImmutableBlock(lines, false)
+    this.appendLogical(view, 'process')
+    return view
   }
 
   appendAssistantMarkdown(initialText = ''): Markdown {
@@ -283,26 +354,23 @@ export class TranscriptContainer extends Container {
     const more = labels.length > 8 ? `, +${labels.length - 8}` : ''
     const subline = semantic.processMuted(`  ${shown !== '' ? `${shown}${more}` : 'no files or searches'}`)
     const block = new ImmutableBlock([headline, subline], false)
-    this.appendLogical(block)
+    this.appendLogical(block, 'process')
     return block
   }
 
   appendEditedSummary(diffs: readonly FileDiff[]): Component {
-    const lines = diffs.map((d) => {
-      const { adds, dels } = countDiffStats(d)
-      return `${semantic.processMuted('• Edited')} ${d.path} (${paint(`+${adds}`, { color: 2 })} ${paint(`-${dels}`, { color: 1 })})`
-    })
+    const lines = formatEditedLines(diffs)
     const block = new ImmutableBlock(lines, false)
-    this.appendLogical(block)
+    this.appendLogical(block, 'process')
     return block
   }
 
   appendToolSummary(summary: string, ok = true, _diffs?: FileDiff[]): void {
     const mark = ok ? paint('✓ ', { color: 2 }) : paint('✗ ', { color: 1 })
-    const clean = summary.replace(/\s+/g, ' ').trim()
+    const clean = compactInline(summary)
     const text = ok ? semantic.processMuted(clean) : paint(clean, { color: 1 })
     const block = new ImmutableBlock([`${mark}${text}`], false)
-    this.appendLogical(block)
+    this.appendLogical(block, 'process')
   }
 
   appendNotice(text: string): void {
@@ -476,8 +544,9 @@ export class LiveActivityBar implements Component {
       }
       if (!main) return []
       const info = classifyToolActivity(main.name, main.argsText)
+      const isSkill = main.name.trim().toLowerCase() === 'skill'
       group = info.group
-      label = info.verb
+      label = isSkill && info.target !== undefined ? 'skill ·' : info.verb
       target = info.target
       extraCount = this.active.size - 1
       startRef = earliestStart
