@@ -209,7 +209,7 @@ export class TurnProcessStore {
     const activity = classifyToolActivity(name, argumentsJson)
 
     if (activeTool === undefined) blocks.push(...this.flushThinking())
-    if (activity.readOnlyExplore && !input.ok) blocks.push(...this.flushExploreGroup())
+    if (!(activity.readOnlyExplore && input.ok)) blocks.push(...this.flushExploreGroup())
 
     let step: ProcessToolStep
     let startedAt: number

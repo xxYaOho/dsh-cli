@@ -135,6 +135,26 @@ test('alternating segments flush in event order', () => {
   assert.equal(assistant?.kind === 'assistant' ? assistant.text : '', 'final answer continued')
 })
 
+test('a read completed during a write flushes before the write result in completion order', () => {
+  const store = new TurnProcessStore()
+  store.startTurn('turn-4b')
+  store.recordToolStarted(readStarted('read-a'))
+  store.recordToolStarted(readStarted('read-b'))
+  store.recordToolFinished(readFinished('read-a'))
+  assert.deepEqual(blockKinds(store.recordToolStarted({ callId: 'edit-1', name: 'edit', argumentsJson: '{}' })), ['explore'])
+
+  assert.deepEqual(store.recordToolFinished(readFinished('read-b')), [])
+  const blocks = store.recordToolFinished({
+    callId: 'edit-1',
+    name: 'edit',
+    ok: true,
+    summary: 'edited',
+    diffs: [{ path: 'a.ts', oldText: 'a', newText: 'b' }],
+  })
+  assert.deepEqual(blockKinds(blocks), ['explore', 'edited'])
+  assert.equal(blocks[0]?.kind === 'explore' ? blocks[0].tools[0]?.callId : undefined, 'read-b')
+})
+
 test('flushAllPending and finishTurn close active work once without losing unfinished tools', () => {
   const store = new TurnProcessStore()
   store.startTurn('turn-5')
