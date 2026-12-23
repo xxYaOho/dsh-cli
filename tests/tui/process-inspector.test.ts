@@ -375,3 +375,24 @@ test('control sequences in process content are stripped before rendering', () =>
   assert.ok(h.controller.getScreenLines().every((line) => !line.includes('\n')))
   assertWidths(h.controller, 80)
 })
+
+test('Kitty key release sequences are ignored so Ctrl+T and Space do not immediately toggle/close', () => {
+  const h = makeHarness([makeTurn('kitty-release', [
+    { kind: 'thinking', text: 'thought body', durationMs: 1200 },
+  ], 'answer')], 80, 20)
+  h.controller.open()
+  assert.equal(h.controller.active, true)
+  // Ctrl+T key release (Kitty flag 2) must not close freshly opened inspector
+  h.controller.handleInput('\x1b[116;5:3u')
+  assert.equal(h.controller.active, true)
+  assert.equal(h.state.closeCalls, 0)
+  // Space press expands, Space release must not immediately collapse it back
+  h.controller.handleInput(' ')
+  assert.equal(h.controller.expandedNodeIds.size, 1)
+  h.controller.handleInput('\x1b[32;1:3u')
+  assert.equal(h.controller.expandedNodeIds.size, 1)
+  // Ctrl+C release while idle must not close
+  h.controller.handleInput('\x1b[99;5:3u')
+  assert.equal(h.controller.active, true)
+  h.controller.dispose()
+})

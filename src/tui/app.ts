@@ -1,4 +1,5 @@
 import {
+  isKeyRelease,
   matchesKey,
   ProcessTerminal,
   TuiMainScreen,
@@ -555,6 +556,7 @@ export class DshTuiApp {
 
   private handleKeyPriority(data: string): { consume?: boolean } | undefined {
     if (this.disposed) return { consume: true }
+    if (isKeyRelease(data)) return undefined
 
     if (matchesKey(data, 'ctrl+t') || data === '\x14') {
       this.openProcessInspector()

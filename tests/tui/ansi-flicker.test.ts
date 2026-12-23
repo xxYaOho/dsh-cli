@@ -1159,3 +1159,33 @@ test('Session lifecycle: /resume replaces the process store and /new, /clear, /m
     await h.close()
   }
 })
+
+test('Kitty key release events do not trigger accidental exit on single Ctrl+C or instant close on Ctrl+T', async () => {
+  let exitRequests = 0
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    appOptions: { onRequestExit: () => { exitRequests++ } },
+  })
+  try {
+    // Single Ctrl+C press + Kitty key release must only show hint, never exit
+    h.mt.emitInput('\x1b[99;5u')
+    h.mt.emitInput('\x1b[99;5:3u')
+    await sleep(30)
+    assert.equal(exitRequests, 0, 'single Ctrl+C press+release must not exit')
+    assert.ok(statusBarPlain(h.app).includes('再按一次'))
+
+    // Ctrl+T press + Kitty key release must keep Process Inspector open
+    h.mt.emitInput('\x1b[116;5u')
+    h.mt.emitInput('\x1b[116;5:3u')
+    await sleep(30)
+    assert.equal(h.app.isProcessInspectorOpen, true, 'Ctrl+T release must not instantly close inspector')
+
+    // Esc press closes inspector cleanly
+    h.mt.emitInput('\x1b')
+    await sleep(30)
+    assert.equal(h.app.isProcessInspectorOpen, false)
+  } finally {
+    await h.close()
+  }
+})

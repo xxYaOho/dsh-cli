@@ -1,5 +1,6 @@
 import {
   decodePrintableKey,
+  isKeyRelease,
   matchesKey,
   replaceControlCharacters,
   stripTerminalSequences,
@@ -283,7 +284,7 @@ export class ProcessInspectorController {
   }
 
   handleInput(data: string): void {
-    if (!this.active || data === '') return
+    if (!this.active || data === '' || isKeyRelease(data)) return
 
     if (data.startsWith('\x1b[<')) {
       const regex = new RegExp(SGR_MOUSE_RE.source, 'g')

@@ -1,5 +1,6 @@
 import {
   decodePrintableKey,
+  isKeyRelease,
   matchesKey,
   truncateToWidth,
   visibleWidth,
@@ -721,7 +722,7 @@ export class QuoteReviewController {
   }
 
   handleInput(data: string): void {
-    if (!this.active) return
+    if (!this.active || isKeyRelease(data)) return
 
     if (data.startsWith('\x1b[<')) {
       const re = new RegExp(SGR_MOUSE_RE.source, 'g')
