@@ -1,0 +1,79 @@
+# Code Wiki INDEX
+
+- 验证快照：revision `f81d25d`（working-tree: clean）
+- 更新日期：2026-12-23
+- 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
+
+## protocol
+
+### protocol-contract-and-transport
+
+- **覆盖路径**：`src/protocol/types.ts`, `src/protocol/ndjson.ts`, `src/protocol/socket-engine.ts`, `src/protocol/mock-engine.ts`, `src/protocol/locale.ts`, `tests/protocol/`
+- **F（职责）**：定义前后端共享强类型 RPC 契约、事件流与错误码（`ProtocolError`），提供 `0600` Unix Domain Socket NDJSON 帧收发、客户端引擎、无头 `MockEngine` 及终端 locale 检测；零 `@deepseek-ai/*` 依赖。
+- **R（关系）**：被 `src/cli/`、`src/tui/`、`src/bridge/` 共同依赖；边界由 `scripts/check-boundaries.mjs` 与 `tests/protocol/boundaries.test.ts` 机械守护。
+- **A（动作与入口）**：`NdjsonSocketServer`、`createSocketClientEngine`、`MockEngine`、`detectTerminalLocale`。
+- **S（约束与状态）**：Socket 目录 `0700`、socket 文件 `0600` 且控制短路径防 macOS `sun_path` 截断；断连与非断连 RPC 错误须按错误码区分。
+
+## cli
+
+### cli-entry-and-settings
+
+- **覆盖路径**：`bin/dst.js`, `src/index.ts`, `src/cli/args.ts`, `src/cli/settings-store.ts`, `tests/cli/args.test.ts`
+- **F（职责）**：CLI 主入口、参数解析与五级优先级裁决、统一 `settings.json` / legacy prefs 读写与 `dst setting` 子命令分流；不直接渲染对话 TUI。
+- **R（关系）**：编排 `mcp-compiler`、`supervisor`、`DshTuiApp` 与 `DshSettingApp`；版本号仅从 `package.json` 动态读取。
+- **A（动作与入口）**：`runCli()`、`parseCliArgs()`、`readCliVersion()`、`loadUserSettings()`、`saveUserSettings()`、`upsertUserProvider()`、`removeUserProvider()`。
+- **S（约束与状态）**：参数校验、MCP 编译、后端握手与会话建立全部成功后才进入 TTY raw mode；`ephemeral` 单次覆写禁止回写用户配置。
+
+### cli-mcp-and-supervisor
+
+- **覆盖路径**：`src/cli/mcp-compiler.ts`, `src/cli/patch-builder.ts`, `src/cli/profile-bootstrap.ts`, `src/cli/supervisor.ts`, `tests/cli/mcp-compiler.test.ts`, `tests/cli/patch-builder.test.ts`, `tests/cli/supervisor.test.ts`
+- **F（职责）**：跨 `--cwd` 多层项目 MCP 发现与 `${credential:VAR}` 零明文编译、私有 `dsh-cli` profile / runtime patch 生成，以及 POSIX 进程组托管 `dsh` 子进程。
+- **R（关系）**：通过 `src/protocol/socket-engine.ts` 与 `src/bridge/` 建立 Unix Socket 握手；由 `tests/smoke/` 与 `tests/e2e/` 验证真实进程组回收。
+- **A（动作与入口）**：`compileProjectMcp()`、`buildRuntimePatch()`、`ensureBaseProfile()`、`DshSupervisor`。
+- **S（约束与状态）**：永不修改 `~/.dsh/cordis.patch.yml`、`~/.dsh/.credentials.yaml` 或其他 profile；退出与后端崩溃时向 `-pgid` 统一回收孙进程并清理临时目录。
+
+## bridge
+
+### bridge-cordis-anticorruption
+
+- **覆盖路径**：`src/bridge/index.ts`, `src/bridge/session-adapter.ts`, `src/bridge/control-adapter.ts`, `src/bridge/dsh-types.ts`, `tests/smoke/bridge-smoke.test.ts`
+- **F（职责）**：唯一允许引用 `@deepseek-ai/*` 的防腐层 Cordis 插件，隔离 DSH 内部服务（sessions、approval、userQuestions、llm、skills、credentials、MCP），对外暴露 NDJSON RPC。
+- **R（关系）**：仅依赖 `src/protocol/` 契约与 DSH 运行时服务；严禁被 `src/cli/`、`src/tui/`、`src/protocol/` 或 `bin/` 直接导入。
+- **A（动作与入口）**：Cordis 插件 `dsh-cli-bridge`（`Config` / `inject`）、`createSessionAdapter()`、`createControlAdapter()`。
+- **S（约束与状态）**：所有内部异常与断连须转换为强类型 `ProtocolError`；禁止在 `package.json` 声明 `@deepseek-ai/*` 依赖。
+
+## tui
+
+### tui-inline-app-and-chrome
+
+- **覆盖路径**：`src/tui/app.ts`, `src/tui/renderers.ts`, `src/tui/autocomplete.ts`, `src/tui/overlays.ts`, `src/tui/status-bar.ts`, `src/tui/banner.ts`, `src/tui/input-parser.ts`, `src/tui/theme.ts`, `tests/tui/ansi-flicker.test.ts`, `tests/tui/autocomplete.test.ts`, `tests/tui/input-parser.test.ts`, `tests/tui/renderers.test.ts`
+- **F（职责）**：基于 `@earendil-works/pi-tui` `TuiMainScreen` 的 Inline 对话前端，负责底部固定输入区、可变带预算、补全、全宽/左对齐选择浮层、审批/问卷卡、状态栏与不可变 Banner。
+- **R（关系）**：通过 `ClientEngine` 消费后端事件，集成 `quote-store` / `quote-review` 草稿与分栏入口。
+- **A（动作与入口）**：`DshTuiApp`、`DshEditor`、`DshAutocompleteProvider`、`TranscriptContainer`、`computeMutableBandBudget()`、`parseUserInput()`。
+- **S（约束与状态）**：全尺寸主屏严格维持 `clear2J=0, clear3J=0`（由 `ansi-flicker.test.ts` 回归锁定）；不修改已滚出视口的历史块。
+
+### tui-quote-review
+
+- **覆盖路径**：`src/tui/quote-store.ts`, `src/tui/quote-review.ts`, `tests/tui/quote.test.ts`
+- **F（职责）**：引用草稿篮状态管理、标准 Markdown blockquote 组装，以及 Alternate Screen 响应式分栏批注工作台（左右/上下自适应、SGR 鼠标拖选与滚轮、键盘行选、双向锚点联动、防误碰二次确认清理）。
+- **R（关系）**：挂载于 `DshTuiApp`（`Ctrl+L` / Kitty `Cmd+L` 进出）与 `DshEditor` 顶边 `Quote` 徽标；依赖 `Terminal` 接口以支持 `MemoryTerminal` 无头测试。
+- **A（动作与入口）**：`QuoteStore`、`assembleQuotesMarkdown()`、`QuoteReviewController`、`isQuoteTriggerKey()`。
+- **S（约束与状态）**：DEC 2026 同步更新必须成对闭合 `\x1b[?2026h`/`\x1b[?2026l`；激活期间主屏后台渲染必须静音；退出/dispose 必须完整关闭鼠标追踪、显示光标并退回主屏。
+
+### tui-setting-app
+
+- **覆盖路径**：`src/tui/setting-app.ts`, `tests/tui/setting-app.test.ts`
+- **F（职责）**：独立 `dst setting` Inline 配置管理 TUI（内置/自定义 provider、凭据掩码写入、默认模型与路径巡检）。
+- **R（关系）**：由 `src/index.ts` 在 `dst setting` 子命令下启动，读写复用 `src/cli/settings-store.ts` 与 `src/protocol/locale.ts`。
+- **A（动作与入口）**：`DshSettingApp`、`buildSettingPathEntries()`。
+- **S（约束与状态）**：保持零闪烁 Inline 渲染；`dst setting path` 不得拉起后端 `dsh` 进程。
+
+## guardrails
+
+### repo-check-scripts
+
+- **覆盖路径**：`scripts/check-boundaries.mjs`, `scripts/check-changelog.mjs`, `scripts/check-integration.mjs`
+- **F（职责）**：机械拦截跨层/禁包引用、`CHANGELOG.md` `Unreleased` 规范（中文无 Emoji）与真实 `dsh` 集成测试入口。
+- **R（关系）**：由 `mise.toml` 与 `package.json` 的 `check` / `check:static` / `check:integration` 统一触发。
+- **A（动作与入口）**：`checkBoundaries()`、`mise run check`、`mise run check:integration`。
+- **S（约束与状态）**：缺真实 `dsh` 二进制时 `check:integration` 必须显式失败，严禁静默跳过。
