@@ -148,8 +148,48 @@ function transcriptPlain(app: DshTuiApp, width = 120): string {
 }
 
 function statusBarPlain(app: DshTuiApp): string {
-  return stripTerminalSequences(app.statusBar.render(120)[0] ?? '')
+  return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
+
+interface InspectorAccess {
+  getScreenLines(): readonly string[]
+}
+
+function getInspector(app: DshTuiApp): InspectorAccess | null {
+  return (app as unknown as { inspector: InspectorAccess | null }).inspector
+}
+
+function inspectorScreenPlain(app: DshTuiApp): string {
+  return (getInspector(app)?.getScreenLines() ?? []).map((line) => stripTerminalSequences(line)).join('\n')
+}
+
+function collectInspectorScreens(app: DshTuiApp, mt: MemoryTerminal, key: string, pages = 12): string {
+  const screens: string[] = []
+  for (let i = 0; i <= pages; i++) {
+    screens.push(inspectorScreenPlain(app))
+    mt.emitInput(key)
+  }
+  return screens.join('\n')
+}
+
+function sessionHistoryMessages(app: DshTuiApp): Array<{ role: string; text: string }> {
+  return (app as unknown as { sessionHistory: Array<{ role: string; text: string }> }).sessionHistory
+    .map((message) => ({ ...message }))
+}
+
+function processTurnCount(app: DshTuiApp): number {
+  return (app as unknown as { processStore: { turns: readonly unknown[] } }).processStore.turns.length
+}
+
+function deferredSignal(): { promise: Promise<void>; resolve: () => void } {
+  let resolve!: () => void
+  const promise = new Promise<void>((done) => {
+    resolve = done
+  })
+  return { promise, resolve }
+}
+
+const LEAVE_ALT_SCREEN_SEQUENCE = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
 
 function screenRowOfText(xt: XTermInstance, needle: string): number {
   const base = xt.buffer.active.baseY
@@ -683,14 +723,15 @@ test('Commands & prefs: /resume truncation, /models & /effort overlays, /status 
     for (let r = h.xt.buffer.active.baseY; r < h.xt.buffer.active.baseY + 30; r++) {
       screenText.push(h.xt.buffer.active.getLine(r)?.translateToString(true) ?? '')
     }
-    assert.ok(screenText.join('\n').includes('不支持'), 'non-reasoning model shows unsupported effort message')
+    const effortScreen = screenText.join('\n')
+    assert.ok(/不支持|does not support/.test(effortScreen), 'non-reasoning model shows unsupported effort message')
     h.mt.emitInput('\x1b')
 
-    const beforeStatusBlocks = h.app.transcript.children.length
+    const beforeStatusBlocks = h.app.transcript.blockCount
     await h.app.submitPrompt('/status')
     await h.app.submitPrompt('/context')
     await h.app.submitPrompt('/mcp')
-    assert.equal(h.app.transcript.children.length, beforeStatusBlocks + 3)
+    assert.equal(h.app.transcript.blockCount, beforeStatusBlocks + 3)
     assert.ok(transcriptPlain(h.app, 200).includes('mock-mcp'))
   } finally {
     await h.close()
@@ -784,7 +825,8 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     // Bottom-dock layout fills viewport height (30 rows) with statusBar at the very bottom row
     const initialLines = h.app.tui.render(100)
     assert.equal(initialLines.length, 30, 'ViewportSpacer pins input dock to bottom of 30-row terminal')
-    assert.ok(stripTerminalSequences(initialLines[29] ?? '').includes('workspace-write'), 'statusBar is bottom-most row')
+    assert.ok(stripTerminalSequences(initialLines[28] ?? '').includes('workspace-write'), '2-row status bar row one carries permission')
+    assert.ok(stripTerminalSequences(initialLines[29] ?? '').includes('CTX'), '2-row status bar row two carries CTX')
 
     // Typing /pro while completely IDLE must render autocomplete suggestions (never clipped to 0 rows)
     for (const ch of '/pro') {
@@ -817,6 +859,302 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     await h.app.submitPrompt('/plan')
     assert.ok(transcriptPlain(h.app, 100).includes('不支持 Plan 模式'))
     assert.equal(h.app.status.planMode, false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('Process pipeline: folded thinking, explore barriers, visible failures, single-line edit and Ctrl+T round trip keep zero-clear main screen', async () => {
+  const driver: MockTurnDriver = async (ctx) => {
+    const turnId = ctx.turnId
+    ctx.emit({ kind: 'text.delta', turnId, channel: 'thinking', text: 'SECRET_THINKING_LINE\n## 深入排查' })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'read-a', name: 'read', argumentsJson: '{"path":"src/a.ts"}' })
+    ctx.emit({ kind: 'tool.finished', turnId, callId: 'read-a', name: 'read', ok: true, summary: 'read a' })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'read-b', name: 'read', argumentsJson: '{"path":"src/b.ts"}' })
+    ctx.emit({ kind: 'tool.finished', turnId, callId: 'read-b', name: 'read', ok: true, summary: 'read b' })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'grep-a', name: 'grep', argumentsJson: '{"pattern":"needle"}' })
+    ctx.emit({ kind: 'tool.finished', turnId, callId: 'grep-a', name: 'grep', ok: true, summary: 'found' })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'read-fail', name: 'read', argumentsJson: '{"path":"secret"}' })
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId,
+      callId: 'read-fail',
+      name: 'read',
+      ok: false,
+      summary: 'permission denied reading secret',
+      error: 'EACCES',
+    })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'edit-fail', name: 'edit', argumentsJson: '{"path":"src/nope.ts"}' })
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId,
+      callId: 'edit-fail',
+      name: 'edit',
+      ok: false,
+      summary: 'edit failed',
+      error: 'not allowed',
+    })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'edit-nodiff', name: 'edit', argumentsJson: '{"path":"src/same.ts"}' })
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId,
+      callId: 'edit-nodiff',
+      name: 'edit',
+      ok: true,
+      summary: 'Applied edit without diff',
+    })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'edit-ok', name: 'edit', argumentsJson: '{"path":"src/a.ts"}' })
+    ctx.emit({
+      kind: 'tool.finished',
+      turnId,
+      callId: 'edit-ok',
+      name: 'edit',
+      ok: true,
+      summary: 'Updated src/a.ts',
+      diffs: [{ path: 'src/a.ts', oldText: 'const a = 1', newText: 'const a = 2' }],
+    })
+    ctx.emit({ kind: 'tool.started', turnId, callId: 'bash-ok', name: 'bash', argumentsJson: '{"command":"echo ok"}' })
+    ctx.emit({ kind: 'tool.finished', turnId, callId: 'bash-ok', name: 'bash', ok: true, summary: 'ok output' })
+    ctx.emit({ kind: 'text.delta', turnId, channel: 'assistant', text: '最终答复 ASSISTANT_FINAL' })
+  }
+
+  const h = await createHarness({ cols: 100, rows: 30, driver })
+  try {
+    await h.app.submitPrompt('完整回合回归')
+    await waitFor(() => !h.app.isRunning, 3000, 'full process turn finished')
+    await h.flush()
+
+    const beforeInspector = transcriptPlain(h.app, 140)
+    assert.ok(!beforeInspector.includes('SECRET_THINKING_LINE'), 'main screen must not print raw thinking')
+    assert.ok(beforeInspector.includes('▸ Thought for'), 'thinking is folded to one line on main screen')
+    assert.ok(beforeInspector.includes('Explored 2 files, 1 searches'), 'successful read-only tools are grouped')
+    assert.ok(beforeInspector.includes('permission denied reading secret'), 'failed read error is not swallowed')
+    assert.ok(beforeInspector.includes('EACCES'))
+    assert.ok(beforeInspector.includes('edit: edit failed'))
+    assert.ok(beforeInspector.includes('edit: Applied edit without diff'))
+    assert.equal(countOccurrences(beforeInspector, '• Edited src/a.ts (+1 -1)'), 1)
+    assert.ok(!beforeInspector.includes('const a = 2'), 'main edit summary remains one line without diff body')
+    assert.ok(beforeInspector.includes('bash: ok output'))
+    assert.ok(beforeInspector.includes('最终答复 ASSISTANT_FINAL'))
+
+    h.mt.emitInput('\x14')
+    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'process inspector open')
+    h.mt.emitInput('e')
+    const inspector = collectInspectorScreens(h.app, h.mt, '\x1b[5~', 12)
+    assert.ok(inspector.includes('SECRET_THINKING_LINE'), inspector)
+    assert.ok(inspector.includes('permission denied reading secret'), inspector)
+    assert.ok(inspector.includes('const a = 2'), 'expanded process inspector shows the full diff body')
+
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'process inspector closed')
+    await h.flush()
+    assertNoClear(h, 'full process pipeline and Ctrl+T round trip')
+  } finally {
+    await h.close()
+  }
+})
+
+test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown without duplication or clearing', async () => {
+  const continuation = deferredSignal()
+  const finish = deferredSignal()
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: 'PREFIX_REFERENCE 前缀稳定片段 ' })
+    await continuation.promise
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '[id]: https://example.com' })
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: ' 续文半句Z' })
+    await finish.promise
+  }
+  const historyTurns = makeHistoryTurns(30).map((turn, index) => index === 29
+    ? {
+        ...turn,
+        assistantText: `${turn.assistantText}\n\n引用段落 [long]\n\n[long]: https://example.com/reference/definition/with/a/long/path`,
+      }
+    : turn)
+  const initialSession: SessionResumeResult = {
+    sessionId: 'reference-history',
+    status: baseStatus(process.cwd()),
+    history: { totalTurns: historyTurns.length, omittedTurns: 0, turns: historyTurns },
+  }
+
+  const h = await createHarness({ cols: 80, rows: 12, driver, initialSession })
+  try {
+    await h.app.submitPrompt('80x12 引用定义回归')
+    await waitFor(() => transcriptPlain(h.app, 100).includes('PREFIX_REFERENCE'), 2000, 'frozen prefix visible')
+    h.app.editor.setText('保留草稿 M4')
+    h.mt.emitInput('\x14')
+    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open before background delta')
+
+    continuation.resolve()
+    await waitFor(
+      () => sessionHistoryMessages(h.app).some((message) => message.role === 'assistant' && message.text.includes('续文半句Z')),
+      2000,
+      'background continuation reaches session history',
+    )
+    h.mt.emitInput(' ')
+    const inspector = collectInspectorScreens(h.app, h.mt, '\x1b[6~', 6)
+    assert.ok(inspector.includes('PREFIX_REFERENCE'), inspector)
+    assert.ok(inspector.includes('[id]: https://example.com'), inspector)
+    assert.ok(inspector.includes('续文半句Z'), inspector)
+    const assistant = sessionHistoryMessages(h.app).findLast((message) => message.role === 'assistant')
+    assert.equal(
+      assistant?.text,
+      'PREFIX_REFERENCE 前缀稳定片段 [id]: https://example.com 续文半句Z',
+      'session history keeps the unsplit continuous assistant turn text',
+    )
+
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after reference delta')
+    finish.resolve()
+    await waitFor(() => !h.app.isRunning, 2000, 'reference regression turn finished')
+    await h.flush()
+
+    const main = transcriptPlain(h.app, 120)
+    assert.equal(countOccurrences(main, 'PREFIX_REFERENCE'), 1, 'frozen prefix appears exactly once')
+    assert.equal(countOccurrences(main, '续文半句Z'), 1, 'deferred continuation appears exactly once')
+    assert.ok(main.includes('[id]: https://example.com'), 'late reference definition is replayed on main screen')
+    assertNoClear(h, '80x12 reference definition during Ctrl+T')
+  } finally {
+    continuation.resolve()
+    finish.resolve()
+    await h.close()
+  }
+})
+
+test('Process inspector isolation: no main render bytes, mouse/focus/draft restore, Ctrl+L exclusion and live resize', async () => {
+  const background = deferredSignal()
+  const finish = deferredSignal()
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'iso-1', name: 'bash', argumentsJson: '{"command":"sleep 1"}' })
+    await background.promise
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '隔离背景续文' })
+    await finish.promise
+    ctx.emit({ kind: 'tool.finished', turnId: ctx.turnId, callId: 'iso-1', name: 'bash', ok: true, summary: 'done' })
+  }
+
+  const h = await createHarness({ cols: 80, rows: 12, driver })
+  try {
+    await h.app.submitPrompt('副屏隔离回归')
+    await waitFor(() => h.app.isRunning && h.app.toolBox.activeCount > 0, 2000, 'isolated turn active')
+    h.app.editor.setText('无损草稿 M4')
+    h.app.tui.setFocus(h.app.editor)
+    h.mt.emitInput('\x14')
+    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open for isolation')
+    await h.flush()
+
+    let mainRequestRenders = 0
+    let mainRenderNows = 0
+    const originalRequestRender = h.app.tui.requestRender.bind(h.app.tui)
+    const originalRenderNow = h.app.tui.renderNow.bind(h.app.tui)
+    h.app.tui.requestRender = (force?: boolean) => {
+      mainRequestRenders += 1
+      originalRequestRender(force)
+    }
+    h.app.tui.renderNow = (force?: boolean) => {
+      mainRenderNows += 1
+      originalRenderNow(force)
+    }
+
+    background.resolve()
+    await waitFor(
+      () => sessionHistoryMessages(h.app).some((message) => message.text.includes('隔离背景续文')),
+      2000,
+      'background event updates memory state',
+    )
+    const backgroundWrites = await h.flush()
+    assert.equal(mainRequestRenders, 0, 'inspector-active scheduleRender is muted')
+    assert.equal(mainRenderNows, 0, 'inspector-active background events do not render the main TUI')
+    assert.ok(!backgroundWrites.includes('CTX '), 'no main status-bar bytes leak into the alternate screen')
+
+    h.mt.emitInput('\x0c')
+    await sleep(20)
+    assert.equal(h.app.isProcessInspectorOpen, true, 'Ctrl+L cannot stack quote review on inspector')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+
+    h.mt.resize(100, 14)
+    await sleep(20)
+    assert.equal(h.app.isProcessInspectorOpen, true, 'inspector survives dynamic resize')
+    for (const line of getInspector(h.app)?.getScreenLines() ?? []) {
+      assert.ok(visibleWidth(line) <= 100, `resized inspector line exceeds 100 columns: ${visibleWidth(line)}`)
+    }
+
+    const beforeClose = h.ansiAll().length
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after resize')
+    finish.resolve()
+    await waitFor(() => !h.app.isRunning, 2000, 'isolated turn finished')
+    await h.flush()
+    const closeWrites = h.ansiAll().slice(beforeClose)
+    assert.ok(closeWrites.includes(LEAVE_ALT_SCREEN_SEQUENCE), 'mouse tracking, cursor and alternate screen restore in order')
+    assert.equal(h.app.editor.getText(), '无损草稿 M4', 'editor draft survives inspector round trip')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor, 'editor focus is restored after inspector')
+    assert.equal(countOccurrences(transcriptPlain(h.app, 100), '隔离背景续文'), 1)
+    assertScreenWidths(h.app, 100, 'resumed main screen after inspector resize')
+  } finally {
+    background.resolve()
+    finish.resolve()
+    await h.close()
+  }
+})
+
+test('Session lifecycle: /resume replaces the process store and /new, /clear, /mode clear it', async () => {
+  const turnsA: HistoryTurn[] = [{
+    turnId: 'a-turn',
+    userText: '会话A问题',
+    assistantText: '会话A回答',
+    tools: [],
+    steps: [
+      { kind: 'thinking', text: 'A_SECRET_THINKING' },
+      { kind: 'assistant', text: '会话A回答' },
+    ],
+  }]
+  const turnsB: HistoryTurn[] = [{
+    turnId: 'b-turn',
+    userText: '会话B问题',
+    assistantText: '会话B回答',
+    tools: [],
+    steps: [
+      { kind: 'thinking', text: 'B_SECRET_THINKING' },
+      { kind: 'assistant', text: '会话B回答' },
+    ],
+  }]
+  const initialSession: SessionResumeResult = {
+    sessionId: 'session-a',
+    status: baseStatus(process.cwd()),
+    history: { totalTurns: 1, omittedTurns: 0, turns: turnsA },
+  }
+  const h = await createHarness({
+    cols: 80,
+    rows: 24,
+    initialSession,
+    engineOptions: { initialHistory: { 'session-b': turnsB } },
+  })
+  try {
+    assert.equal(processTurnCount(h.app), 1, 'initial resume seeds the process store')
+    await h.app.submitPrompt('/resume session-b')
+    assert.equal(h.app.sessionId, 'session-b')
+    assert.equal(processTurnCount(h.app), 1, 'resume history replaces rather than appends')
+
+    h.mt.emitInput('\x14')
+    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open after resume')
+    h.mt.emitInput('e')
+    const inspector = inspectorScreenPlain(h.app)
+    assert.ok(inspector.includes('B_SECRET_THINKING'), inspector)
+    assert.ok(!inspector.includes('A_SECRET_THINKING'), 'session A process nodes must be gone after switching to B')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after resume check')
+
+    await h.app.submitPrompt('/new')
+    assert.equal(processTurnCount(h.app), 0, '/new clears the process store')
+    await h.app.submitPrompt('/resume session-b')
+    assert.ok(processTurnCount(h.app) > 0)
+    await h.app.submitPrompt('/clear')
+    assert.equal(processTurnCount(h.app), 0, '/clear clears the process store')
+    await h.app.submitPrompt('/resume session-b')
+    assert.ok(processTurnCount(h.app) > 0)
+    await h.app.submitPrompt('/mode chat')
+    assert.equal(processTurnCount(h.app), 0, '/mode clears the process store')
+    await h.flush()
+    assertScreenWidths(h.app, 80, 'session lifecycle process resets')
   } finally {
     await h.close()
   }

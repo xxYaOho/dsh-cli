@@ -1075,6 +1075,18 @@ test('DSH 0.3.0-rc.2 Bridge smoke covers all 12 verification groups', async (t) 
       assert.equal(typeof diff.oldText, 'string')
       assert.ok(diff.newText.includes('changed'))
       assert.equal(fs.readFileSync(path.join(fixture.workDir, 'diff-target.txt'), 'utf8'), 'alpha\nchanged\n')
+
+      const resumed = await fixture.engine.resumeSession({ sessionId: currentSessionId, maxRecentTurns: 20 })
+      const diffTurn = resumed.history.turns.find((turn) => turn.userText === 'DIFF_TEST')
+      assert.ok(diffTurn, 'resume history includes the DIFF_TEST turn')
+      assert.ok(diffTurn.steps !== undefined && diffTurn.steps.length > 0, 'resume history includes ordered steps')
+      const editStep = diffTurn.steps.find((step) => step.kind === 'tool' && step.tool.name === 'edit')
+      assert.ok(editStep !== undefined && editStep.kind === 'tool')
+      assert.equal(editStep.tool.finished, true)
+      assert.equal(editStep.tool.ok, true)
+      assert.equal(typeof editStep.tool.argumentsJson, 'string')
+      const parsedArguments = JSON.parse(editStep.tool.argumentsJson ?? '{}') as { file_path?: string }
+      assert.ok(parsedArguments.file_path?.endsWith('diff-target.txt'), 'tool argumentsJson preserves invocation details')
     })
 
     await t.test('11 permission, plan, compaction, worktree, and context are live', async () => {
