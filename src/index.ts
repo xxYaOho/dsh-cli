@@ -196,6 +196,8 @@ async function runSettingMode(
   })
 
   let closingPromise: Promise<void> | null = null
+  let fatalReported = false
+  let fatalMessage: string | null = null
   let settingAppRef: DshSettingApp | null = null
 
   const removeSignalHandlers = (): void => {
@@ -212,19 +214,21 @@ async function runSettingMode(
     closingPromise = (async () => {
       removeSignalHandlers()
       try {
-        try {
-          if (settingAppRef) {
-            await settingAppRef.dispose()
-          }
-        } finally {
-          if (backend) {
-            await backend.shutdown()
-          }
+        if (settingAppRef) {
+          await settingAppRef.dispose()
         }
       } finally {
-        resolveDone()
+        if (backend) {
+          await backend.shutdown()
+        }
       }
-    })()
+    })().finally(() => {
+      if (fatalMessage !== null) {
+        writeErr(fatalMessage)
+        process.exitCode = 1
+      }
+      resolveDone()
+    })
     return closingPromise
   }
 
@@ -235,11 +239,12 @@ async function runSettingMode(
   }
 
   const onFatal = (err: unknown): void => {
+    if (fatalReported) return
+    fatalReported = true
+    process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    void closeAll().finally(() => {
-      writeErr(`\ndst setting fatal error: ${msg}\n`)
-      process.exit(1)
-    })
+    fatalMessage = `\ndst setting fatal error: ${msg}\n`
+    void closeAll().catch(() => undefined)
   }
 
   if (attachHandlers) {
@@ -355,6 +360,8 @@ export async function runCli(
   })
 
   let closingPromise: Promise<void> | null = null
+  let fatalReported = false
+  let fatalMessage: string | null = null
   let appRef: DshTuiApp | null = null
 
   const removeSignalHandlers = (): void => {
@@ -371,17 +378,19 @@ export async function runCli(
     closingPromise = (async () => {
       removeSignalHandlers()
       try {
-        try {
-          if (appRef) {
-            await appRef.dispose()
-          }
-        } finally {
-          await backend.shutdown()
+        if (appRef) {
+          await appRef.dispose()
         }
       } finally {
-        resolveDone()
+        await backend.shutdown()
       }
-    })()
+    })().finally(() => {
+      if (fatalMessage !== null) {
+        writeErr(fatalMessage)
+        process.exitCode = 1
+      }
+      resolveDone()
+    })
     return closingPromise
   }
 
@@ -392,11 +401,12 @@ export async function runCli(
   }
 
   const onFatal = (err: unknown): void => {
+    if (fatalReported) return
+    fatalReported = true
+    process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    void closeAll().finally(() => {
-      writeErr(`\ndst fatal error: ${msg}\n`)
-      process.exit(1)
-    })
+    fatalMessage = `\ndst fatal error: ${msg}\n`
+    void closeAll().catch(() => undefined)
   }
 
   if (attachHandlers) {
