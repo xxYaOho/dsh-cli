@@ -827,7 +827,7 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     assert.equal(initialLines.length, 30, 'ViewportSpacer pins input dock to bottom of 30-row terminal')
     assert.ok(stripTerminalSequences(initialLines[28] ?? '').includes('workspace-write'), '2-row status bar row one carries permission')
     const statusRowTwo = stripTerminalSequences(initialLines[29] ?? '')
-    assert.ok(statusRowTwo.includes('ctrl+t 展开过程'), `2-row status bar left defaults to ctrl+t hint: ${statusRowTwo}`)
+    assert.ok(!statusRowTwo.includes('ctrl+t 展开过程'), `blank session hides the ctrl+t hint: ${statusRowTwo}`)
     assert.ok(statusRowTwo.includes('context '), `wide status bar shows the full context label: ${statusRowTwo}`)
 
     h.app.statusBar.setHint('再按一次 Ctrl+C 退出')
@@ -837,10 +837,15 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     assert.ok(!hintedRowTwo.includes('ctrl+t 展开过程'), 'hint temporarily replaces the left ctrl+t hint')
     h.app.statusBar.setHint(null)
 
-    const narrowRowTwo = stripTerminalSequences(h.app.statusBar.render(30)[1] ?? '')
+    h.app.statusBar.setHasProcessDetails(true)
+    const narrowRowTwo = stripTerminalSequences(h.app.statusBar.render(32)[1] ?? '')
+    assert.ok(narrowRowTwo.includes('ctrl+t 展开过程'), `process session shows ctrl+t on the left: ${narrowRowTwo}`)
     assert.ok(narrowRowTwo.includes('ctx '), `narrow status bar degrades to ctx: ${narrowRowTwo}`)
     assert.ok(!narrowRowTwo.includes('context'), `narrow status bar must not overflow full context label: ${narrowRowTwo}`)
-    assert.ok(visibleWidth(h.app.statusBar.render(30)[1] ?? '') <= 30, 'narrow status bar stays within width')
+    assert.ok(visibleWidth(h.app.statusBar.render(32)[1] ?? '') <= 32, 'narrow status bar stays within width')
+    h.app.statusBar.setHasProcessDetails(false)
+    const blankNarrowRowTwo = stripTerminalSequences(h.app.statusBar.render(32)[1] ?? '')
+    assert.ok(blankNarrowRowTwo.includes('context '), `empty left leaves room for full context: ${blankNarrowRowTwo}`)
 
     // Typing /pro while completely IDLE must render autocomplete suggestions (never clipped to 0 rows)
     for (const ch of '/pro') {
@@ -873,6 +878,37 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     await h.app.submitPrompt('/plan')
     assert.ok(transcriptPlain(h.app, 100).includes('不支持 Plan 模式'))
     assert.equal(h.app.status.planMode, false)
+  } finally {
+    await h.close()
+  }
+})
+
+test('ctrl+t process hint appears once thinking/tool activity exists and hides again after /clear', async () => {
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'thinking', text: '先分析一下' })
+    await sleep(10)
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'hint-read', name: 'read', argumentsJson: '{"path":"src/a.ts"}' })
+    await sleep(10)
+    ctx.emit({ kind: 'tool.finished', turnId: ctx.turnId, callId: 'hint-read', name: 'read', ok: true, summary: 'ok' })
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '完成' })
+  }
+  const h = await createHarness({ cols: 100, rows: 30, driver })
+  try {
+    assert.ok(!statusBarPlain(h.app).includes('ctrl+t 展开过程'), 'blank session hides the hint')
+    assert.ok(statusBarPlain(h.app).includes('context'), 'context bar still renders')
+
+    await h.app.submitPrompt('产生过程记录')
+    await waitFor(() => statusBarPlain(h.app).includes('ctrl+t 展开过程'), 2000, 'hint appears during/after process activity')
+    await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
+    await h.flush()
+    assert.ok(statusBarPlain(h.app).includes('ctrl+t 展开过程'), 'hint stays visible after the turn')
+
+    await h.app.submitPrompt('/clear')
+    await waitFor(() => !statusBarPlain(h.app).includes('ctrl+t 展开过程'), 2000, 'hint hides after /clear')
+    assert.ok(statusBarPlain(h.app).includes('context'), 'context bar remains after /clear')
+    await h.flush()
+    assertScreenWidths(h.app, 100, 'after /clear')
+    assertNoClear(h, 'ctrl+t hint lifecycle')
   } finally {
     await h.close()
   }

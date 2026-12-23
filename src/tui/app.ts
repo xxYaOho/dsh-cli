@@ -132,6 +132,7 @@ export class DshTuiApp {
   private turnId: string | null = null
   private pendingTurnUserText: string | null = null
   private lastFinishedTurnId: string | null = null
+  private sawProcessActivityInTurn = false
   private activeAssistantMd: Markdown | null = null
   private activeAssistantSegmentText = ''
   private assistantTurnText = ''
@@ -362,6 +363,8 @@ export class DshTuiApp {
         this.activeHistoryAssistant = null
         this.assistantTurnText = ''
         this.processStore.startTurn(event.turnId, userText)
+        this.sawProcessActivityInTurn = false
+        this.syncProcessDetailsHint()
         this.toolBox.setRunning(true)
         this.statusBar.setRunning(true)
         this.statusBar.setHint(null)
@@ -373,8 +376,10 @@ export class DshTuiApp {
         if (event.turnId !== this.turnId && this.turnId !== null) break
         if (event.channel === 'thinking') {
           const blocks = this.processStore.appendThinkingDelta(event.text)
+          if (event.text !== '') this.sawProcessActivityInTurn = true
           this.flushPendingProcessBlocks(blocks)
           this.toolBox.thinkingDelta(event.text)
+          this.syncProcessDetailsHint()
         } else {
           this.assistantTurnText += event.text
           if (!this.activeHistoryAssistant) {
@@ -395,6 +400,8 @@ export class DshTuiApp {
       case 'tool.call.delta': {
         this.processStore.recordToolDelta(event.callId, event.name, event.argumentsDelta)
         this.toolBox.toolCallDelta(event.callId, event.name, event.argumentsDelta)
+        this.sawProcessActivityInTurn = true
+        this.syncProcessDetailsHint()
         this.scheduleRender()
         break
       }
@@ -406,6 +413,8 @@ export class DshTuiApp {
           name: event.name,
           argumentsJson: event.argumentsJson,
         })
+        this.sawProcessActivityInTurn = true
+        this.syncProcessDetailsHint()
         this.flushPendingProcessBlocks(blocks)
         this.scheduleRender()
         break
@@ -421,6 +430,7 @@ export class DshTuiApp {
           ...(event.diffs !== undefined ? { diffs: event.diffs } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
         })
+        this.syncProcessDetailsHint()
         this.flushPendingProcessBlocks(blocks)
         this.finishAssistantSegment()
         this.scheduleRender()
@@ -493,6 +503,7 @@ export class DshTuiApp {
         const reason: ProcessTurnEndReason = event.reason
         this.flushPendingProcessBlocks()
         this.dispatchProcessBlocks(this.processStore.finishTurn(reason))
+        this.sawProcessActivityInTurn = false
         this.runningState = false
         this.cancellingState = false
         this.turnId = null
@@ -503,6 +514,7 @@ export class DshTuiApp {
         this.dropDeferredCardOps()
         this.statusBar.setRunning(false)
         this.statusBar.setHint(null)
+        this.syncProcessDetailsHint()
         if (event.reason === 'cancelled') {
           this.dispatchMainOp({ kind: 'notice', text: '本轮已取消' })
         } else if (event.reason === 'error') {
@@ -522,6 +534,7 @@ export class DshTuiApp {
     this.disconnecting = true
     this.flushPendingProcessBlocks()
     this.dispatchProcessBlocks(this.processStore.finishTurn('error'))
+    this.sawProcessActivityInTurn = false
     this.pendingTurnUserText = null
     this.runningState = false
     this.cancellingState = false
@@ -534,6 +547,7 @@ export class DshTuiApp {
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.statusBar.setRunning(false)
     this.statusBar.setHint('后端已断开')
+    this.syncProcessDetailsHint()
     const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
     this.dispatchMainOp({ kind: 'error', text: `后端连接已断开: ${info.reason}${codePart}` })
     if (info.logPath) {
@@ -647,6 +661,7 @@ export class DshTuiApp {
       if (!res.cancelled && this.runningState) {
         this.flushPendingProcessBlocks()
         this.dispatchProcessBlocks(this.processStore.finishTurn('cancelled'))
+        this.sawProcessActivityInTurn = false
         this.runningState = false
         this.cancellingState = false
         this.turnId = null
@@ -657,6 +672,7 @@ export class DshTuiApp {
         this.dropDeferredCardOps()
         this.statusBar.setRunning(false)
         this.statusBar.setHint(null)
+        this.syncProcessDetailsHint()
         this.scheduleRender()
         this.inspector?.refresh()
       }
@@ -807,6 +823,7 @@ export class DshTuiApp {
       this.pendingTurnUserText = null
       this.flushPendingProcessBlocks()
       this.dispatchProcessBlocks(this.processStore.finishTurn('error'))
+      this.sawProcessActivityInTurn = false
       this.runningState = false
       this.cancellingState = false
       this.turnId = null
@@ -816,6 +833,7 @@ export class DshTuiApp {
       this.closeCardAndRestoreFocus()
       this.dropDeferredCardOps()
       this.statusBar.setRunning(false)
+      this.syncProcessDetailsHint()
       this.appendRpcFailure(err)
       this.inspector?.refresh()
     }
@@ -1167,6 +1185,8 @@ export class DshTuiApp {
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.processStore.clear()
+      this.sawProcessActivityInTurn = false
+      this.syncProcessDetailsHint()
       this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
@@ -1239,6 +1259,8 @@ export class DshTuiApp {
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.processStore.clear()
+      this.sawProcessActivityInTurn = false
+      this.syncProcessDetailsHint()
       this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
@@ -1287,6 +1309,7 @@ export class DshTuiApp {
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.quoteStore.clearAll()
+      this.sawProcessActivityInTurn = false
       this.statusBar.setStatus(this.currentStatus)
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)
@@ -1314,6 +1337,16 @@ export class DshTuiApp {
         if (block.text) this.sessionHistory.push({ role: 'assistant', text: block.text })
       }
     }
+    this.syncProcessDetailsHint()
+  }
+
+  private syncProcessDetailsHint(): void {
+    const hasDetails =
+      this.sawProcessActivityInTurn ||
+      this.processStore.turns.some((turn) =>
+        turn.steps.some((step) => step.kind === 'thinking' || step.kind === 'tool'),
+      )
+    this.statusBar.setHasProcessDetails(hasDetails)
   }
 
   private closeCardAndRestoreFocus(): void {

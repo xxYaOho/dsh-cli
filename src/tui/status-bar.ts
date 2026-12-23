@@ -102,6 +102,7 @@ export class StatusBar implements Component {
   private running = false
   private spinnerIndex = 0
   private hint: string | null = null
+  private hasProcessDetails = false
   private compact = false
   private maxRows: number | undefined = undefined
   private cachedKey = ''
@@ -135,6 +136,13 @@ export class StatusBar implements Component {
   setHint(hint: string | null): void {
     this.hint = hint
     this.invalidate()
+  }
+
+  setHasProcessDetails(hasDetails: boolean): void {
+    if (this.hasProcessDetails !== hasDetails) {
+      this.hasProcessDetails = hasDetails
+      this.invalidate()
+    }
   }
 
   setCompact(compact: boolean): void {
@@ -174,7 +182,9 @@ export class StatusBar implements Component {
   private renderRowTwo(w: number): string {
     const left = this.hint
       ? `  ${paint(this.hint, { color: 3 })}`
-      : `  ${semantic.muted('ctrl+t 展开过程')}`
+      : this.hasProcessDetails
+        ? `  ${semantic.muted('ctrl+t 展开过程')}`
+        : ''
     const progress = renderContextProgressBar(this.status)
     const full = `${semantic.muted('context')} ${progress}`
     const short = `${semantic.muted('ctx')} ${progress}`
