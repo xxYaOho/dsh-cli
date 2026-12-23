@@ -6,6 +6,9 @@
 
 ### Added
 
+- Codex 风格过程流 TUI：思考折叠、连续只读探索归并、编辑单行 Diff 摘要与 2 行状态栏（权限/Plan/Mode 与上下文进度条）。
+- `Ctrl+T` 过程详单工作台（Alternate Screen）：完整展示思考原文、工具参数、无截断行级 Diff、失败与挂起态，副屏期间冻结主屏并延迟重放后台事件。
+- 三色四韵律 `B1 Gentle Surf` 拍岸浪花活动指示，按思考、探索、执行与等待切换色板与波形节奏。
 - TUI 分栏引用评论工作台（Quote Split Review）：主屏按 `Ctrl+L`（同时兼容 Kitty 协议 `Cmd+L`/`Super+L`）进入 Alternate Screen 响应式分栏（宽屏左右分栏、窄屏自动上下分栏），支持鼠标拖选与键盘 `v` 行选且不弹窗打断、显式 `Ctrl+L` 生成右侧引用卡、左右锚点双向联动、选择性发送（保留未勾选草稿）、一键全发、防误碰二次确认清理（全清/仅清未勾选），以及主屏输入框右上角 `Quote +N` / `Quote sel/total` 草稿徽标与自动 Markdown 合并发送，同时保持主屏 Inline 零清屏闪烁（`clear2J=0, clear3J=0`）。
 - 独立 TypeScript 终端客户端 `dst`（`dsh-cli`），采用 Route B 架构：`@earendil-works/pi-tui` Inline Normal Buffer 前端进程 + 独立 POSIX 进程组托管的 DSH Cordis Bridge 子进程（经 `0600` Unix Domain Socket NDJSON 通信）。
 - 底部固定输入区（`ViewportSpacer`）与 Claude Code / Codex 风格布局：顶部保留不可变 `BannerHeader`（内置 Sketch `LOGO-v2` 16x12 半块像素 Logo），底部固定输入框与单行状态栏，全尺寸终端保持零清屏闪烁与 Ghostty 原生滚动复制。
@@ -22,6 +25,7 @@
 
 ### Changed
 
+- 历史协议保真：`HistoryTurn` 新增 `steps` 顺序记录思考、工具与正文，`HistoryToolEntry` 新增 `argumentsJson` 与 `finished`，区分挂起/中断与失败态。
 - 配置与 MCP 发现体系统一对齐「DSH 规范 > `.agents/` 通用目录 > 自建配置」优先级；MCP 注入从覆写 `mcp-manager.config.servers` 升级为逐台 `insert` `@deepseek-ai/dsh-mcp-manager/server` 独立行，完整保留用户全局 MCP。
 - TUI `/` 与 `@` 补全移除 `[cmd]`、`[skill]`、`[file]` 标签前缀，改为结构化内部类型判定，并在 skill 描述前增加 `skill: ` 前缀。
 - 命令描述（TUI `/` 内置命令补全与 `dst --help`）按终端语言环境（`LC_ALL` > `LC_MESSAGES` > `LANG`）自动适配，默认英文，支持中文（`zh*`），其余不支持语言回退英文。
