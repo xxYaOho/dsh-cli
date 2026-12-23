@@ -1,19 +1,33 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
 import {
+  Markdown,
+  sliceByColumn,
   stripTerminalSequences,
   TuiMainScreen,
   visibleWidth,
 } from '@earendil-works/pi-tui'
 import {
+  AssistantMarkdownBlock,
+  LiveActivityBar,
+  computeLineChanges,
   computeMutableBandBudget,
   FileDiffComponent,
   TranscriptContainer,
   WindowedToolBox,
   type MutableBandBudget,
 } from '../../dist/tui/renderers.js'
+import { computeLineChanges as computeDiffLinesRef } from '../../dist/tui/diff-lines.js'
+import { renderBeachSurfWave } from '../../dist/tui/activity-wave.js'
 import { BannerHeader } from '../../dist/tui/banner.js'
-import { StatusBar, StatusDetailView, McpStatusView, formatContextLabel, formatPlanLabel } from '../../dist/tui/status-bar.js'
+import {
+  StatusBar,
+  StatusDetailView,
+  McpStatusView,
+  formatContextLabel,
+  formatPlanLabel,
+  renderContextProgressBar,
+} from '../../dist/tui/status-bar.js'
 import {
   ApprovalCard,
   QuestionCard,
@@ -82,6 +96,7 @@ function assertBudgetInvariant(b: MutableBandBudget, rows: number): void {
     `budget exceeded at rows=${rows}: total=${b.totalMutableRows} mode=${b.mode}`,
   )
   assert.ok(b.toolBoxMaxRows >= 0 && b.autocompleteMaxRows >= 0 && b.editorMaxRows >= 0)
+  assert.equal(b.statusBarRows, b.mode === 'normal' && rows >= 10 ? 2 : 1, `statusBarRows at rows=${rows} mode=${b.mode}`)
   if (rows <= 6) {
     assert.equal(b.mode, 'tiny')
     assert.equal(b.toolBoxMaxRows, 0)
@@ -158,12 +173,15 @@ test('width matrix 20/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox, F
   }
 })
 
-test('WindowedToolBox obeys toolBoxMaxRows and exposes active tools, clears on finish', () => {
+test('WindowedToolBox compatibility export obeys maxRows 0/positive, caps at 1 row, exposes activeCount and clears on finish', () => {
   const box = new WindowedToolBox()
+  assert.ok(box instanceof LiveActivityBar)
   for (let i = 0; i < 20; i++) box.toolCallDelta(`t${i}`, `tool_${i}`, `{"arg":${i}}`)
   box.setMaxRows(5)
-  assert.equal(box.render(80).length, 5)
+  assert.equal(box.getMaxRows(), 5)
+  assert.equal(box.render(80).length, 1)
   box.setMaxRows(0)
+  assert.equal(box.getMaxRows(), 0)
   assert.equal(box.render(80).length, 0)
   assert.equal(box.activeCount, 20)
   box.toolFinished('t0')
@@ -173,28 +191,22 @@ test('WindowedToolBox obeys toolBoxMaxRows and exposes active tools, clears on f
   assert.equal(box.render(80).length, 0)
 })
 
-test('FileDiffComponent renders path header and +/- colored lines', () => {
-  const comp = new FileDiffComponent([{ path: 'README.md', oldText: 'old line', newText: 'new line' }])
-  const lines = comp.render(80).map(stripTerminalSequences)
-  assert.ok(lines.some((l) => l.includes('README.md')))
-  assert.ok(lines.some((l) => l.startsWith('- ') || l.includes('- old line')))
-  assert.ok(lines.some((l) => l.includes('+ new line')))
-  assert.ok(comp.render(80).some((l) => l.includes('\x1b[38;5;2m')))
-})
-
-test('StatusBar shows ctx -- when context missing, hides plan when off and highlights purple plan beside permission when on, hides default standard mode', () => {
+test('StatusBar 2-row layout, permission/plan/mode badges, CTX 10-cell tiers and compact fallback', () => {
   const bar = new StatusBar({ ...status, permission: 'auto', mode: 'standard', planMode: false })
-  const rawIdle = bar.render(120)[0] ?? ''
-  const text = stripTerminalSequences(rawIdle)
-  assert.ok(text.includes('ctx --'), text)
-  assert.ok(!text.includes('ctx 0%'), text)
-  assert.ok(text.includes('▶▶ auto'), text)
-  assert.ok(!text.includes('plan'), 'plan label must be hidden when planMode is off')
-  assert.ok(!text.includes('standard'), 'default standard mode must not show a mode badge')
+  assert.equal(bar.render(120).length, 2)
+  const idleLines = bar.render(120)
+  const idleRow1 = stripTerminalSequences(idleLines[0] ?? '')
+  const idleRow2 = stripTerminalSequences(idleLines[1] ?? '')
+  assert.ok(idleRow1.startsWith('  mock-pro · medium · main mock-repo'), idleRow1)
+  assert.ok(idleRow1.includes('▶▶ auto'), idleRow1)
+  assert.ok(!idleRow1.includes('plan'), 'plan label must be hidden when planMode is off')
+  assert.ok(!idleRow1.includes('standard'), 'default standard mode must not show a mode badge')
+  assert.ok(idleRow2.trimStart().startsWith('CTX '), `row 2 left stays blank without hint: ${idleRow2}`)
+  assert.ok(/CTX [▯]{10}/.test(idleRow2), idleRow2)
   assert.equal(formatContextLabel(status), 'ctx --')
   assert.equal(formatPlanLabel({ ...status, planMode: false }), '')
 
-  // Non-standard mode shows badge
+  // Non-standard mode shows badge on row 1 right
   bar.setStatus({ ...status, permission: 'auto', mode: 'ptc', planMode: false })
   assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('ptc'))
 
@@ -205,17 +217,90 @@ test('StatusBar shows ctx -- when context missing, hides plan when off and highl
   assert.ok(stripTerminalSequences(queuedRaw).includes('plan(queued)'))
   assert.ok(queuedRaw.includes('38;2;192;132;252'), 'plan badge uses purple truecolor highlight')
 
-  bar.setStatus({ ...status, permission: 'auto', mode: 'standard', planMode: true, planPending: false })
-  const committedRaw = bar.render(120)[0] ?? ''
-  const committedText = stripTerminalSequences(committedRaw)
+  bar.setStatus({ ...status, permission: 'auto', mode: 'ptc', planMode: true, planPending: false })
+  const committedLines = bar.render(120)
+  const committedRow1 = committedLines[0] ?? ''
+  const committedText = stripTerminalSequences(committedRow1)
   assert.ok(!committedText.includes('queued'))
-  assert.ok(committedText.includes('▶▶ auto · plan'), committedText)
-  assert.ok(committedRaw.includes('38;2;192;132;252'), 'active plan badge uses purple truecolor highlight')
+  assert.ok(committedText.includes('▶▶ auto · plan · ptc'), committedText)
+  assert.ok(committedRow1.includes('38;2;192;132;252'), 'active plan badge uses purple truecolor highlight')
+  assert.equal(committedLines.length, 2)
 
+  // CTX tiers
+  const unknownBar = renderContextProgressBar({ ...status, contextPercent: undefined, contextWindow: undefined, contextTokens: undefined })
+  assert.equal(stripTerminalSequences(unknownBar), '▯'.repeat(10))
+  const lowBar = renderContextProgressBar({ ...status, contextPercent: 40 })
+  assert.equal(stripTerminalSequences(lowBar), '▮'.repeat(4) + '▯'.repeat(6))
+  assert.ok(lowBar.includes('\x1b['), 'low tier colored')
+  const midBar = renderContextProgressBar({ ...status, contextPercent: 80 })
+  assert.equal(stripTerminalSegmentsCount(midBar, '▮'), 8)
+  assert.ok(midBar.includes('38;5;3m'), '70-89% warm amber')
+  const highBar = renderContextProgressBar({ ...status, contextPercent: 95 })
+  assert.ok(highBar.includes('38;5;1m'), '>= 90% alert red')
+  const tokenPctBar = renderContextProgressBar({ ...status, contextPercent: undefined, contextTokens: 50, contextWindow: 100 })
+  assert.equal(stripTerminalSegmentsCount(tokenPctBar, '▮'), 5)
+
+  // Instant hint on row 2 left never squeezes right CTX bar
+  bar.setStatus({ ...status, contextPercent: 40 })
+  bar.setHint('再按一次 Ctrl+C 退出')
+  const hintRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
+  assert.ok(hintRow2.includes('再按一次 Ctrl+C 退出'), hintRow2)
+  assert.ok(/[▮]{4}[▯]{6}/.test(hintRow2), hintRow2)
+  bar.setHint(null)
+
+  // Wide viewport light ctrl+t hint, narrow safe truncation and compact fallback
+  assert.ok(stripTerminalSequences(bar.render(120)[1] ?? '').includes('ctrl+t 过程'))
+  bar.setCompact(true)
+  assert.equal(bar.render(80).length, 1)
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('mock-pro'))
+  bar.setCompact(false)
+  assert.equal(bar.render(80).length, 2)
+  bar.setMaxRows(1)
+  assert.equal(bar.render(80).length, 1)
+  bar.setMaxRows(2)
+  assert.equal(bar.render(80).length, 2)
+
+  const narrow = new StatusBar({
+    ...status,
+    model: 'super-long-model-name-超长模型',
+    cwd: '/Users/teatao/Projects/very-long-directory-name/deepseek-harness',
+    branch: 'feat/very-long-branch-name-分支',
+    permission: 'danger-full-access',
+    planMode: true,
+    mode: 'ptc',
+    contextPercent: 92,
+  })
+  narrow.setHint('已排队 3 条后续消息 · 再按一次 Ctrl+C 退出')
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+    assertWidths(narrow.render(w), w, `statusbar 2-row w=${w}`)
+    assert.equal(narrow.render(w).length, 2)
+    narrow.setCompact(true)
+    assertWidths(narrow.render(w), w, `statusbar compact w=${w}`)
+    assert.equal(narrow.render(w).length, 1)
+    narrow.setCompact(false)
+    narrow.setMaxRows(1)
+    assertWidths(narrow.render(w), w, `statusbar maxRows=1 w=${w}`)
+    narrow.setMaxRows(2)
+  }
   assertWidths(new StatusDetailView(status, init).render(40), 40, 'statusDetail')
   const mcpLines = new McpStatusView(init.mcpServers).render(120).map(stripTerminalSequences).join('\n')
   assert.ok(mcpLines.includes('credential not ready'), 'MCP lastError surfaced')
 })
+
+function stripTerminalSegmentsCount(ansiLine: string, ch: string): number {
+  return (stripTerminalSequences(ansiLine).match(new RegExp(ch, 'g')) ?? []).length
+}
+
+test('FileDiffComponent renders path header and +/- colored lines', () => {
+  const comp = new FileDiffComponent([{ path: 'README.md', oldText: 'old line', newText: 'new line' }])
+  const lines = comp.render(80).map(stripTerminalSequences)
+  assert.ok(lines.some((l) => l.includes('README.md')))
+  assert.ok(lines.some((l) => l.startsWith('- ') || l.includes('- old line')))
+  assert.ok(lines.some((l) => l.includes('+ new line')))
+  assert.ok(comp.render(80).some((l) => l.includes('\x1b[38;5;2m')))
+})
+
+
 
 test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, /permission (auto risk), /resume', () => {
   const mt = new MemoryTerminal(100, 30)
@@ -390,17 +475,24 @@ test('ApprovalCard & QuestionCard: keys/numbers, pagination, custom input, maxRo
   }
 })
 
-test('TranscriptContainer append-only helpers preserve references and append immutable blocks', () => {
+test('TranscriptContainer append-only helpers preserve references, insert 1-row breathing gap and keep blockCount semantics', () => {
   const t = new TranscriptContainer()
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   t.appendBanner(banner)
+  assert.equal(t.children[0], banner)
+  assert.equal(t.blockCount, 1)
   const md = t.appendAssistantMarkdown('hello')
   t.appendUserMessage('user 中文')
   t.appendToolSummary('edit README', true, [{ path: 'README.md', oldText: 'a', newText: 'b' }])
   t.appendDivider('新会话')
   assert.equal(t.blockCount, 5)
   assert.equal(t.children[0], banner)
-  assert.equal(t.children[1], md)
+  const spacerLines = t.children[1]?.render(80) ?? []
+  assert.equal(spacerLines.length, 1)
+  assert.equal(stripTerminalSequences(spacerLines[0] ?? ''), '')
+  assert.equal(t.children[2], md)
+  // banner + 4 subsequent logical blocks * (1 spacer + 1 component) = 1 + 8 = 9 children
+  assert.equal(t.children.length, 9)
   const beforeChildren = [...t.children]
   md.setText('hello world')
   const rendered = t.render(80)
@@ -408,8 +500,196 @@ test('TranscriptContainer append-only helpers preserve references and append imm
   assert.equal(t.children[0], beforeChildren[0])
   assert.equal(t.children.length, beforeChildren.length)
   t.appendStaticLines(['detail line'])
-  assert.equal(t.children.length, beforeChildren.length + 1)
+  assert.equal(t.children.length, beforeChildren.length + 2)
+  assert.equal(t.blockCount, 6)
+
+  t.resetWithBanner(banner)
+  assert.equal(t.children.length, 1)
+  assert.equal(t.children[0], banner)
+  assert.equal(t.blockCount, 1)
 })
+
+test('renderers re-exports computeLineChanges from diff-lines and FileDiffComponent keeps 120-line cap', () => {
+  assert.equal(computeLineChanges, computeDiffLinesRef)
+  const many = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n')
+  const comp = new FileDiffComponent([{ path: 'big.txt', oldText: 'old', newText: many }])
+  assert.ok(comp.render(80).length <= 125)
+})
+
+test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock hanging indent, folded thinking, explore & edited summaries', () => {
+  const t = new TranscriptContainer()
+  const banner = new BannerHeader({ version: '0.1.0', status, init })
+  t.appendBanner(banner)
+
+  const userBlock = t.appendUserMessage('你好世界🚀 第一行提问内容\n第二行补充说明与路径 src/tui/renderers.ts')
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+    const lines = userBlock.render(w)
+    assertWidths(lines, w, `userBlock w=${w}`)
+    assert.ok(lines.length >= 2, `expected multi-line or wrapped user lines at w=${w}`)
+    for (const l of lines) assert.ok(l.includes('\x1b[48'), `user band must carry background ANSI: ${JSON.stringify(l)}`)
+  }
+  const userPlain = userBlock.render(80).map(stripTerminalSequences)
+  assert.ok(userPlain[0]?.startsWith('› 你好世界🚀'), userPlain[0])
+  assert.ok(userPlain.slice(1).every((l) => l.startsWith('  ')), `hanging continuation indent: ${userPlain.join('|')}`)
+
+  const md = t.appendAssistantMarkdown('第一段中文与 English 混排文本用于验证圆点挂缩进与自动折行行为。\n\n第二段 **加粗** 内容。')
+  assert.ok(md instanceof Markdown)
+  assert.ok(md instanceof AssistantMarkdownBlock)
+  const md80 = md.render(80)
+  assert.ok(md80.length > 2, `expected wrapped multi-line markdown: ${md80.length}`)
+  assert.ok(stripTerminalSequences(md80[0] ?? '').startsWith('• '), stripTerminalSequences(md80[0] ?? ''))
+  for (const l of md80.slice(1)) assert.ok(stripTerminalSequences(l).startsWith('  '), `hanging 2-space indent: ${stripTerminalSequences(l)}`)
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+    assertWidths(md.render(w), w, `AssistantMarkdownBlock w=${w}`)
+  }
+  for (const text of ['', '   ']) {
+    const emptyMd = new AssistantMarkdownBlock(text)
+    for (const w of [1, 2, 3, 20, 40]) assertWidths(emptyMd.render(w), w, `empty md w=${w}`)
+  }
+  const narrowMd = new AssistantMarkdownBlock('ab')
+  for (const w of [1, 2]) {
+    const lines = narrowMd.render(w)
+    assertWidths(lines, w, `narrow md w=${w}`)
+    assert.ok(!stripTerminalSequences(lines.join('')).includes('•'), 'width<=2 must not force bullet prefix')
+  }
+
+  const thought = t.appendThinkingFolded(6200)
+  const thoughtLines = thought.render(80)
+  assert.equal(thoughtLines.length, 1)
+  assert.ok(stripTerminalSequences(thoughtLines[0] ?? '').includes('▸ Thought for 6s'))
+  assertWidths(thought.render(3), 3, 'thought w=3')
+
+  const exploreTools = [
+    { callId: '1', name: 'read', ok: true, summary: 'ok', argumentsJson: '{"file_path":"src/a.ts"}' },
+    { callId: '2', name: 'read', ok: true, summary: 'ok', argumentsJson: '{"file_path":"src/b.ts"}' },
+    { callId: '3', name: 'read_image', ok: true, summary: 'ok', argumentsJson: '{"file_path":"img/图.png"}' },
+    { callId: '4', name: 'grep', ok: true, summary: 'ok', argumentsJson: '{"pattern":"foo"}' },
+    { callId: '5', name: 'glob', ok: true, summary: 'ok', argumentsJson: '{"pattern":"**/*.ts"}' },
+  ]
+  const explore = t.appendExploreGroup({ kind: 'explore', tools: exploreTools })
+  const expLines = explore.render(120).map(stripTerminalSequences)
+  assert.equal(expLines.length, 2)
+  assert.ok(expLines[0]?.includes('Explored 3 files, 2 searches'), expLines[0])
+  assert.ok((expLines[1] ?? '').trim().length > 0, 'second line is compact sub-summary')
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(explore.render(w), w, `explore w=${w}`)
+  const exploreArr = t.appendExploreGroup(exploreTools)
+  assert.equal(exploreArr.render(80).length, 2)
+
+  const edited = t.appendEditedSummary([
+    { path: 'src/tui/renderers.ts', oldText: 'a\nb\nc', newText: 'a\nx\nc\nnew' },
+    { path: '中文/路径🚀.ts', oldText: '1\n2', newText: '1' },
+  ])
+  const edLines = edited.render(120).map(stripTerminalSequences)
+  assert.equal(edLines.length, 2)
+  assert.ok(edLines[0]?.includes('• Edited src/tui/renderers.ts (+3 -2)'), edLines[0])
+  assert.ok(edLines[1]?.includes('• Edited 中文/路径🚀.ts (+0 -1)'), edLines[1])
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(edited.render(w), w, `edited w=${w}`)
+
+  const beforeCount = t.blockCount
+  t.appendToolSummary('bash: ok\nsecond line with  extra   spaces', true)
+  assert.equal(t.blockCount, beforeCount + 1)
+  assert.equal(t.children[t.children.length - 1]?.render(20).length, 1)
+  assertWidths(t.children[t.children.length - 1]?.render(20) ?? [], 20, 'tool summary compact 1 line')
+  t.appendToolSummary('read failed: 权限不足', false)
+  const errLine = stripTerminalSequences(t.children[t.children.length - 1]?.render(80)[0] ?? '')
+  assert.ok(errLine.includes('✗') && errLine.includes('权限不足'), errLine)
+
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(t.render(w), w, `transcript full w=${w}`)
+})
+
+test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, parallel A/B out-of-order recency, clock timer and 0-row gates', () => {
+  let clock = 1_000_000
+  const bar = new LiveActivityBar({ now: () => clock })
+  assert.equal(bar.render(80).length, 0, 'idle renders 0 rows')
+
+  // Thinking rhythm (DSH blue) + headline extraction + injected clock timer
+  bar.thinkingDelta('## 分析排版层级\n逐行检查细节')
+  const thinkRaw = bar.render(80)[0] ?? ''
+  const thinkPlain = stripTerminalSequences(thinkRaw)
+  assert.equal(bar.render(80).length, 1)
+  assert.ok(thinkPlain.includes('Thinking'), thinkPlain)
+  assert.ok(thinkPlain.includes('分析排版层级'), thinkPlain)
+  assert.ok(thinkPlain.includes('(0s · esc to interrupt)'), thinkPlain)
+  assert.ok(thinkPlain.includes(renderBeachSurfWave(Math.floor(clock / 80), 'thinking').replace(/\x1b\[[0-9;]*m/g, '')) || visibleWidth(sliceByColumn(thinkRaw, 0, 6)) === 6)
+  assert.equal(visibleWidth(sliceByColumn(thinkRaw, 0, 6)), 6, 'wave occupies exactly 6 visible columns')
+  clock += 6500
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('(6s · esc to interrupt)'), 'timer advances with injected clock')
+
+  // Exploring rhythm (clear cyan, Reading)
+  bar.toolStarted('A', 'read', '{"file_path":"src/tui/renderers.ts"}')
+  const exploreRaw = bar.render(80)[0] ?? ''
+  const explorePlain = stripTerminalSequences(exploreRaw)
+  assert.ok(explorePlain.includes('Reading'), explorePlain)
+  assert.ok(explorePlain.includes('renderers.ts'), explorePlain)
+  assert.ok(!explorePlain.includes('Thinking'), 'tool activity supersedes thinking')
+
+  // Acting rhythm (warm amber, Running) + parallel (+1) — B started after A is newest
+  bar.toolStarted('B', 'bash', '{"command":"pnpm run test"}')
+  assert.equal(bar.activeCount, 2)
+  const actingRaw = bar.render(80)[0] ?? ''
+  const actingPlain = stripTerminalSequences(actingRaw)
+  assert.ok(actingPlain.includes('Running') && actingPlain.includes('pnpm run test'), actingPlain)
+  assert.ok(actingPlain.includes('(+1)'), actingPlain)
+  assert.notEqual(extractTruecolorCodes(exploreRaw).join(','), extractTruecolorCodes(actingRaw).join(','), 'exploring vs acting color palettes differ')
+
+  // Out-of-order delta on A brings A back to main display even at identical clock timestamp
+  bar.toolCallDelta('A', undefined, ' ')
+  const backToA = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(backToA.includes('renderers.ts') || backToA.includes('Reading'), backToA)
+  assert.ok(backToA.includes('(+1)'), backToA)
+
+  // B finishes first (out-of-order result) -> A remains, no (+N)
+  bar.toolFinished('B')
+  assert.equal(bar.activeCount, 1)
+  const afterBFinish = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(!afterBFinish.includes('(+1)'), afterBFinish)
+  assert.ok(afterBFinish.includes('Reading'), afterBFinish)
+  bar.toolFinished('A')
+  assert.equal(bar.activeCount, 0)
+  // thinking was superseded by tool and no active tool -> idle without assistant output renders 0 rows unless thinking resumes
+  bar.thinkingDelta('继续分析')
+  assert.equal(bar.render(80).length, 1)
+
+  // Waiting rhythm (calm cyan swell, Waiting)
+  bar.toolStarted('W', 'wait_agent', '{"ids":["agent-1"]}')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting'))
+  bar.toolFinished('W')
+
+  // Searching & Browsing & Editing & Calling & Delegating verbs
+  bar.toolStarted('G', 'grep', '{"pattern":"TODO"}')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Searching'))
+  bar.toolFinished('G')
+  bar.toolStarted('S', 'web_search', '{"queries":["tui wave"]}')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Browsing'))
+  bar.toolFinished('S')
+  bar.toolStarted('E', 'edit', '{"path":"src/x.ts"}')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Editing'))
+  bar.toolFinished('E')
+
+  // Assistant body output with no active tools renders 0 rows
+  bar.thinkingDelta('tail thinking')
+  bar.assistantDelta('正式回答开始')
+  assert.equal(bar.render(80).length, 0, 'assistant output with no active tools renders 0 rows')
+
+  // maxRows <= 0 hides even with active tools
+  bar.toolStarted('X', 'bash', '{"command":"sleep 1"}')
+  bar.setMaxRows(0)
+  assert.equal(bar.render(80).length, 0)
+  bar.setMaxRows(3)
+  assert.equal(bar.render(80).length, 1)
+  assertWidths(bar.render(20), 20, 'activity w=20')
+
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+    assertWidths(bar.render(w), w, `activity w=${w}`)
+  }
+  bar.clear()
+  assert.equal(bar.activeCount, 0)
+  assert.equal(bar.render(80).length, 0)
+})
+
+function extractTruecolorCodes(line: string): string[] {
+  return line.match(/38;2;\d+;\d+;\d+/g) ?? []
+}
 
 function renderPlainTree(list: { render(w: number): readonly string[] }): string[] {
   return list.render(80).map(stripTerminalSequences)
