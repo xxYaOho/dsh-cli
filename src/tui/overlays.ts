@@ -1054,6 +1054,23 @@ const APPROVAL_CHOICES: Array<{ outcome: 'allowed-once' | 'rejected'; label: str
   { outcome: 'rejected', label: '拒绝 (rejected)' },
 ]
 
+function safeLocalizedReason(value: unknown, locale: UiLocale = detectTerminalLocale()): string | undefined {
+  if (typeof value === 'string') return value
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  const preferred = locale === 'zh'
+    ? ['zh', 'zh-CN', 'zh_CN', 'en']
+    : ['en', 'zh', 'zh-CN', 'zh_CN']
+  for (const key of preferred) {
+    const candidate = record[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate
+  }
+  for (const candidate of Object.values(record)) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate
+  }
+  return undefined
+}
+
 export class ApprovalCard implements Component, Focusable {
   focused = false
   private selectedIndex = 0
@@ -1064,8 +1081,8 @@ export class ApprovalCard implements Component, Focusable {
     readonly request: {
       requestId: string
       toolName: string
-      reason?: string
-      displayReason?: string
+      reason?: string | Record<string, string>
+      displayReason?: string | Record<string, string>
       callId?: string
     },
     private readonly callbacks: {
@@ -1135,12 +1152,12 @@ export class ApprovalCard implements Component, Focusable {
       return optLines.map((l) => truncateToWidth(l, w, ''))
     }
 
-    const reason = this.request.displayReason ?? this.request.reason
+    const reason = safeLocalizedReason(this.request.displayReason) ?? safeLocalizedReason(this.request.reason)
     const footerRows = this.maxRows >= 4 ? 1 : 0
     const bodyBudget = this.maxRows - footerRows
-    const reasonBudget = reason ? Math.max(0, bodyBudget - 3) : 0
+    const reasonBudget = reason !== undefined && reason.trim() !== '' ? Math.max(0, bodyBudget - 3) : 0
     const full: string[] = [header]
-    if (reasonBudget > 0 && reason) {
+    if (reasonBudget > 0 && reason !== undefined) {
       const wrapped = wrapTextWithAnsi(reason, Math.max(1, w - 2)).slice(0, reasonBudget)
       for (const l of wrapped) full.push(`  ${semantic.muted(l)}`)
     }

@@ -193,7 +193,7 @@ export interface DshApprovalRequest {
   readonly toolName: string
   readonly callId?: string
   readonly reason?: string
-  readonly displayReason?: string
+  readonly displayReason?: string | Record<string, string>
   readonly signal?: AbortSignal
 }
 

@@ -3,6 +3,7 @@ import path from 'node:path'
 import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { getOptionalService } from './dsh-types.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
@@ -61,6 +62,25 @@ import type {
 import type { ActiveSession, SessionAdapter } from './session-adapter.js'
 
 const execFileAsync = promisify(execFile)
+
+const LOCALIZED_TEXT_KEYS: Record<UiLocale, readonly string[]> = {
+  zh: ['zh', 'zh-CN', 'zh_CN', 'en'],
+  en: ['en', 'zh', 'zh-CN', 'zh_CN'],
+}
+
+export function normalizeLocalizedText(value: unknown, locale: UiLocale = detectTerminalLocale()): string | undefined {
+  if (typeof value === 'string') return value
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const record = value as Record<string, unknown>
+  for (const key of LOCALIZED_TEXT_KEYS[locale]) {
+    const candidate = record[key]
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate
+  }
+  for (const candidate of Object.values(record)) {
+    if (typeof candidate === 'string' && candidate.trim() !== '') return candidate
+  }
+  return undefined
+}
 
 export interface ControlAdapterDeps {
   readonly sessions: SessionAdapter
@@ -387,13 +407,15 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     if (active === undefined || (request.agent?.id !== undefined && request.agent.id !== active.sessionId)) return next()
     if (request.signal?.aborted === true) return 'cancelled'
     const requestId = randomUUID()
+    const reason = normalizeLocalizedText(request.reason)
+    const displayReason = normalizeLocalizedText(request.displayReason)
     deps.emit({
       kind: 'approval.requested',
       requestId,
       toolName: request.toolName,
       ...(request.callId === undefined ? {} : { callId: request.callId }),
-      ...(request.reason === undefined ? {} : { reason: request.reason }),
-      ...(request.displayReason === undefined ? {} : { displayReason: request.displayReason }),
+      ...(reason === undefined ? {} : { reason }),
+      ...(displayReason === undefined ? {} : { displayReason }),
     })
     return await new Promise<ApprovalOutcome>((resolve) => {
       const onAbort = (): void => {
