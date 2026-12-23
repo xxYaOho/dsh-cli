@@ -191,7 +191,7 @@ test('WindowedToolBox compatibility export obeys maxRows 0/positive, caps at 1 r
   assert.equal(box.render(80).length, 0)
 })
 
-test('StatusBar 2-row layout, permission/plan/mode badges, CTX 10-cell tiers and compact fallback', () => {
+test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar and compact fallback', () => {
   const bar = new StatusBar({ ...status, permission: 'auto', mode: 'standard', planMode: false })
   assert.equal(bar.render(120).length, 2)
   const idleLines = bar.render(120)
@@ -201,8 +201,8 @@ test('StatusBar 2-row layout, permission/plan/mode badges, CTX 10-cell tiers and
   assert.ok(idleRow1.includes('▶▶ auto'), idleRow1)
   assert.ok(!idleRow1.includes('plan'), 'plan label must be hidden when planMode is off')
   assert.ok(!idleRow1.includes('standard'), 'default standard mode must not show a mode badge')
-  assert.ok(idleRow2.trimStart().startsWith('CTX '), `row 2 left stays blank without hint: ${idleRow2}`)
-  assert.ok(/CTX [▯]{10}/.test(idleRow2), idleRow2)
+  assert.ok(idleRow2.includes('ctrl+t 展开过程'), `row 2 left defaults to ctrl+t hint: ${idleRow2}`)
+  assert.ok(/context [▯]{10}/.test(idleRow2), idleRow2)
   assert.equal(formatContextLabel(status), 'ctx --')
   assert.equal(formatPlanLabel({ ...status, planMode: false }), '')
 
@@ -240,16 +240,28 @@ test('StatusBar 2-row layout, permission/plan/mode badges, CTX 10-cell tiers and
   const tokenPctBar = renderContextProgressBar({ ...status, contextPercent: undefined, contextTokens: 50, contextWindow: 100 })
   assert.equal(stripTerminalSegmentsCount(tokenPctBar, '▮'), 5)
 
-  // Instant hint on row 2 left never squeezes right CTX bar
+  // Instant hint replaces row 2 left without squeezing right context bar
   bar.setStatus({ ...status, contextPercent: 40 })
   bar.setHint('再按一次 Ctrl+C 退出')
   const hintRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
   assert.ok(hintRow2.includes('再按一次 Ctrl+C 退出'), hintRow2)
-  assert.ok(/[▮]{4}[▯]{6}/.test(hintRow2), hintRow2)
+  assert.ok(/context [▮]{4}[▯]{6}/.test(hintRow2), hintRow2)
+  assert.ok(!hintRow2.includes('ctrl+t 展开过程'), 'hint temporarily replaces the left ctrl+t hint')
   bar.setHint(null)
 
-  // Wide viewport light ctrl+t hint, narrow safe truncation and compact fallback
-  assert.ok(stripTerminalSequences(bar.render(120)[1] ?? '').includes('ctrl+t 过程'))
+  // Wide viewport shows full context label, narrow degrades to ctx while keeping the bar intact
+  const wideRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
+  assert.ok(wideRow2.includes('ctrl+t 展开过程'), wideRow2)
+  assert.ok(/context [▮]{4}[▯]{6}/.test(wideRow2), wideRow2)
+  const narrowRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
+  assert.ok(narrowRow2.includes('ctx '), narrowRow2)
+  assert.ok(!narrowRow2.includes('context'), narrowRow2)
+  bar.setHint('再按一次 Ctrl+C 退出')
+  const narrowHintRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
+  assert.ok(narrowHintRow2.includes('ctx '), narrowHintRow2)
+  assert.ok(/[▮]{4}[▯]{6}/.test(narrowHintRow2), 'hint never squeezes the right progress bar')
+  assert.ok(!narrowHintRow2.includes('ctrl+t 展开过程'))
+  bar.setHint(null)
   bar.setCompact(true)
   assert.equal(bar.render(80).length, 1)
   assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('mock-pro'))
@@ -285,6 +297,44 @@ test('StatusBar 2-row layout, permission/plan/mode badges, CTX 10-cell tiers and
   assertWidths(new StatusDetailView(status, init).render(40), 40, 'statusDetail')
   const mcpLines = new McpStatusView(init.mcpServers).render(120).map(stripTerminalSequences).join('\n')
   assert.ok(mcpLines.includes('credential not ready'), 'MCP lastError surfaced')
+})
+
+test('ApprovalCard safely renders localized displayReason and reason objects', () => {
+  const localized = new ApprovalCard(
+    {
+      requestId: 'ap-loc',
+      toolName: 'bash',
+      displayReason: { en: 'Run shell command?', zh: '是否执行命令？' },
+    },
+    { onRespond() {} },
+  )
+  localized.setMaxRows(6)
+  const localizedText = localized.render(80).map(stripTerminalSequences).join('\n')
+  assert.ok(localizedText.includes('是否执行命令？') || localizedText.includes('Run shell command?'), localizedText)
+  assertWidths(localized.render(80), 80, 'localized approval')
+
+  const fallback = new ApprovalCard(
+    {
+      requestId: 'ap-loc-fallback',
+      toolName: 'edit',
+      reason: { en: '', zh: '原因对象' },
+      displayReason: { en: '   ' },
+    },
+    { onRespond() {} },
+  )
+  fallback.setMaxRows(6)
+  const fallbackText = fallback.render(80).map(stripTerminalSequences).join('\n')
+  assert.ok(fallbackText.includes('原因对象'), fallbackText)
+
+  const nonString = new ApprovalCard(
+    {
+      requestId: 'ap-loc-nonstring',
+      toolName: 'bash',
+      displayReason: { en: 42 } as unknown as Record<string, string>,
+    },
+    { onRespond() {} },
+  )
+  assert.doesNotThrow(() => nonString.render(80))
 })
 
 function stripTerminalSegmentsCount(ansiLine: string, ch: string): number {
@@ -685,6 +735,55 @@ test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, pa
   bar.clear()
   assert.equal(bar.activeCount, 0)
   assert.equal(bar.render(80).length, 0)
+})
+
+test('LiveActivityBar keeps a Waiting… row during running gaps until assistant output or turn end', () => {
+  let clock = 2_000_000
+  const bar = new LiveActivityBar({ now: () => clock })
+
+  bar.setRunning(true)
+  const initial = bar.render(80)
+  assert.equal(initial.length, 1, 'running turn shows one row before first activity')
+  assert.ok(stripTerminalSequences(initial[0] ?? '').includes('Waiting…'), initial[0])
+
+  bar.toolStarted('gap-1', 'read', '{"path":"src/a.ts"}')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Reading'))
+  bar.toolFinished('gap-1')
+
+  const gapLines = bar.render(80)
+  assert.equal(gapLines.length, 1, 'gap between sub-actions stays visible instead of collapsing')
+  const gapRaw = gapLines[0] ?? ''
+  const gapPlain = stripTerminalSequences(gapRaw)
+  assert.ok(gapPlain.includes('Waiting…'), gapPlain)
+  assert.ok(gapPlain.includes('(0s · esc to interrupt)'), gapPlain)
+  const waitingWave = stripTerminalSequences(renderBeachSurfWave(Math.floor(clock / 80), 'waiting'))
+  assert.ok(gapPlain.startsWith(waitingWave), `gap uses the waiting swell wave: ${gapPlain}`)
+  assert.equal(visibleWidth(sliceByColumn(gapRaw, 0, 6)), 6, 'waiting wave keeps six visible columns')
+
+  clock += 2100
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('(2s · esc to interrupt)'), 'gap timer continues from turn start')
+
+  bar.thinkingDelta('继续分析')
+  const thinkingPlain = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(thinkingPlain.includes('Thinking'), thinkingPlain)
+  assert.ok(!thinkingPlain.includes('Waiting…'), 'next thinking switches away from waiting')
+
+  bar.toolStarted('gap-2', 'bash', '{"command":"echo ok"}')
+  bar.toolFinished('gap-2')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting…'), 'later gaps return to waiting')
+
+  bar.setMaxRows(0)
+  assert.equal(bar.render(80).length, 0, 'maxRows=0 still hides waiting in tiny/card budget')
+  bar.setMaxRows(10)
+
+  bar.assistantDelta('正式回答开始')
+  assert.equal(bar.render(80).length, 0, 'assistant body output collapses the waiting row')
+  bar.setRunning(false)
+  assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
+  bar.setRunning(true)
+  assert.equal(bar.render(80).length, 1, 'a fresh running turn starts waiting again')
+  bar.setRunning(false)
+  assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
 })
 
 function extractTruecolorCodes(line: string): string[] {

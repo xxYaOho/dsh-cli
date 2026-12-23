@@ -172,10 +172,15 @@ export class StatusBar implements Component {
   }
 
   private renderRowTwo(w: number): string {
-    const left = this.hint ? `  ${paint(this.hint, { color: 3 })}` : ''
-    const ctxPart = `${semantic.muted('CTX ')}${renderContextProgressBar(this.status)}`
-    const tailHint = w >= 96 ? `  ${semantic.muted('ctrl+t 过程')}` : ''
-    return joinLeftRight(left, `${ctxPart}${tailHint}`, w)
+    const left = this.hint
+      ? `  ${paint(this.hint, { color: 3 })}`
+      : `  ${semantic.muted('ctrl+t 展开过程')}`
+    const progress = renderContextProgressBar(this.status)
+    const full = `${semantic.muted('context')} ${progress}`
+    const short = `${semantic.muted('ctx')} ${progress}`
+    const available = w - visibleWidth(left) - 1
+    const right = visibleWidth(full) <= available ? full : short
+    return joinLeftRight(left, right, w)
   }
 
   private renderCompactRow(w: number): string {

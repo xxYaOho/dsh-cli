@@ -826,7 +826,21 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     const initialLines = h.app.tui.render(100)
     assert.equal(initialLines.length, 30, 'ViewportSpacer pins input dock to bottom of 30-row terminal')
     assert.ok(stripTerminalSequences(initialLines[28] ?? '').includes('workspace-write'), '2-row status bar row one carries permission')
-    assert.ok(stripTerminalSequences(initialLines[29] ?? '').includes('CTX'), '2-row status bar row two carries CTX')
+    const statusRowTwo = stripTerminalSequences(initialLines[29] ?? '')
+    assert.ok(statusRowTwo.includes('ctrl+t 展开过程'), `2-row status bar left defaults to ctrl+t hint: ${statusRowTwo}`)
+    assert.ok(statusRowTwo.includes('context '), `wide status bar shows the full context label: ${statusRowTwo}`)
+
+    h.app.statusBar.setHint('再按一次 Ctrl+C 退出')
+    const hintedRowTwo = stripTerminalSequences(h.app.statusBar.render(100)[1] ?? '')
+    assert.ok(hintedRowTwo.includes('再按一次 Ctrl+C 退出'), hintedRowTwo)
+    assert.ok(/context [▯▮]{10}/.test(hintedRowTwo), 'hint does not squeeze the right context bar')
+    assert.ok(!hintedRowTwo.includes('ctrl+t 展开过程'), 'hint temporarily replaces the left ctrl+t hint')
+    h.app.statusBar.setHint(null)
+
+    const narrowRowTwo = stripTerminalSequences(h.app.statusBar.render(30)[1] ?? '')
+    assert.ok(narrowRowTwo.includes('ctx '), `narrow status bar degrades to ctx: ${narrowRowTwo}`)
+    assert.ok(!narrowRowTwo.includes('context'), `narrow status bar must not overflow full context label: ${narrowRowTwo}`)
+    assert.ok(visibleWidth(h.app.statusBar.render(30)[1] ?? '') <= 30, 'narrow status bar stays within width')
 
     // Typing /pro while completely IDLE must render autocomplete suggestions (never clipped to 0 rows)
     for (const ch of '/pro') {
@@ -1063,7 +1077,10 @@ test('Process inspector isolation: no main render bytes, mouse/focus/draft resto
     const backgroundWrites = await h.flush()
     assert.equal(mainRequestRenders, 0, 'inspector-active scheduleRender is muted')
     assert.equal(mainRenderNows, 0, 'inspector-active background events do not render the main TUI')
-    assert.ok(!backgroundWrites.includes('CTX '), 'no main status-bar bytes leak into the alternate screen')
+    assert.ok(
+      !backgroundWrites.includes('ctrl+t 展开过程') && !backgroundWrites.includes('context '),
+      'no main status-bar bytes leak into the alternate screen',
+    )
 
     h.mt.emitInput('\x0c')
     await sleep(20)

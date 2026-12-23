@@ -346,6 +346,8 @@ export class LiveActivityBar implements Component {
   private thinkingText = ''
   private thinkingStartedAt = 0
   private assistantOutputSeen = false
+  private running = false
+  private turnStartedAt = 0
 
   constructor(options: LiveActivityBarOptions = {}) {
     this.now = options.now ?? Date.now
@@ -431,8 +433,15 @@ export class LiveActivityBar implements Component {
   }
 
   setRunning(running: boolean): void {
-    if (!running) this.clear()
-    else this.assistantOutputSeen = false
+    if (!running) {
+      this.clear()
+      return
+    }
+    if (!this.running) {
+      this.running = true
+      this.turnStartedAt = this.now()
+    }
+    this.assistantOutputSeen = false
   }
 
   clear(): void {
@@ -441,6 +450,8 @@ export class LiveActivityBar implements Component {
     this.thinkingText = ''
     this.thinkingStartedAt = 0
     this.assistantOutputSeen = false
+    this.running = false
+    this.turnStartedAt = 0
   }
 
   invalidate(): void {}
@@ -475,6 +486,10 @@ export class LiveActivityBar implements Component {
       label = 'Thinking…'
       target = extractThinkingHeadline(this.thinkingText)
       startRef = this.thinkingStartedAt
+    } else if (this.running && !this.assistantOutputSeen) {
+      group = 'waiting'
+      label = 'Waiting…'
+      startRef = this.turnStartedAt > 0 ? this.turnStartedAt : nowMs
     } else {
       return []
     }
