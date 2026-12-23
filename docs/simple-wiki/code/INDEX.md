@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `f81d25d`（working-tree: clean）
+- 验证快照：revision `a3768bf`（working-tree: clean）
 - 更新日期：2026-12-23
 - 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
@@ -36,8 +36,8 @@
 
 ### bridge-cordis-anticorruption
 
-- **覆盖路径**：`src/bridge/index.ts`, `src/bridge/session-adapter.ts`, `src/bridge/control-adapter.ts`, `src/bridge/dsh-types.ts`, `tests/smoke/bridge-smoke.test.ts`
-- **F（职责）**：唯一允许引用 `@deepseek-ai/*` 的防腐层 Cordis 插件，隔离 DSH 内部服务（sessions、approval、userQuestions、llm、skills、credentials、MCP），对外暴露 NDJSON RPC。
+- **覆盖路径**：`src/bridge/index.ts`, `src/bridge/session-adapter.ts`, `src/bridge/control-adapter.ts`, `src/bridge/dsh-types.ts`, `tests/bridge/history-steps.test.ts`, `tests/smoke/bridge-smoke.test.ts`
+- **F（职责）**：唯一允许引用 `@deepseek-ai/*` 的防腐层 Cordis 插件，隔离 DSH 内部服务（sessions、approval、userQuestions、llm、skills、credentials、MCP），对外暴露 NDJSON RPC；`foldHistory()` 保留 `tool/call` 入参与事件交替顺序（`steps`）供实时与 `/resume` 同构展示。
 - **R（关系）**：仅依赖 `src/protocol/` 契约与 DSH 运行时服务；严禁被 `src/cli/`、`src/tui/`、`src/protocol/` 或 `bin/` 直接导入。
 - **A（动作与入口）**：Cordis 插件 `dsh-cli-bridge`（`Config` / `inject`）、`createSessionAdapter()`、`createControlAdapter()`。
 - **S（约束与状态）**：所有内部异常与断连须转换为强类型 `ProtocolError`；禁止在 `package.json` 声明 `@deepseek-ai/*` 依赖。
@@ -46,11 +46,11 @@
 
 ### tui-inline-app-and-chrome
 
-- **覆盖路径**：`src/tui/app.ts`, `src/tui/renderers.ts`, `src/tui/autocomplete.ts`, `src/tui/overlays.ts`, `src/tui/status-bar.ts`, `src/tui/banner.ts`, `src/tui/input-parser.ts`, `src/tui/theme.ts`, `tests/tui/ansi-flicker.test.ts`, `tests/tui/autocomplete.test.ts`, `tests/tui/input-parser.test.ts`, `tests/tui/renderers.test.ts`
-- **F（职责）**：基于 `@earendil-works/pi-tui` `TuiMainScreen` 的 Inline 对话前端，负责底部固定输入区、可变带预算、补全、全宽/左对齐选择浮层、审批/问卷卡、状态栏与不可变 Banner。
-- **R（关系）**：通过 `ClientEngine` 消费后端事件，集成 `quote-store` / `quote-review` 草稿与分栏入口。
-- **A（动作与入口）**：`DshTuiApp`、`DshEditor`、`DshAutocompleteProvider`、`TranscriptContainer`、`computeMutableBandBudget()`、`parseUserInput()`。
-- **S（约束与状态）**：全尺寸主屏严格维持 `clear2J=0, clear3J=0`（由 `ansi-flicker.test.ts` 回归锁定）；不修改已滚出视口的历史块。
+- **覆盖路径**：`src/tui/app.ts`, `src/tui/renderers.ts`, `src/tui/diff-lines.ts`, `src/tui/activity-wave.ts`, `src/tui/process-store.ts`, `src/tui/process-inspector.ts`, `src/tui/autocomplete.ts`, `src/tui/overlays.ts`, `src/tui/status-bar.ts`, `src/tui/banner.ts`, `src/tui/input-parser.ts`, `src/tui/theme.ts`, `tests/tui/ansi-flicker.test.ts`, `tests/tui/activity-wave.test.ts`, `tests/tui/process-store.test.ts`, `tests/tui/process-inspector.test.ts`, `tests/tui/autocomplete.test.ts`, `tests/tui/input-parser.test.ts`, `tests/tui/renderers.test.ts`
+- **F（职责）**：基于 `@earendil-works/pi-tui` `TuiMainScreen` 的 Inline 对话前端，负责 Codex 风格排版（区块留白、用户底色带、助手 `• ` 挂缩进）、`B1 Gentle Surf` 3 色 4 韵律拍岸浪花单行活动栏、过程折叠（Thinking 单行/连续只读归并/单行 Diff）、2 行 CTX 10 格进度条底栏、`Ctrl+T` Alternate Screen 过程详单工作台（`ProcessInspectorController`）、可变带预算、补全、浮层与不可变 Banner。
+- **R（关系）**：通过 `ClientEngine` 消费后端事件，集成 `TurnProcessStore`、`ProcessInspectorController`（`Ctrl+T`）与 `quote-store` / `quote-review`（`Ctrl+L`，互斥双副屏）。
+- **A（动作与入口）**：`DshTuiApp`、`DshEditor`、`TranscriptContainer`、`LiveActivityBar`、`TurnProcessStore`、`ProcessInspectorController`、`renderBeachSurfWave()`、`computeMutableBandBudget()`、`StatusBar`。
+- **S（约束与状态）**：固定尺寸主屏严格维持 `clear2J=0, clear3J=0`（由 `ansi-flicker.test.ts` 回归锁定，含副屏期间冻结活动块与 `deferredMainOps` 队列防清屏）；底部 2 行状态栏在 `rows <= 9` 或卡片态自动降级为 1 行守住 `rows - 1` 预算。
 
 ### tui-quote-review
 
