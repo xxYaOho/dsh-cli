@@ -6,7 +6,7 @@ export type PixelCell = string | number | null
 export type LogoPixelMatrix = readonly (readonly PixelCell[])[]
 
 const LOGO_PALETTE: Readonly<Record<string, string>> = {
-  '1': '#1756d3',
+  '1': '#144bb8',
   '2': '#3377ff',
   '3': '#80aaff',
   '4': '#b3ccff',
@@ -20,16 +20,16 @@ const LOGO_PALETTE: Readonly<Record<string, string>> = {
 const DEFAULT_LOGO_ROWS: readonly string[] = [
   '.4..............',
   '42333...........',
-  '1222233.........',
-  '.1222223.433....',
-  '..112222122233.3',
+  '2222233.........',
+  '.2222223.433....',
+  '..112222122233.4',
   '....12212222221.',
-  '.....122222111..',
-  '....2222111.....',
-  '....2221........',
-  '...22221........',
-  '...222221.......',
-  '...222221.......',
+  '.....122211111..',
+  '....2221111.....',
+  '....2211........',
+  '...22211........',
+  '...222111.......',
+  '...222211.......',
 ]
 
 export const DEFAULT_LOGO_MATRIX: LogoPixelMatrix = DEFAULT_LOGO_ROWS.map((row) =>
