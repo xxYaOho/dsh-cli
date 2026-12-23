@@ -274,11 +274,18 @@ export interface SessionListResult {
 export interface HistoryToolEntry {
   callId: string
   name: string
+  argumentsJson?: string
+  finished?: boolean
   ok: boolean
   summary: string
   diffs?: FileDiff[]
   error?: string
 }
+
+export type HistoryStep =
+  | { kind: 'thinking'; text: string }
+  | { kind: 'tool'; tool: HistoryToolEntry }
+  | { kind: 'assistant'; text: string }
 
 export interface HistoryTurn {
   turnId: string
@@ -286,6 +293,7 @@ export interface HistoryTurn {
   thinkingText?: string
   assistantText: string
   tools: HistoryToolEntry[]
+  steps?: HistoryStep[]
 }
 
 export interface SessionResumeParams {

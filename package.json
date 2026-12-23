@@ -17,11 +17,12 @@
     "check:changelog": "node scripts/check-changelog.mjs",
     "check:static": "pnpm run build && pnpm run typecheck && pnpm run check:boundaries && pnpm run check:changelog",
     "test:protocol": "node --test tests/protocol/*.test.ts",
+    "test:bridge": "node --test tests/bridge/*.test.ts",
     "test:cli": "node --test tests/cli/*.test.ts",
     "test:tui": "node --test tests/tui/*.test.ts",
     "test:smoke": "node --test tests/smoke/*.test.ts",
     "test:e2e": "node --test tests/e2e/*.test.ts",
-    "check": "pnpm run check:static && pnpm run test:protocol && pnpm run test:cli && pnpm run test:tui",
+    "check": "pnpm run check:static && pnpm run test:protocol && pnpm run test:bridge && pnpm run test:cli && pnpm run test:tui",
     "check:integration": "node scripts/check-integration.mjs"
   },
   "dependencies": {

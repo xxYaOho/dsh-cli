@@ -20,6 +20,8 @@ import {
   type CredentialsSetParams,
   type DisconnectInfo,
   type FileDiff,
+  type HistoryStep,
+  type HistoryToolEntry,
   type HistoryTurn,
   type McpServerStatus,
   type McpStatusParams,
@@ -70,6 +72,29 @@ export interface MockEngineOptions {
   onTurn?: MockTurnDriver
 }
 
+interface MockSessionRecord {
+  status: StatusSnapshot
+  history: HistoryTurn[]
+}
+
+interface ActiveTurnHistory {
+  record: MockSessionRecord
+  turn: HistoryTurn
+  steps: HistoryStep[]
+  toolSteps: Map<string, HistoryToolEntry>
+  finishedCallIds: Set<string>
+}
+
+function appendMockTextStep(steps: HistoryStep[], kind: 'thinking' | 'assistant', text: string): void {
+  if (text === '') return
+  const last = steps[steps.length - 1]
+  if (last?.kind === kind) {
+    last.text += text
+    return
+  }
+  steps.push({ kind, text })
+}
+
 const DEFAULT_EFFORTS: ReasoningEffortOption[] = [
   { id: 'low', name: 'Low' },
   { id: 'medium', name: 'Medium' },
@@ -103,11 +128,12 @@ export class MockEngine implements ClientEngine {
   private nextReqNum = 0
   private readonly eventListeners = new Set<(event: BridgeEvent, seq: number) => void>()
   private readonly disconnectListeners = new Set<(info: DisconnectInfo) => void>()
-  private readonly sessions = new Map<string, { status: StatusSnapshot; history: HistoryTurn[] }>()
+  private readonly sessions = new Map<string, MockSessionRecord>()
   private readonly worktrees = new Map<string, WorktreeEntry[]>()
   private activeSessionId: string | null = null
   private activeTurnAbort: AbortController | null = null
   private activeTurnId: string | null = null
+  private activeTurnHistory: ActiveTurnHistory | null = null
   private pendingApproval: {
     requestId: string
     resolve: (outcome: ApprovalOutcome) => void
@@ -311,9 +337,21 @@ export class MockEngine implements ClientEngine {
 
     this.emit({ kind: 'turn.started', sessionId: params.sessionId, turnId })
 
-    let assistantText = ''
-    let thinkingText = ''
-    const tools: HistoryTurn['tools'] = []
+    const steps: HistoryStep[] = []
+    const history: ActiveTurnHistory = {
+      record,
+      turn: {
+        turnId,
+        userText: params.text,
+        assistantText: '',
+        tools: [],
+        steps,
+      },
+      steps,
+      toolSteps: new Map(),
+      finishedCallIds: new Set(),
+    }
+    this.activeTurnHistory = history
 
     const turnCtx: MockTurnContext = {
       sessionId: params.sessionId,
@@ -322,17 +360,46 @@ export class MockEngine implements ClientEngine {
       signal: controller.signal,
       emit: (ev) => {
         if (ev.kind === 'text.delta') {
-          if (ev.channel === 'assistant') assistantText += ev.text
-          else thinkingText += ev.text
-        } else if (ev.kind === 'tool.finished') {
-          tools.push({
+          if (ev.channel === 'assistant') {
+            history.turn.assistantText += ev.text
+            appendMockTextStep(steps, 'assistant', ev.text)
+          } else {
+            history.turn.thinkingText = (history.turn.thinkingText ?? '') + ev.text
+            appendMockTextStep(steps, 'thinking', ev.text)
+          }
+        } else if (ev.kind === 'tool.started') {
+          const tool: HistoryToolEntry = {
             callId: ev.callId,
             name: ev.name,
-            ok: ev.ok,
-            summary: ev.summary,
-            diffs: ev.diffs,
-            error: ev.error,
-          })
+            argumentsJson: ev.argumentsJson,
+            finished: false,
+            ok: false,
+            summary: '',
+          }
+          steps.push({ kind: 'tool', tool })
+          history.toolSteps.set(ev.callId, tool)
+        } else if (ev.kind === 'tool.finished') {
+          let tool = history.toolSteps.get(ev.callId)
+          if (tool === undefined) {
+            tool = {
+              callId: ev.callId,
+              name: ev.name,
+              finished: true,
+              ok: ev.ok,
+              summary: ev.summary,
+            }
+            steps.push({ kind: 'tool', tool })
+            history.toolSteps.set(ev.callId, tool)
+          }
+          tool.finished = true
+          tool.ok = ev.ok
+          tool.summary = ev.summary
+          if (ev.diffs !== undefined) tool.diffs = ev.diffs
+          if (ev.error !== undefined) tool.error = ev.error
+          if (!history.finishedCallIds.has(ev.callId)) {
+            history.finishedCallIds.add(ev.callId)
+            history.turn.tools.push(tool)
+          }
         }
         this.emit(ev)
       },
@@ -342,20 +409,18 @@ export class MockEngine implements ClientEngine {
 
     void this.turnDriver(turnCtx)
       .then(() => {
-        if (this.activeTurnId !== turnId) return
+        if (this.activeTurnId !== turnId) {
+          this.persistActiveTurnHistory(turnId)
+          return
+        }
         this.activeTurnAbort = null
         this.activeTurnId = null
         if (controller.signal.aborted) {
+          this.persistActiveTurnHistory(turnId)
           this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
           return
         }
-        record.history.push({
-          turnId,
-          userText: params.text,
-          thinkingText: thinkingText || undefined,
-          assistantText,
-          tools,
-        })
+        this.persistActiveTurnHistory(turnId)
         if (record.status.planPending) {
           record.status.planMode = !record.status.planMode
           record.status.planPending = false
@@ -364,9 +429,13 @@ export class MockEngine implements ClientEngine {
         this.emit({ kind: 'turn.finished', turnId, reason: 'completed' })
       })
       .catch((err: unknown) => {
-        if (this.activeTurnId !== turnId) return
+        if (this.activeTurnId !== turnId) {
+          this.persistActiveTurnHistory(turnId)
+          return
+        }
         this.activeTurnAbort = null
         this.activeTurnId = null
+        this.persistActiveTurnHistory(turnId)
         if (controller.signal.aborted) {
           this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
         } else {
@@ -392,6 +461,7 @@ export class MockEngine implements ClientEngine {
     const abort = this.activeTurnAbort
     this.activeTurnAbort = null
     this.activeTurnId = null
+    this.persistActiveTurnHistory(turnId)
     abort.abort()
     this.settlePendingOnCancel()
     this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
@@ -598,6 +668,14 @@ export class MockEngine implements ClientEngine {
       throw new ProtocolError('SESSION_NOT_FOUND', `Session ${sessionId} not found`)
     }
     return rec
+  }
+
+  private persistActiveTurnHistory(turnId: string): void {
+    const history = this.activeTurnHistory
+    if (history === null || history.turn.turnId !== turnId) return
+    history.turn.steps = history.steps
+    history.record.history.push(history.turn)
+    this.activeTurnHistory = null
   }
 
   private findModelMeta(providerId: string, modelId: string) {

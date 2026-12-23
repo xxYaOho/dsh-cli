@@ -15,6 +15,7 @@ import type {
   SessionListResult,
   SessionResumeParams,
   SessionResumeResult,
+  HistoryStep,
   SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
@@ -75,6 +76,16 @@ function record(value: unknown): RecordLike | undefined {
 
 function textOf(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+function argumentsTextOf(value: unknown): string | undefined {
+  if (typeof value === 'string') return value
+  if (value === undefined) return undefined
+  try {
+    return JSON.stringify(value)
+  } catch {
+    return undefined
+  }
 }
 
 function messageText(message: DshMessage | undefined): string {
@@ -162,17 +173,28 @@ function turnIdOf(value: unknown): string | undefined {
   return typeof value === 'number' || typeof value === 'string' ? String(value) : undefined
 }
 
-function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
+export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
   const turns = new Map<string, HistoryTurn>()
-  const toolCalls = new Map<string, { name: string; turnId: string }>()
+  const toolCalls = new Map<string, { turnId: string; tool: HistoryToolEntry }>()
   let openTurn: string | undefined
 
   const ensureTurn = (turnId: string): HistoryTurn => {
     const existing = turns.get(turnId)
     if (existing !== undefined) return existing
-    const created: HistoryTurn = { turnId, userText: '', assistantText: '', tools: [] }
+    const created: HistoryTurn = { turnId, userText: '', assistantText: '', tools: [], steps: [] }
     turns.set(turnId, created)
     return created
+  }
+
+  const appendTextStep = (turn: HistoryTurn, kind: 'thinking' | 'assistant', text: string): void => {
+    if (text === '') return
+    const steps = turn.steps ?? (turn.steps = [])
+    const last = steps[steps.length - 1]
+    if (last?.kind === kind) {
+      last.text += text
+      return
+    }
+    steps.push({ kind, text })
   }
 
   for (const event of events) {
@@ -203,9 +225,14 @@ function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number)
       if (turnId === undefined) continue
       const turn = ensureTurn(turnId)
       const message = record(data?.message) as DshMessage | undefined
-      turn.assistantText += messageText(message)
       const reasoning = reasoningText(message)
-      if (reasoning !== '') turn.thinkingText = (turn.thinkingText ?? '') + reasoning
+      if (reasoning !== '') {
+        turn.thinkingText = (turn.thinkingText ?? '') + reasoning
+        appendTextStep(turn, 'thinking', reasoning)
+      }
+      const assistant = messageText(message)
+      turn.assistantText += assistant
+      appendTextStep(turn, 'assistant', assistant)
       continue
     }
     if (event.type === 'tool/call') {
@@ -213,7 +240,19 @@ function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number)
       const callId = textOf(data?.callId)
       const name = textOf(data?.name)
       if (turnId !== undefined && callId !== undefined && name !== undefined) {
-        toolCalls.set(callId, { name, turnId })
+        const turn = ensureTurn(turnId)
+        const argumentsJson = argumentsTextOf(data?.arguments)
+        const tool: HistoryToolEntry = {
+          callId,
+          name,
+          ...(argumentsJson === undefined ? {} : { argumentsJson }),
+          finished: false,
+          ok: false,
+          summary: '',
+        }
+        turn.steps ??= []
+        turn.steps.push({ kind: 'tool', tool })
+        toolCalls.set(callId, { turnId, tool })
       }
       continue
     }
@@ -224,16 +263,20 @@ function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number)
       if (turnId === undefined) continue
       const turn = ensureTurn(turnId)
       const known = toolCalls.get(callId)
-      const tool: HistoryToolEntry = {
-        callId,
-        name: known?.name ?? 'unknown',
-        ok: message?.isError !== true,
-        summary: messageText(message),
-      }
+      const ok = message?.isError !== true
+      const summary = messageText(message)
+      const tool: HistoryToolEntry = known?.tool ?? { callId, name: 'unknown', ok, summary }
+      tool.finished = true
+      tool.ok = ok
+      tool.summary = summary
       const diffs = narrowDiffs(data?.meta)
       if (diffs !== undefined) tool.diffs = diffs
       const error = errorMessageFromTool(data ?? {}, message)
       if (error !== undefined) tool.error = error
+      if (known === undefined) {
+        turn.steps ??= []
+        turn.steps.push({ kind: 'tool', tool })
+      }
       turn.tools.push(tool)
     }
   }
@@ -320,7 +363,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         turnId,
         callId,
         name,
-        argumentsJson: textOf(data?.arguments) ?? '{}',
+        argumentsJson: argumentsTextOf(data?.arguments) ?? '{}',
       })
       return
     }

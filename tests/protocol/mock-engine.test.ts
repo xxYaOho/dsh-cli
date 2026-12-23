@@ -86,3 +86,40 @@ test('MockEngine handles streaming, approval/question cancellation, resume trunc
   engine.simulateDisconnect({ reason: 'backend crashed' })
   assert.equal(disconnectReason, 'backend crashed')
 })
+
+test('MockEngine keeps a cancelled turn and its unfinished tool step in resume history', async () => {
+  const engine = new MockEngine()
+  await engine.init()
+  const created = await engine.createSession({ cwd: '/tmp/repo', initialPermission: 'auto' })
+  let release: (() => void) | undefined
+  const blocked = new Promise<void>((resolve) => {
+    release = resolve
+  })
+
+  engine.setTurnDriver(async (ctx) => {
+    ctx.emit({
+      kind: 'tool.started',
+      turnId: ctx.turnId,
+      callId: 'call-open',
+      name: 'bash',
+      argumentsJson: '{"command":"sleep 30"}',
+    })
+    await blocked
+  })
+
+  await engine.sendTurn({ sessionId: created.sessionId, text: 'wait', files: [], mode: 'followup' })
+  assert.equal((await engine.cancelTurn({ sessionId: created.sessionId })).cancelled, true)
+
+  const resumed = await engine.resumeSession({ sessionId: created.sessionId })
+  const turn = resumed.history.turns.at(-1)
+  assert.equal(turn?.userText, 'wait')
+  const step = turn?.steps?.find((candidate) => candidate.kind === 'tool')
+  assert.ok(step?.kind === 'tool')
+  assert.equal(step.tool.argumentsJson, '{"command":"sleep 30"}')
+  assert.equal(step.tool.finished, false)
+  assert.equal(step.tool.ok, false)
+  assert.equal(step.tool.summary, '')
+
+  release?.()
+  await Promise.resolve()
+})
