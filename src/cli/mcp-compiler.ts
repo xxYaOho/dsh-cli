@@ -1,11 +1,26 @@
 /**
- * Project-level MCP discovery and zero-plaintext ${credential:REF} compiler.
- * Discovery priority: <projectRoot>/.dsh/mcp.json > <projectRoot>/.mcp.json
+ * Multi-layer MCP discovery and zero-plaintext ${credential:REF} compiler.
+ *
+ * Precedence (highest first, merged by server name; DSH native cordis.patch.yml
+ * always wins at runtime via @deepseek-ai/dsh-mcp-manager/server rows):
+ *   1. <projectRoot>/.dsh/mcp.json            (project-dsh)
+ *   2. <projectRoot>/.agents/mcp.json         (project-agents)
+ *   3. <projectRoot>/.agents/mcp_config.json  (project-agents)
+ *   4. <projectRoot>/.mcp.json                (project-root)
+ *   5. <agentsHome>/mcp.json                  (user-agents, default ~/.agents)
+ *   6. <agentsHome>/mcp_config.json           (user-agents, default ~/.agents)
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type { McpServerSpec } from '../protocol/types.js'
+import type {
+  CompiledMcpSourceInfo,
+  McpConfigLayer,
+  McpServerSpec,
+} from '../protocol/types.js'
+import { findProjectRoot, resolveAgentsHome } from './settings-store.js'
+
+export { findProjectRoot }
 
 export class McpCompileError extends Error {
   readonly code: string
@@ -19,24 +34,29 @@ export class McpCompileError extends Error {
   }
 }
 
+export interface McpCandidateFile {
+  layer: McpConfigLayer
+  filePath: string
+  baseDir: string
+  exists: boolean
+}
+
 export interface CompiledProjectMcp {
   projectRoot: string
+  /** Highest-priority discovered MCP config file (null if none exist). */
   sourceFile: string | null
+  /** All existing MCP config files in precedence order (highest first). */
+  sources: CompiledMcpSourceInfo[]
+  /** Candidate file probe table for diagnostics (dst setting path). */
+  candidates: McpCandidateFile[]
+  /** Final winning source per server name. */
+  serverSources: Record<string, { layer: McpConfigLayer; filePath: string }>
   servers: Record<string, McpServerSpec>
 }
 
-export function findProjectRoot(resolvedCwd: string): string {
-  let cursor = path.resolve(resolvedCwd)
-  while (true) {
-    if (fs.existsSync(path.join(cursor, '.git'))) {
-      return cursor
-    }
-    const parent = path.dirname(cursor)
-    if (parent === cursor) {
-      return path.resolve(resolvedCwd)
-    }
-    cursor = parent
-  }
+export interface CompileMcpOptions {
+  agentsHome?: string
+  includeUserAgents?: boolean
 }
 
 /**
@@ -92,17 +112,7 @@ function translateStringRecord(
   return Object.keys(out).length > 0 ? out : undefined
 }
 
-export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
-  const projectRoot = findProjectRoot(resolvedCwd)
-  const candidates = [
-    path.join(projectRoot, '.dsh', 'mcp.json'),
-    path.join(projectRoot, '.mcp.json'),
-  ]
-  const sourceFile = candidates.find((p) => fs.existsSync(p)) ?? null
-  if (!sourceFile) {
-    return { projectRoot, sourceFile: null, servers: {} }
-  }
-
+function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<string, McpServerSpec> {
   let parsed: unknown
   try {
     parsed = JSON.parse(fs.readFileSync(sourceFile, 'utf8'))
@@ -117,7 +127,7 @@ export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
   const rootObj = parsed as Record<string, unknown>
   const rawServers = (rootObj.mcpServers ?? rootObj.servers) as unknown
   if (rawServers === undefined) {
-    return { projectRoot, sourceFile, servers: {} }
+    return {}
   }
   if (!rawServers || typeof rawServers !== 'object' || Array.isArray(rawServers)) {
     throw new McpCompileError('INVALID_MCP_SCHEMA', sourceFile, 'mcpServers must be an object')
@@ -156,7 +166,7 @@ export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
         'env',
       )
       const rawCwd = typeof obj.cwd === 'string' && obj.cwd.trim().length > 0 ? obj.cwd.trim() : undefined
-      const cwd = rawCwd ? path.resolve(projectRoot, rawCwd) : projectRoot
+      const cwd = rawCwd ? path.resolve(baseDir, rawCwd) : baseDir
 
       const rawReconnect =
         obj.reconnect && typeof obj.reconnect === 'object' && !Array.isArray(obj.reconnect)
@@ -214,5 +224,93 @@ export function compileProjectMcp(resolvedCwd: string): CompiledProjectMcp {
     }
   }
 
-  return { projectRoot, sourceFile, servers }
+  return servers
+}
+
+export function listMcpCandidates(
+  resolvedCwd: string,
+  options: CompileMcpOptions = {},
+): { projectRoot: string; candidates: McpCandidateFile[] } {
+  const projectRoot = findProjectRoot(resolvedCwd)
+  const includeUserAgents = options.includeUserAgents ?? true
+  const agentsHome = options.agentsHome ?? resolveAgentsHome()
+
+  const rawList: Array<{ layer: McpConfigLayer; filePath: string; baseDir: string }> = [
+    { layer: 'project-dsh', filePath: path.join(projectRoot, '.dsh', 'mcp.json'), baseDir: projectRoot },
+    { layer: 'project-agents', filePath: path.join(projectRoot, '.agents', 'mcp.json'), baseDir: projectRoot },
+    { layer: 'project-agents', filePath: path.join(projectRoot, '.agents', 'mcp_config.json'), baseDir: projectRoot },
+    { layer: 'project-root', filePath: path.join(projectRoot, '.mcp.json'), baseDir: projectRoot },
+  ]
+
+  if (includeUserAgents) {
+    rawList.push(
+      { layer: 'user-agents', filePath: path.join(agentsHome, 'mcp.json'), baseDir: projectRoot },
+      { layer: 'user-agents', filePath: path.join(agentsHome, 'mcp_config.json'), baseDir: projectRoot },
+    )
+  }
+
+  // Deduplicate identical resolved paths (e.g. if projectRoot === agentsHome)
+  const seen = new Set<string>()
+  const candidates: McpCandidateFile[] = []
+  for (const item of rawList) {
+    const norm = path.resolve(item.filePath)
+    if (seen.has(norm)) continue
+    seen.add(norm)
+    candidates.push({
+      ...item,
+      filePath: norm,
+      exists: fs.existsSync(norm),
+    })
+  }
+
+  return { projectRoot, candidates }
+}
+
+export function compileProjectMcp(
+  resolvedCwd: string,
+  options: CompileMcpOptions = {},
+): CompiledProjectMcp {
+  const { projectRoot, candidates } = listMcpCandidates(resolvedCwd, options)
+  const existing = candidates.filter((c) => c.exists)
+  if (existing.length === 0) {
+    return {
+      projectRoot,
+      sourceFile: null,
+      sources: [],
+      candidates,
+      serverSources: {},
+      servers: {},
+    }
+  }
+
+  const servers: Record<string, McpServerSpec> = {}
+  const serverSources: Record<string, { layer: McpConfigLayer; filePath: string }> = {}
+  const sources: CompiledMcpSourceInfo[] = []
+
+  // Highest priority first: first seen server name wins, lower layers fill non-conflicting servers.
+  for (const candidate of existing) {
+    const compiled = compileSingleMcpFile(candidate.filePath, candidate.baseDir)
+    const contributed: string[] = []
+    for (const [name, spec] of Object.entries(compiled)) {
+      if (!(name in servers)) {
+        servers[name] = spec
+        serverSources[name] = { layer: candidate.layer, filePath: candidate.filePath }
+        contributed.push(name)
+      }
+    }
+    sources.push({
+      layer: candidate.layer,
+      filePath: candidate.filePath,
+      serverNames: contributed,
+    })
+  }
+
+  return {
+    projectRoot,
+    sourceFile: existing[0]!.filePath,
+    sources,
+    candidates,
+    serverSources,
+    servers,
+  }
 }

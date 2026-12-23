@@ -19,6 +19,11 @@ import {
   type ConfigSetPermissionResult,
   type ConfigSetPlanModeParams,
   type ConfigSetPlanModeResult,
+  type CredentialDescribeItem,
+  type CredentialsDescribeParams,
+  type CredentialsDescribeResult,
+  type CredentialsSetParams,
+  type CredentialsSetResult,
   type McpServerStatus,
   type McpStatusParams,
   type McpStatusResult,
@@ -66,6 +71,7 @@ export interface ControlAdapterDeps {
 
 export interface ControlAdapter {
   collectRuntimeCatalog(): Promise<RuntimeInitResult>
+  listSkillsFor(agent?: DshAgent, cwd?: string): Promise<SkillCatalogEntry[]>
   buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
   respondApproval(requestId: string, outcome: ApprovalOutcome): Promise<{ ok: true }>
   respondQuestion(requestId: string, answer: AskUserQuestionAnswer): Promise<{ ok: true }>
@@ -76,6 +82,8 @@ export interface ControlAdapter {
   listWorktrees(params: WorktreeListParams): Promise<WorktreeListResult>
   runWorktreeAction(params: WorktreeActionParams): Promise<WorktreeActionResult>
   mcpStatus(params: McpStatusParams): Promise<McpStatusResult>
+  describeCredentials(params: CredentialsDescribeParams): Promise<CredentialsDescribeResult>
+  setCredential(params: CredentialsSetParams): Promise<CredentialsSetResult>
   clearPending(sessionId?: string): void
   dispose(): void
 }
@@ -280,10 +288,18 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     ...(option.description === undefined ? {} : { description: option.description }),
   })) ?? []
 
-  const skills = async (): Promise<SkillCatalogEntry[]> => {
+  const listSkillsFor = async (agent?: DshAgent, cwd?: string): Promise<SkillCatalogEntry[]> => {
     try {
-      const entries = await ctx.skills.list({ cwd: process.cwd() })
-      return entries.map((entry) => ({ name: entry.name, description: entry.description ?? '' }))
+      const resolvedCwd = cwd
+        ?? (agent !== undefined ? ctx.workingDirectory.get(agent.session) : undefined)
+        ?? process.cwd()
+      const entries = await ctx.skills.list({
+        cwd: resolvedCwd,
+        ...(agent !== undefined ? { scope: agent } : {}),
+      })
+      return entries
+        .filter((entry) => entry.invocation?.userInvocable !== false)
+        .map((entry) => ({ name: entry.name, description: entry.description ?? '' }))
     } catch {
       return []
     }
@@ -458,6 +474,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
 
   return {
     buildStatus,
+    listSkillsFor,
     clearPending,
     dispose() {
       clearPending()
@@ -493,7 +510,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
         providers,
         permissions: permissions(),
         modes: await modes(),
-        skills: await skills(),
+        skills: await listSkillsFor(),
         mcpServers: mcpServers(),
         capabilities: capabilities(),
       }
@@ -620,12 +637,14 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       }
       const currentPath = await ctx.workingDirectory.ensure(active.agent)
       const status = await buildStatus(active.agent, active.session)
+      const scopedSkills = await listSkillsFor(active.agent, currentPath)
       deps.emit({ kind: 'status.updated', status })
       return {
         path: currentPath,
         ...(result.branch === undefined ? {} : { branch: result.branch }),
         ...(result.repositoryRoot === undefined ? {} : { repositoryRoot: result.repositoryRoot }),
         status,
+        skills: scopedSkills,
       }
     },
 
@@ -641,6 +660,66 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
         }
       }
       return { servers: mcpServers() }
+    },
+
+    async describeCredentials(params) {
+      const creds = ctx.credentials
+      if (creds === undefined || typeof creds.describe !== 'function') {
+        throw new ProtocolError('CREDENTIALS_UNAVAILABLE', 'credentials.describe is not available')
+      }
+      const items: Record<string, CredentialDescribeItem> = {}
+      const refPattern = /^[A-Za-z_][A-Za-z0-9_]*$/
+      for (const rawRef of params.refs) {
+        const ref = rawRef.trim()
+        if (!refPattern.test(ref)) {
+          throw new ProtocolError('INVALID_CREDENTIAL_REF', `Invalid credential reference "${rawRef}"`)
+        }
+        const info = await creds.describe(ref)
+        items[ref] = {
+          ref,
+          configured: Boolean(info.configured),
+          writable: Boolean(info.writable),
+          ...(info.source !== undefined ? { source: info.source } : {}),
+          ...(info.masked !== undefined ? { masked: info.masked } : {}),
+        }
+      }
+      return { items }
+    },
+
+    async setCredential(params) {
+      const creds = ctx.credentials
+      const ref = params.ref.trim()
+      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(ref)) {
+        throw new ProtocolError('INVALID_CREDENTIAL_REF', `Invalid credential reference "${params.ref}"`)
+      }
+      if (creds === undefined || typeof creds.describe !== 'function') {
+        throw new ProtocolError('CREDENTIALS_UNAVAILABLE', 'credentials service is not available')
+      }
+      if (params.value === null) {
+        if (typeof creds.unset !== 'function') {
+          throw new ProtocolError('CREDENTIALS_UNAVAILABLE', 'credentials.unset is not available')
+        }
+        await creds.unset(ref)
+      } else {
+        const trimmed = params.value.trim()
+        if (trimmed.length === 0) {
+          throw new ProtocolError('INVALID_CREDENTIAL_VALUE', 'Credential value must be non-empty (pass null to unset)')
+        }
+        if (typeof creds.set !== 'function') {
+          throw new ProtocolError('CREDENTIALS_UNAVAILABLE', 'credentials.set is not available')
+        }
+        await creds.set(ref, trimmed)
+      }
+      const info = await creds.describe(ref)
+      return {
+        info: {
+          ref,
+          configured: Boolean(info.configured),
+          writable: Boolean(info.writable),
+          ...(info.source !== undefined ? { source: info.source } : {}),
+          ...(info.masked !== undefined ? { masked: info.masked } : {}),
+        },
+      }
     },
   }
 }

@@ -7,17 +7,28 @@
 ### Added
 
 - 独立 TypeScript 终端客户端 `dst`（`dsh-cli`），采用 Route B 架构：`@earendil-works/pi-tui` Inline Normal Buffer 前端进程 + 独立 POSIX 进程组托管的 DSH Cordis Bridge 子进程（经 `0600` Unix Domain Socket NDJSON 通信）。
-- 底部固定输入区（`ViewportSpacer`）与 Claude Code / Codex 风格布局：顶部保留不可变 `BannerHeader`（内置 Sketch `LOGO-v2` 16×12 半块像素 Logo），底部固定输入框与单行状态栏，全尺寸终端保持零清屏闪烁与 Ghostty 原生滚动复制。
-- CLI 五级优先级裁决（`CLI > DSH_CLI_* > .dsh-cli.json > ~/.config/dsh-cli/prefs.json > DSH default`）、`ephemeral` 单次覆写零回写保护、自定义 `pi-ai` 路由（含 `--models`、`--reasoning-efforts`、`--no-reasoning`）与零明文临时凭据隔离（`--env-credentials`）。
-- 跨 `--cwd` 项目级 MCP 自动发现（`.dsh/mcp.json` > `.mcp.json`）与 `${credential:VAR}` 零明文编译，支持 `/mcp` 状态查看与 `/mcp restart <name>` 重启。
+- 底部固定输入区（`ViewportSpacer`）与 Claude Code / Codex 风格布局：顶部保留不可变 `BannerHeader`（内置 Sketch `LOGO-v2` 16x12 半块像素 Logo），底部固定输入框与单行状态栏，全尺寸终端保持零清屏闪烁与 Ghostty 原生滚动复制。
+- 独立用户设置文件 `$DSH_HOME/config/dsh-cli/settings.json`（对齐 DSH 单一根目录规范，兼容旧 `~/.config/dsh-cli/prefs.json` 只读回退迁移），统一承载 `defaults`（默认模型、推理强度、权限、预设模式）与持久化 `providers`（内置 pi-ai 目录厂商与自定义兼容网关，零明文密钥）。
+- 独立 Inline TUI 设置入口 `dst setting [provider|default|mcp|path]`（别名 `settings`）：支持新增/编辑/删除内置与自定义模型提供商、通过 Bridge 凭据 RPC（`credentials.describe` / `credentials.set`）掩码读写 `~/.dsh/.credentials.yaml`、配置默认偏好、按来源层查看与重启 MCP 服务，以及纯本地秒开路径体检（`dst setting path`）。
+- 五级配置优先级裁决（`CLI > DSH_CLI_* > 项目配置 (.dsh/cli.json > .agents/dsh-cli.json > .dsh-cli.json) > 用户设置 ($DSH_HOME/config/dsh-cli/settings.json) > DSH 默认`）、`ephemeral` 单次覆写零回写保护、自定义 `pi-ai` 路由（含 `--models`、`--reasoning-efforts`、`--no-reasoning`）与零明文临时凭据隔离（`--env-credentials`）。
+- 多层合并 MCP 自动发现（DSH 原生 `cordis.patch.yml` > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `$DSH_AGENTS_HOME/mcp*.json`）、`${credential:VAR}` 零明文编译与 `@deepseek-ai/dsh-mcp-manager/server` 独立行无损注入，支持 `/mcp` 状态查看与 `/mcp restart <name>` 重启。
 - DSH 原生预设模式 `/mode`（`standard` 默认无底栏标识、`chat`、`ptc`、`minimal`，屏蔽 `cordis`），切换时明确提示将创建新会话并保留上方历史记录。
 - 按需 `/plan` 规划模式：关闭时底栏完全隐藏，开启或排队时与权限标记并列以紫色高亮展示；不支持 Plan 的模式（`chat` / `minimal`）给出友好提示。
 - `Shift+Tab` 循环切换常用三档权限（`read-only` / `workspace-write` / `auto`），`danger-full-access` 保留给 `/permission` 手动选择防误碰。
-- 行内多技能语法 `/skill-a /skill-b`、零 `fd` 依赖 `@files` 模糊补全（过滤 Unix 路径与邮箱）、`bottom-left` 左对齐选择浮层（`/models`、`/effort`、`/mode`、`/worktree`、`/permission`、`/resume`）、审批与多问题交互卡片、以及 `Esc` 轮次取消与空闲双击 `Ctrl+C` 优雅退出。
+- 行内多技能语法 `/skill-a /skill-b`、零 `fd` 依赖 `@files` 模糊补全（过滤 Unix 路径与邮箱）、全宽零穿帮交互面板（`/models` 支持 `Tab` 切提供商与 `←/→` 联动调 Effort，`/effort` 采用 `Faster ─▲─ Smarter` 水平滑块，`/mode` 与 `/permission` 采用两行卡片完整折行排版，以及 `/worktree`、`/resume`）、审批与多问题交互卡片、以及 `Esc` 轮次取消与空闲双击 `Ctrl+C` 优雅退出。
 - POSIX 进程组托管回收：正常退出或后端崩溃（`SIGKILL`）时向 `-pgid` 统一回收 `dsh` 及同组 stdio MCP 孙进程并清理私有临时目录。
 - Day 0 确定性工程护栏：`mise.toml` 统一入口（`check:static` / `check` / `check:integration`）、物理边界门禁、Changelog 机械校验、精简 `AGENTS.md`、隔离 `DSH_HOME` 14 项 Bridge 冒烟测试与真实 `dsh` 生产链 E2E 回归测试。
 
+### Changed
+
+- 配置与 MCP 发现体系统一对齐「DSH 规范 > `.agents/` 通用目录 > 自建配置」优先级；MCP 注入从覆写 `mcp-manager.config.servers` 升级为逐台 `insert` `@deepseek-ai/dsh-mcp-manager/server` 独立行，完整保留用户全局 MCP。
+- TUI `/` 与 `@` 补全移除 `[cmd]`、`[skill]`、`[file]` 标签前缀，改为结构化内部类型判定，并在 skill 描述前增加 `skill: ` 前缀。
+- 命令描述（TUI `/` 内置命令补全与 `dst --help`）按终端语言环境（`LC_ALL` > `LC_MESSAGES` > `LANG`）自动适配，默认英文，支持中文（`zh*`），其余不支持语言回退英文。
+- 同步 Sketch `LOGO-v2`（`4460F4F3-16AB-4BBB-80C4-5216F0E26235`）最新 16x12 半块像素 Logo 矩阵与调色板（`#144bb8` / `#3377ff` / `#80aaff` / `#b3ccff`）。
+- 重构全部 TUI 选择浮层（`/models`、`/effort`、`/mode`、`/permission`、`/worktree`、`/resume`）为全宽零穿帮面板（上下主题蓝分割线，彻底消除底层编辑器残线与 68 列截断），融合 Kimi 排版与 Claude 风格 Effort 水平滑块。
+
 ### Fixed
 
+- 修复启用 `@deepseek-ai/dsh-sdk-preset` 后因 Host 顶层 `skill-filesystem` 被禁用、Bridge 仅在 `runtime.init` 无 `scope` 查询 `ctx.skills.list()` 导致无法加载 `~/.agents/skills` 及项目级技能目录的问题；改为在 `session.create` / `session.resume` / `worktree.action` 携带当前 `scope: agent` 与 `cwd` 拉取并同步刷新 TUI 技能补全目录。
 - 修复空闲态键入 `/`（如 `/pro`）及 `@` 时因编辑器预算未同步更新导致补全下拉列表被裁为 0 行的问题。
 - 修复 `ephemeral-credentials.yaml` 缺少 DSH `0.3.0-rc.2` 要求的 `version: 1` 头、异步发轮状态竞态、`/new` 与 `/clear` 连续会话 `turnId` 去重碰撞、断连日志路径截断、非断连报错误判及 `waitForSocketAndConnect` 未解包 `ProtocolError.cause` 错误码导致瞬态重试失效等问题。

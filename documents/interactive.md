@@ -6,12 +6,12 @@
 
 ## 内置 Slash 命令
 
-行首输入 `/` 会弹出命令与技能补全列表；选中内置命令（标记为 `[cmd]`）并确认会直接执行，不作为消息发送给模型。
+行首输入 `/` 会弹出命令与技能补全列表；选中内置命令并确认会直接执行，不作为消息发送给模型。命令描述根据终端语言环境变量（`LC_ALL` > `LC_MESSAGES` > `LANG`）自动切换：仅 `zh*` 显示中文，其余语言及默认均使用英文。
 
 | 命令 | 参数 | 功能说明 |
 | --- | --- | --- |
-| `/models` | `[provider/model \| model]` | 打开模型选择浮层；传入参数时直接切换模型（省略 `provider/` 则沿用当前 provider） |
-| `/effort` | `[level]` | 打开推理强度选择浮层；传入参数时直接切换；不支持调节的模型会提示不可用 |
+| `/models` | `[provider/model \| model]` | 打开全宽模型选择面板（多提供商时支持 `Tab` 过滤、底部支持 `←`/`→` 联动调整推理强度并一次 `Enter` 生效）；传入参数时直接切换模型（省略 `provider/` 则沿用当前 provider） |
+| `/effort` | `[level]` | 打开 `Faster ─▲─ Smarter` 水平滑块调节推理强度（`←`/`→` 切换、`Enter` 确认）；不支持调节的模型会提示不可用 |
 | `/mode` | `[standard\|chat\|ptc\|minimal]` | 切换 DSH 原生预设模式（切换将创建新会话） |
 | `/worktree` | 无 | 打开 Git worktree 管理浮层（切换已有 worktree、新建并进入、或退出当前 worktree） |
 | `/permission` | `[preset]` | 打开权限预设选择浮层；传入参数时直接切换 |
@@ -74,7 +74,7 @@ read-only -> workspace-write -> auto -> read-only
 
 - 循环列表刻意排除了 `danger-full-access`，防止日常按键误触进入高危全权限模式；如需使用 `danger-full-access`，请通过 `/permission` 菜单或启动参数 `--permission danger-full-access` 显式启用（处于该模式时按 `Shift+Tab` 会安全回落至 `read-only`）。
 - 若实际切换为 `auto`，选择菜单中会带有自动审查风险提示；状态栏会以不同颜色徽章区分当前权限：`read-only`（青色）、`workspace-write`（绿色）、`auto`（琥珀色）。
-- 非 ephemeral 启动模式下，权限变更会自动保存至 `~/.config/dsh-cli/prefs.json`。
+- 非 ephemeral 启动模式下，权限变更会自动保存至 `$DSH_HOME/config/dsh-cli/settings.json`。
 
 ---
 
@@ -91,8 +91,9 @@ read-only -> workspace-write -> auto -> read-only
   - 技能名须紧跟在行首或空白之后，格式为 `/[A-Za-z][A-Za-z0-9._-]*`，后面可接空白、行尾或中文标点（`，。、；：！？`）。
   - 若当前运行时加载了已知技能目录，仅匹配目录中存在的技能名并去重。
 - **补全行为**：
-  - 光标位于行首 `/` 时，补全列表同时展示 `[cmd]`（内置命令）和 `[skill]`（技能）；
-  - 光标位于句子中间空白后的 `/` 时，仅展示 `[skill]`，避免误触发命令。
+  - 光标位于行首 `/` 时，补全列表优先展示内置命令，其后展示技能；不显示 `[cmd]` / `[skill]` 前缀标签，技能条目的描述带 `skill: ` 前缀便于区分；
+  - 光标位于句子中间空白后的 `/` 时，仅展示技能，避免误触发命令；
+  - `@` 补全直接显示工作区相对路径，不附加 `[file]` 标签。
 
 ### `@files` 文件引用
 
@@ -131,7 +132,7 @@ read-only -> workspace-write -> auto -> read-only
 ```ts
 // src/tui/banner.ts
 const LOGO_PALETTE: Readonly<Record<string, string>> = {
-  '1': '#1756d3',
+  '1': '#144bb8',
   '2': '#3377ff',
   '3': '#80aaff',
   '4': '#b3ccff',

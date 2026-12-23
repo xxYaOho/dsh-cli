@@ -12,6 +12,8 @@ import type {
   ConfigSetModelParams,
   ConfigSetPermissionParams,
   ConfigSetPlanModeParams,
+  CredentialsDescribeParams,
+  CredentialsSetParams,
   DisconnectInfo,
   McpStatusParams,
   QuestionRespondParams,
@@ -84,6 +86,12 @@ export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngi
     },
     getMcpStatus(params: McpStatusParams = {}) {
       return client.request('mcp.status', params, { timeoutMs: 20_000 })
+    },
+    describeCredentials(params: CredentialsDescribeParams) {
+      return client.request('credentials.describe', params, { timeoutMs: 10_000 })
+    },
+    setCredential(params: CredentialsSetParams) {
+      return client.request('credentials.set', params, { timeoutMs: 10_000 })
     },
     onEvent(listener: (event: BridgeEvent, seq: number) => void) {
       return client.onEvent(listener)

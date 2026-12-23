@@ -4,16 +4,25 @@
 
 ---
 
-## 自动发现规则
+## 自动发现与多层合并规则
 
 `dst` 基于 `--cwd` 解析后的工作目录（默认为当前目录）向上逐级查找最近的 `.git` 目录，将其作为项目根目录 `projectRoot`；若直到文件系统根目录仍未找到 `.git`，则以解析后的工作目录本身作为 `projectRoot`。
 
-配置文件按以下优先级命中首个存在的文件（不跨文件合并）：
+MCP 配置遵循「**DSH 原生规范 > `.agents/` 通用目录 > 根级/用户回退**」，**按服务名合并**（高优先级覆盖同名服务，低优先级保留不冲突服务）：
 
-1. `<projectRoot>/.dsh/mcp.json`
-2. `<projectRoot>/.mcp.json`
+1. **DSH 原生配置（最高优先级）**：`$DSH_HOME/cordis.patch.yml` 与 `$DSH_HOME/profiles/dsh-cli/cordis.patch.yml`（由 DSH 自动加载，不被 `dst` 覆写）
+2. `<projectRoot>/.dsh/mcp.json`（`project-dsh`）
+3. `<projectRoot>/.agents/mcp.json` 与 `<projectRoot>/.agents/mcp_config.json`（`project-agents`）
+4. `<projectRoot>/.mcp.json`（`project-root`）
+5. `$DSH_AGENTS_HOME/mcp.json` 与 `$DSH_AGENTS_HOME/mcp_config.json`（`user-agents`，默认 `~/.agents/`）
 
-若两个文件均存在，仅读取 `.dsh/mcp.json`。若配置文件 JSON 语法错误或 schema 校验失败，将在进入交互界面前直接报错退出。
+注入机制采用 `@deepseek-ai/dsh-mcp-manager/server` 独立服务器行（而非覆写 `mcp-manager.config.servers`），因此：
+
+- DSH 全局/profile 配好的 MCP 始终完整保留，同名冲突时 DSH 原生配置优先；
+- 单台外部服务配置错误不会拖垮其他正常服务；
+- 可通过 `dst setting mcp` 或 `dst setting path` 查看每台服务的来源层与命中状态。
+
+若任一已存在的 JSON 配置文件语法错误或 schema 校验失败，将在进入交互界面前直接报错退出。
 
 ---
 

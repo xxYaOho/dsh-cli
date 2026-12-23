@@ -733,7 +733,8 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     // 1b & 1c. Normal mode (no override -> uses isolated .credentials.yaml + agentDefaultModel),
     //          Partial override (-e high), MCP-only (--env-credentials), and -c (continue latest & empty fallback)
     // -----------------------------------------------------------------------
-    // Remove user prefs temporarily so bare run truly uses DSH agentDefaultModel
+    // Remove user settings/prefs temporarily so bare run truly uses DSH agentDefaultModel
+    fs.rmSync(path.join(configDir, 'settings.json'), { force: true })
     fs.rmSync(path.join(configDir, 'prefs.json'), { force: true })
 
     // 1c-i: Normal no-override mode
@@ -892,6 +893,148 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     assert.ok(runEmptyContinue.app)
     assert.equal(runEmptyContinue.app.status.model, 'default-m')
     await runEmptyContinue.close()
+    activeRun = null
+
+    // 8. Real DSH check: persisted provider in settings.json + credentials.set RPC + MCP server-row preserves global cordis.patch.yml MCP
+    const settingHome = path.join(tmp, 'setting-dsh-home')
+    const settingRepo = path.join(tmp, 'setting-repo')
+    const globalMcpPid = path.join(tmp, 'global-mcp.pid')
+    const projMcpPid = path.join(tmp, 'proj-mcp.pid')
+    fs.mkdirSync(settingHome, { recursive: true })
+    fs.mkdirSync(path.join(settingRepo, '.git'), { recursive: true })
+    fs.mkdirSync(path.join(settingRepo, '.agents'), { recursive: true })
+
+    // Global DSH cordis.patch.yml defines a global MCP server "globalMcp"
+    fs.writeFileSync(
+      path.join(settingHome, 'cordis.patch.yml'),
+      [
+        '- id: mcp-manager',
+        '  config:',
+        '    servers:',
+        '      globalMcp:',
+        '        transport: stdio',
+        `        command: ${JSON.stringify(process.execPath)}`,
+        `        args: [${JSON.stringify(STUBBORN_MCP)}, ${JSON.stringify(globalMcpPid)}]`,
+        '        env:',
+        '          MCP_TOKEN: "${credential:E2E_MCP_TOKEN}"',
+        '        startupTimeoutMs: 8000',
+        '',
+      ].join('\n'),
+      { mode: 0o600 },
+    )
+    fs.writeFileSync(
+      path.join(settingHome, '.credentials.yaml'),
+      `version: 1\nrefs:\n  E2E_MCP_TOKEN: ${JSON.stringify(ACTUAL_MCP)}\n`,
+      { mode: 0o600 },
+    )
+    // Project .agents/mcp_config.json defines a separate server "agentsMcp"
+    fs.writeFileSync(
+      path.join(settingRepo, '.agents', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          agentsMcp: {
+            command: process.execPath,
+            args: [STUBBORN_MCP, projMcpPid],
+            env: { MCP_TOKEN: '${E2E_MCP_TOKEN}' },
+          },
+        },
+      }),
+    )
+    // User settings.json under $DSH_HOME/config/dsh-cli/settings.json persists a custom provider
+    const settingCfgDir = path.join(settingHome, 'config', 'dsh-cli')
+    fs.mkdirSync(settingCfgDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(settingCfgDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        defaults: { provider: 'persisted-gw', model: 'gw-model', effort: 'high' },
+        providers: {
+          'persisted-gw': {
+            displayName: 'Persisted GW',
+            api: 'openai-completions',
+            baseURL: `http://127.0.0.1:${mock.port}/v1`,
+            apiKeyEnv: 'PERSISTED_GW_KEY',
+            models: [{ id: 'gw-model', reasoningEfforts: ['low', 'high'] }],
+          },
+        },
+      }),
+      { mode: 0o600 },
+    )
+
+    // Launch `dst setting provider`, store PERSISTED_GW_KEY via real Bridge credentials.set RPC, verify both MCPs coexist
+    const termSetting = new E2eMemoryTerminal(100, 30)
+    const runSetting = await runCli(['setting', 'provider', '--cwd', settingRepo, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termSetting,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: settingHome,
+        DSH_AGENTS_HOME: path.join(tmp, 'empty-agents-home'),
+      }),
+    })
+    activeRun = runSetting
+    assert.ok(runSetting.backend)
+    assert.ok(runSetting.settingApp)
+
+    // Both global cordis.patch.yml MCP and project .agents/mcp_config.json MCP must be present simultaneously!
+    const mcpNames = runSetting.backend.initResult.mcpServers.map((s) => s.name).sort()
+    assert.ok(mcpNames.includes('globalMcp'), `global MCP lost! got: ${mcpNames.join(',')}`)
+    assert.ok(mcpNames.includes('agentsMcp'), `project .agents MCP missing! got: ${mcpNames.join(',')}`)
+
+    // Store API key via real DSH ctx.credentials.set and verify describe returns file-backed masked info
+    const setRes = await runSetting.backend.engine.setCredential({
+      ref: 'PERSISTED_GW_KEY',
+      value: 'sk-persisted-secret-value-123456',
+    })
+    assert.equal(setRes.info.configured, true)
+    assert.equal(setRes.info.source, 'file')
+    assert.ok(setRes.info.masked && !setRes.info.masked.includes('sk-persisted-secret-value-123456'))
+
+    await runSetting.close()
+    activeRun = null
+
+    // Prepare user-level ~/.agents/skills inside isolated DSH_AGENTS_HOME to prove preset-scoped skill-filesystem discovery
+    const settingAgentsHome = path.join(tmp, 'setting-agents-home')
+    fs.mkdirSync(path.join(settingAgentsHome, 'skills', 'user-agents-skill'), { recursive: true })
+    fs.writeFileSync(
+      path.join(settingAgentsHome, 'skills', 'user-agents-skill', 'SKILL.md'),
+      [
+        '---',
+        'name: user-agents-skill',
+        'description: Skill loaded from user agents home',
+        '---',
+        'USER_AGENTS_SKILL_BODY',
+        '',
+      ].join('\n'),
+    )
+
+    // Start normal `dst` with no CLI overrides: persisted provider + stored DSH credential + ~/.agents/skills work end-to-end
+    const termPersisted = new E2eMemoryTerminal(100, 30)
+    const runPersisted = await runCli(['--cwd', settingRepo, '--dsh-bin', DSH_BIN], {
+      cwd: outsideCwd,
+      homedir: tmp,
+      terminal: termPersisted,
+      attachProcessHandlers: false,
+      env: cleanChildEnv({
+        DSH_HOME: settingHome,
+        DSH_AGENTS_HOME: settingAgentsHome,
+      }),
+    })
+    activeRun = runPersisted
+    assert.ok(runPersisted.app)
+    assert.equal(runPersisted.app.status.provider, 'persisted-gw')
+    assert.equal(runPersisted.app.status.model, 'gw-model')
+    assert.ok(
+      runPersisted.app.skills.some((s) => s.name === 'user-agents-skill'),
+      `expected ~/.agents/skills entry "user-agents-skill", got: ${runPersisted.app.skills.map((s) => s.name).join(', ')}`,
+    )
+    await runPersisted.app.submitPrompt('E2E_PARTIAL_TURN persisted-provider check')
+    await waitUntil(() => !runPersisted.app!.isRunning, 10_000, 'persisted provider turn')
+    const gwReq = mock.requests.find((r) => r.model === 'gw-model')
+    assert.ok(gwReq, 'expected request routed through persisted-gw/gw-model')
+    assert.equal(gwReq.authHeader, 'Bearer sk-persisted-secret-value-123456')
+    await runPersisted.close()
     activeRun = null
   } finally {
     if (activeRun) {

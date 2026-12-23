@@ -237,12 +237,15 @@ test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, 
     ]
     for (const c of ctrls) c.close()
 
-    const effortRes = showEffortSelector(tui, init.providers[0]?.models[0]?.reasoning?.efforts ?? [], 'e-xhigh', () => {})
+    const effortRes = showEffortSelector(tui, init.providers[0]?.models[0]?.reasoning?.efforts ?? [], 'e-xhigh', () => {}, undefined, 'zh')
     assert.equal(effortRes.supported, true)
     assert.equal(effortRes.list.getSelectedItem()?.label, 'XHigh Opaque')
+    const effortLines = renderPlainTree(effortRes.list)
+    assert.ok(effortLines.some((l) => l.includes('▲')), `expected slider triangle in effort overlay:\n${effortLines.join('\n')}`)
+    assert.ok(effortLines.some((l) => l.includes('Faster') && l.includes('Smarter')))
     effortRes.close()
 
-    const unsupported = showEffortSelector(tui, [], undefined, () => {})
+    const unsupported = showEffortSelector(tui, [], undefined, () => {}, undefined, 'zh')
     assert.equal(unsupported.supported, false)
     assert.ok(renderPlainTree(unsupported.list).some((l) => l.includes('不支持')))
     unsupported.close()
@@ -252,12 +255,59 @@ test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, 
       assert.equal(o?.anchor, 'bottom-left')
     }
 
-    // Geometry check: overlay bounds sit at left edge, not horizontally centered
-    const geom = showModelSelector(tui, init, status, () => {})
+    // Geometry check: full-width overlay covers col=0..termWidth without exposing editor border lines
+    let pickedModel: { provider: string; model: string; effort?: string } | null = null
+    const multiInit: RuntimeInitResult = {
+      ...init,
+      providers: [
+        {
+          id: 'p-a',
+          displayName: 'Provider A',
+          models: [
+            {
+              id: 'model-a',
+              name: 'Model A',
+              reasoning: {
+                efforts: [
+                  { id: 'low', name: 'low' },
+                  { id: 'high', name: 'high' },
+                  { id: 'max', name: 'max' },
+                ],
+                defaultEffort: 'low',
+              },
+            },
+          ],
+        },
+        {
+          id: 'p-b',
+          displayName: 'Provider B',
+          models: [{ id: 'model-b', name: 'Model B' }],
+        },
+      ],
+    }
+    const geom = showModelSelector(
+      tui,
+      multiInit,
+      { provider: 'p-a', model: 'model-a', effort: 'low' },
+      (c) => {
+        pickedModel = c
+      },
+      undefined,
+      'en',
+    )
     tui.renderNow()
     const bounds = geom.handle.getBounds()
     assert.ok(bounds)
-    assert.ok(bounds.col <= 2, `expected left aligned col<=2, got ${bounds.col}`)
+    assert.equal(bounds.col, 0, `expected full-width col=0, got ${bounds.col}`)
+    assert.equal(bounds.width, tui.terminal.columns, `expected full-width overlay=${tui.terminal.columns}, got ${bounds.width}`)
+    const modelLines = geom.list.render(tui.terminal.columns).map((l) => stripTerminalSequences(l))
+    for (const line of modelLines) {
+      assert.equal(visibleWidth(line), tui.terminal.columns, `every overlay line must pad to full width to mask editor borders: "${line}"`)
+    }
+    // Right arrow advances inline effort slider from low -> high, Enter submits both model and effort
+    geom.list.handleInput('\x1b[C')
+    geom.list.handleInput('\r')
+    assert.deepEqual(pickedModel, { provider: 'p-a', model: 'model-a', effort: 'high' })
     geom.close()
     tui.renderNow()
     assert.equal(seenOptions[6]?.anchor, 'bottom-left')

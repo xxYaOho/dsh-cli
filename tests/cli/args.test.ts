@@ -22,7 +22,9 @@ test('readCliVersion reads single source of truth from package.json and help use
     fs.readFileSync(path.resolve(import.meta.dirname, '../../package.json'), 'utf8'),
   ) as { version: string }
   assert.equal(readCliVersion(), pkg.version)
-  assert.match(formatHelpText(), new RegExp(`dst v${pkg.version.replace(/\./g, '\\.')}`))
+  assert.match(formatHelpText('en'), new RegExp(`dst v${pkg.version.replace(/\./g, '\\.')}`))
+  assert.match(formatHelpText('en'), /Usage:/)
+  assert.match(formatHelpText('zh'), /用法:/)
 })
 
 test('enforces 5-level priority: CLI > DSH_CLI_* env > project .dsh-cli.json > user prefs > DSH default', () => {
@@ -51,10 +53,10 @@ test('enforces 5-level priority: CLI > DSH_CLI_* env > project .dsh-cli.json > u
     assert.equal(fromUser.selection.provider, 'user-p')
     assert.equal(fromUser.selection.model, 'user-m')
     assert.equal(fromUser.selection.effort, 'low')
-    assert.equal(fromUser.routeSource, 'user prefs')
+    assert.equal(fromUser.routeSource, 'user settings')
     assert.equal(fromUser.ephemeral, false)
 
-    // 3. Project config wins over user prefs
+    // 3. Project config wins over user settings (.dsh-cli.json legacy still works)
     fs.writeFileSync(
       path.join(projDir, '.dsh-cli.json'),
       JSON.stringify({ provider: 'proj-p', model: 'proj-m', effort: 'medium' }),
@@ -231,6 +233,90 @@ test('validates custom route, --reasoning-efforts, --no-reasoning, --env-credent
     assert.throws(
       () => parseCliArgs([], { cwd: badProj, env: { DSH_CLI_CONFIG_DIR: cfgDir }, homedir: tmp }),
       (e: unknown) => e instanceof CliArgError && e.code === 'INVALID_CONFIG',
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('follows DSH > .agents > self precedence for user settings, legacy prefs fallback, project configs, and dst setting subcommands', () => {
+  const tmp = makeTempDir('dsh-args-hierarchy-')
+  const fakeHome = path.join(tmp, 'home')
+  const dshHome = path.join(fakeHome, '.dsh')
+  const repo = path.join(tmp, 'repo')
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true })
+  fs.mkdirSync(path.join(fakeHome, '.config', 'dsh-cli'), { recursive: true })
+
+  try {
+    // 1. Default configDir lives under $DSH_HOME/config/dsh-cli/settings.json
+    const defCfg = parseCliArgs([], { cwd: repo, env: {}, homedir: fakeHome })
+    assert.equal(defCfg.configDir, path.join(dshHome, 'config', 'dsh-cli'))
+    assert.equal(defCfg.settingsPath, path.join(dshHome, 'config', 'dsh-cli', 'settings.json'))
+    assert.equal(defCfg.agentsHome, path.join(fakeHome, '.agents'))
+
+    // 2. Legacy ~/.config/dsh-cli/prefs.json read-only fallback when settings.json is absent
+    const legacyPath = path.join(fakeHome, '.config', 'dsh-cli', 'prefs.json')
+    fs.writeFileSync(legacyPath, JSON.stringify({ provider: 'legacy-p', model: 'legacy-m' }))
+    const fromLegacy = parseCliArgs([], { cwd: repo, env: {}, homedir: fakeHome })
+    assert.equal(fromLegacy.selection.provider, 'legacy-p')
+    assert.equal(fromLegacy.selection.model, 'legacy-m')
+    assert.equal(fromLegacy.legacyPrefsPath, legacyPath)
+    assert.equal(fromLegacy.routeSource, 'user prefs (legacy)')
+
+    // 3. New settings.json supersedes legacy prefs and keeps persisted providers without isolating credentials
+    fs.mkdirSync(path.join(dshHome, 'config', 'dsh-cli'), { recursive: true })
+    fs.writeFileSync(
+      path.join(dshHome, 'config', 'dsh-cli', 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        defaults: { provider: 'anthropic', model: 'claude-sonnet-4-5', mode: 'ptc' },
+        providers: {
+          anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' },
+        },
+      }),
+    )
+    const fromSettings = parseCliArgs([], { cwd: repo, env: {}, homedir: fakeHome })
+    assert.equal(fromSettings.selection.provider, 'anthropic')
+    assert.equal(fromSettings.mode, 'ptc')
+    assert.equal(fromSettings.providers.anthropic?.apiKeyEnv, 'ANTHROPIC_API_KEY')
+    assert.equal(fromSettings.providerSources.anthropic, 'user')
+    assert.equal(fromSettings.useEphemeralCredentials, false)
+
+    // 4. Project config precedence: .dsh/cli.json > .agents/dsh-cli.json > .dsh-cli.json
+    fs.writeFileSync(path.join(repo, '.dsh-cli.json'), JSON.stringify({ model: 'legacy-root-m' }))
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true })
+    fs.writeFileSync(
+      path.join(repo, '.agents', 'dsh-cli.json'),
+      JSON.stringify({
+        version: 1,
+        defaults: { model: 'agents-m' },
+        providers: { 'proj-gw': { api: 'openai-completions', baseURL: 'http://127.0.0.1:8080/v1', apiKeyEnv: 'GW_KEY', models: ['m1'] } },
+      }),
+    )
+    const fromAgentsProj = parseCliArgs([], { cwd: repo, env: {}, homedir: fakeHome })
+    assert.equal(fromAgentsProj.selection.model, 'agents-m')
+    assert.equal(fromAgentsProj.routeSource, 'project .agents/dsh-cli.json')
+    assert.equal(fromAgentsProj.providerSources['proj-gw'], 'project')
+
+    fs.mkdirSync(path.join(repo, '.dsh'), { recursive: true })
+    fs.writeFileSync(
+      path.join(repo, '.dsh', 'cli.json'),
+      JSON.stringify({ version: 1, defaults: { model: 'dsh-proj-m' } }),
+    )
+    const fromDshProj = parseCliArgs([], { cwd: repo, env: {}, homedir: fakeHome })
+    assert.equal(fromDshProj.selection.model, 'dsh-proj-m')
+    assert.equal(fromDshProj.routeSource, 'project .dsh/cli.json')
+
+    // 5. `dst setting` subcommands and aliases
+    assert.equal(parseCliArgs(['setting'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'home')
+    assert.equal(parseCliArgs(['settings', 'providers'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'provider')
+    assert.equal(parseCliArgs(['setting', 'default'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'default')
+    assert.equal(parseCliArgs(['setting', 'mcp'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'mcp')
+    assert.equal(parseCliArgs(['setting', 'paths'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'path')
+
+    assert.throws(
+      () => parseCliArgs(['setting', 'unknown-tab'], { cwd: repo, env: {}, homedir: fakeHome }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'UNKNOWN_SETTING_SECTION',
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

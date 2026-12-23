@@ -6,6 +6,25 @@
 
 ---
 
+## 文档说明与命令用法
+
+```bash
+dst [options]                   # 启动交互会话
+dst setting [section] [options] # 打开独立 Inline TUI 设置面板（provider|default|mcp|path）
+```
+
+### `dst setting` 子命令
+
+| 子命令 | 别名 | 功能说明 |
+| --- | --- | --- |
+| `dst setting` | `dst settings` | 打开总览设置面板（Providers / Defaults / MCP / Paths） |
+| `dst setting provider` | `providers` | 管理内置目录提供商与自定义网关（写入 `settings.json`），掩码读写 `~/.dsh/.credentials.yaml` |
+| `dst setting default` | `defaults` | 配置默认模型、推理强度、权限预设与 Agent 模式 |
+| `dst setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
+| `dst setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
+
+---
+
 ## 命令行选项
 
 | 选项 | 说明 | 默认值 / 备注 |
@@ -58,8 +77,9 @@
 | `DSH_CLI_ENV_CREDENTIALS` | `--env-credentials` | 布尔值：`1`、`true`、`yes`、`on`（不区分大小写）视为开启 |
 | `DSH_CLI_DSH_BIN` | `--dsh-bin` | `dsh` 可执行文件路径 |
 | `DSH_CLI_STARTUP_TIMEOUT_MS` | `--startup-timeout-ms` | 启动总超时（正整数，毫秒） |
-| `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `~/.config/dsh-cli`） |
+| `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `$DSH_HOME/config/dsh-cli`） |
 | `DSH_HOME` | — | 覆盖 DSH 主目录（默认 `~/.dsh`），同时传递给后台 `dsh` 进程 |
+| `DSH_AGENTS_HOME` | — | 覆盖共享 `.agents` 根目录（默认 `~/.agents`），同时传递给后台 `dsh` 进程 |
 
 注：`--no-reasoning`、`--context-window`、`--max-tokens`、`--auto`、`-c/--continue`、`-r/--resume`、`--worktree` 与 `--cwd` 仅通过命令行参数提供，没有对应的 `DSH_CLI_*` 环境变量。
 
@@ -67,31 +87,56 @@
 
 ## 5 级配置优先级
 
-`dst` 按以下顺序解析 `provider`、`model`、`effort` 与 `permission`（前者覆盖后者）：
+`dst` 遵循「**DSH 规范 > `.agents/` 通用目录 > 自建配置**」原则，按以下顺序解析 `provider`、`model`、`effort`、`permission` 与 `mode`（前者覆盖后者）：
 
 ```text
 CLI 参数
   > DSH_CLI_* 环境变量
-    > 项目级配置 (.dsh-cli.json)
-      > 用户级偏好 (~/.config/dsh-cli/prefs.json)
+    > 项目级配置 (.dsh/cli.json > .agents/dsh-cli.json > .dsh-cli.json)
+      > 用户级设置 ($DSH_HOME/config/dsh-cli/settings.json，旧 ~/.config/dsh-cli/prefs.json 只读回退)
         > DSH 默认配置
 ```
 
 ### 配置文件格式与查找范围
 
-项目级 `.dsh-cli.json` 与用户级 `prefs.json` 均支持以下 4 个可选字符串字段（空字符串会被忽略；JSON 解析失败或根节点非对象将直接报错退出）：
+用户级 `settings.json` 与项目级配置文件均采用 JSON（`version: 1`），支持 `defaults` 与 `providers` 两段（同时兼容旧版扁平字段 `{ provider, model, effort, permission }`；JSON 解析失败或字段非法会直接报错退出）：
 
 ```json
 {
-  "provider": "deepseek",
-  "model": "deepseek-chat",
-  "effort": "medium",
-  "permission": "workspace-write"
+  "version": 1,
+  "defaults": {
+    "provider": "deepseek-official",
+    "model": "deepseek-flash",
+    "effort": "high",
+    "permission": "workspace-write",
+    "mode": "standard"
+  },
+  "providers": {
+    "anthropic": {
+      "apiKeyEnv": "ANTHROPIC_API_KEY"
+    },
+    "my-gateway": {
+      "displayName": "My Gateway",
+      "api": "openai-completions",
+      "baseURL": "https://gateway.example/v1",
+      "apiKeyEnv": "MY_GATEWAY_API_KEY",
+      "models": [
+        {
+          "id": "gpt-4o",
+          "contextWindow": 128000,
+          "maxTokens": 8192,
+          "reasoningEfforts": ["low", "medium", "high"],
+          "input": ["text", "image"]
+        }
+      ]
+    }
+  }
 }
 ```
 
-- **项目级 `.dsh-cli.json`**：从 `--cwd` 解析后的绝对路径开始逐级向上查找，遇到 `.git` 所在目录（含该目录本身）或文件系统根目录即停止，命中首个 `.dsh-cli.json` 后停止搜索。
-- **用户级 `prefs.json`**：位于 `$DSH_CLI_CONFIG_DIR/prefs.json`（默认 `~/.config/dsh-cli/prefs.json`），目录权限为 `0700`，文件权限为 `0600`。
+- **用户级 `settings.json`**：默认位于 `$DSH_HOME/config/dsh-cli/settings.json`（目录权限 `0700`，文件权限 `0600`），严格对齐 DSH 单一根目录规范；若尚未创建新文件且存在旧版 `~/.config/dsh-cli/prefs.json`，自动只读回退读取，下次保存时迁移至新路径。
+- **项目级配置**：在项目根（最近 `.git` 祖先，否则为解析后的 `--cwd`）按 `.dsh/cli.json` > `.agents/dsh-cli.json` > `.dsh-cli.json` 顺序命中首个存在文件。
+- **持久化 Provider 与零明文密钥**：`providers` 通过 `@deepseek-ai/dsh-llm-pi-ai/provider` 独立行注入，不覆写 `~/.dsh/cordis.patch.yml` 中的全局提供商；配置中仅记录 `apiKeyEnv` 凭据引用，密钥通过 `dst setting provider` 写入 `~/.dsh/.credentials.yaml` 或从环境变量读取。
 
 ---
 
@@ -100,8 +145,8 @@ CLI 参数
 `dsh-cli` 遵循“临时覆盖不污染全局状态”的原则：
 
 1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 不计入），本次运行即标记为 ephemeral。
-2. **禁止回写 `prefs.json`**：在 ephemeral 模式下，交互过程中通过 `/models`、`/effort`、`/permission` 或 `Shift+Tab` 所做的调整仅对当前会话有效，**不会**写回 `~/.config/dsh-cli/prefs.json`。
-3. **非 Ephemeral 模式**：未通过 CLI 或环境变量做上述覆盖时，交互中切换模型、推理强度或权限会将结果合并保存至 `prefs.json`。
+2. **禁止回写 `settings.json`**：在 ephemeral 模式下，交互过程中通过 `/models`、`/effort`、`/permission` 或 `Shift+Tab` 所做的调整仅对当前会话有效，**不会**写回 `$DSH_HOME/config/dsh-cli/settings.json`。
+3. **非 Ephemeral 模式**：未通过 CLI 或环境变量做上述覆盖时，交互中切换模型、推理强度或权限会将结果合并保存至 `settings.json` 的 `defaults`（完整保留已配置的 `providers`）。
 4. **对 `~/.dsh` 的零污染边界**：`dst` 仅在 `$DSH_HOME/profiles/dsh-cli/package.json` 幂等准备一个最小运行 profile，运行时通过 `--patch` 传入权限为 `0600` 的临时补丁文件（退出即删除），绝不修改 `$DSH_HOME/cordis.patch.yml`、`$DSH_HOME/.credentials.yaml` 或其他已有的 DSH profile。
 
 ---

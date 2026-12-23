@@ -163,6 +163,10 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
       if (control === undefined) throw new ProtocolError('BRIDGE_NOT_READY', 'Control adapter is not initialized')
       return control.buildStatus(agent, session)
     },
+    listSkillsFor: async (agent, cwd) => {
+      if (control === undefined) return []
+      return control.listSkillsFor(agent, cwd)
+    },
     clearPending: (sessionId) => control?.clearPending(sessionId),
   })
   control = createControlAdapter(ctx, {
@@ -259,6 +263,10 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
         return await control.runWorktreeAction(params as BridgeMethodMap['worktree.action']['params']) as BridgeMethodMap[M]['result']
       case 'mcp.status':
         return await control.mcpStatus(params as BridgeMethodMap['mcp.status']['params']) as BridgeMethodMap[M]['result']
+      case 'credentials.describe':
+        return await control.describeCredentials(params as BridgeMethodMap['credentials.describe']['params']) as BridgeMethodMap[M]['result']
+      case 'credentials.set':
+        return await control.setCredential(params as BridgeMethodMap['credentials.set']['params']) as BridgeMethodMap[M]['result']
       default: {
         const unreachable: never = method
         throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)

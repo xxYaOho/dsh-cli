@@ -132,6 +132,9 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
     assert.equal(patchText.includes('"medium": "medium"'), false)
     assert.equal(patchText.includes('@deepseek-ai/dsh-experimental-auto-review'), true)
     assert.equal(patchText.includes('@deepseek-ai/dsh-experimental-worktree'), true)
+    assert.equal(patchText.includes('@deepseek-ai/dsh-mcp-manager/server'), true)
+    assert.equal(patchText.includes('"serverName": "demo"'), true)
+    assert.equal(patchText.includes('"id": "mcp-manager"'), false, 'must not overwrite global mcp-manager.servers')
     assert.equal(patchText.includes('/abs/dist/bridge/index.js'), true)
 
     // 3. --no-reasoning sets reasoningEfforts: false
@@ -155,10 +158,53 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
       socketPath: path.join(noReasonRunDir, 'b.sock'),
       bridgeModulePath: '/abs/dist/bridge/index.js',
       config: noReasonCfg,
-      mcpServers: {},
+      mcpServers: {
+        disabledSrv: {
+          transport: 'streamable-http',
+          url: 'http://127.0.0.1:9999/mcp',
+          enabled: false,
+        },
+      },
     })
     const noReasonText = fs.readFileSync(noReasonBuilt.patchPath, 'utf8')
     assert.equal(noReasonText.includes('"reasoningEfforts": false'), true)
+    assert.equal(noReasonText.includes('"serverName": "disabledSrv"'), true)
+    assert.equal(noReasonText.includes('"disabled": true'), true)
+    assert.equal(noReasonText.includes('"enabled": false'), false, 'server row must use row-level disabled, not config.enabled')
+
+    // 4. Persisted builtin + custom providers from settings.json are injected cleanly without credential isolation
+    const persistedDir = path.join(tmp, 'persisted-cfg')
+    fs.mkdirSync(persistedDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(persistedDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        providers: {
+          anthropic: { apiKeyEnv: 'ANTHROPIC_API_KEY' },
+          'custom-gw': {
+            displayName: 'Custom GW',
+            api: 'openai-completions',
+            baseURL: 'https://gw.example/v1',
+            apiKeyEnv: 'GW_TOKEN',
+            models: [{ id: 'gw-1', reasoningEfforts: ['off', 'high'] }],
+          },
+        },
+      }),
+    )
+    const persistedCfg = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: persistedDir }, homedir: tmp })
+    const persistedBuilt = buildRuntimePatch({
+      runDir: path.join(tmp, 'run-persisted'),
+      socketPath: path.join(tmp, 'run-persisted', 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: persistedCfg,
+      mcpServers: {},
+    })
+    assert.equal(persistedBuilt.ephemeralCredentialsPath, null)
+    const persistedText = fs.readFileSync(persistedBuilt.patchPath, 'utf8')
+    assert.equal(persistedText.includes('"provider": "anthropic"'), true)
+    assert.equal(persistedText.includes('"apiKeyEnv": "ANTHROPIC_API_KEY"'), true)
+    assert.equal(persistedText.includes('"provider": "custom-gw"'), true)
+    assert.equal(persistedText.includes('"baseURL": "https://gw.example/v1"'), true)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

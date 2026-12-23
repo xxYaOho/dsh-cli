@@ -60,8 +60,8 @@ dst
 
 更详细的配置与参考文档位于 [`documents/`](./documents/)：
 
-- [CLI 参数与自定义路由](./documents/cli-reference.md) — 命令行选项、环境变量优先级、自定义上游路由与凭据隔离
-- [项目级 MCP 配置](./documents/mcp.md) — `.dsh/mcp.json` / `.mcp.json` 自动发现、零明文凭据编译与进程组回收边界
+- [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dst setting`、`$DSH_HOME/config/dsh-cli/settings.json`、环境变量优先级、自定义提供商与凭据隔离
+- [项目与共享 MCP 配置](./documents/mcp.md) — DSH 原生 > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` 合并发现、零明文凭据编译与进程组回收边界
 - [终端交互参考](./documents/interactive.md) — 内置命令、DSH 预设模式（`/mode`）、`/plan`、技能与文件补全、自定义像素 Logo
 
 变更记录见 [CHANGELOG.md](./CHANGELOG.md)。

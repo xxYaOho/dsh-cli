@@ -1,11 +1,21 @@
 /**
  * Generates temporary 0600 JSON --patch overlay and optional 0600 ephemeral credentials file.
- * Zero plaintext secrets ever touch disk.
+ * - Zero plaintext secrets ever touch disk.
+ * - Injects MCP servers via `@deepseek-ai/dsh-mcp-manager/server` rows so DSH global/profile
+ *   `mcp-manager.servers` entries remain completely intact (DSH native > project/user files).
+ * - Injects persisted and CLI providers via `@deepseek-ai/dsh-llm-pi-ai/provider` rows so
+ *   DSH global/profile providers remain completely intact.
  */
 
 import fs from 'node:fs'
 import path from 'node:path'
-import type { LaunchConfig, McpServerSpec, PiAiThinkingLevel } from '../protocol/types.js'
+import type {
+  LaunchConfig,
+  McpServerSpec,
+  PiAiThinkingLevel,
+  SettingsModelEntry,
+  SettingsProviderConfig,
+} from '../protocol/types.js'
 
 export interface BuildRuntimePatchOptions {
   runDir: string
@@ -24,14 +34,100 @@ export interface BuiltRuntimePatch {
 }
 
 function buildReasoningEffortsMap(
-  levels: PiAiThinkingLevel[] | false,
-): Record<string, string> | false {
+  levels: PiAiThinkingLevel[] | Record<string, string | null> | false,
+): Record<string, string | undefined> | false {
   if (levels === false) return false
-  const map: Record<string, string> = {}
-  for (const level of levels) {
-    map[level] = level
+  if (Array.isArray(levels)) {
+    const map: Record<string, string | undefined> = {}
+    for (const level of levels) {
+      map[level] = level === 'off' ? undefined : level
+    }
+    return map
+  }
+  const map: Record<string, string | undefined> = {}
+  for (const [k, v] of Object.entries(levels)) {
+    map[k] = v === null ? undefined : v
   }
   return map
+}
+
+function sanitizeRowIdSegment(raw: string): string {
+  const cleaned = raw.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '')
+  return cleaned || 'entry'
+}
+
+function compileSettingsModel(
+  entry: string | SettingsModelEntry,
+  fallbackContextWindow?: number,
+  fallbackMaxTokens?: number,
+): Record<string, unknown> {
+  if (typeof entry === 'string') {
+    return {
+      id: entry,
+      name: entry,
+      ...(fallbackContextWindow !== undefined ? { contextWindow: fallbackContextWindow } : {}),
+      ...(fallbackMaxTokens !== undefined ? { maxTokens: fallbackMaxTokens } : {}),
+    }
+  }
+  const compiled: Record<string, unknown> = {
+    id: entry.id,
+    name: entry.name ?? entry.id,
+  }
+  if (entry.contextWindow !== undefined) compiled.contextWindow = entry.contextWindow
+  else if (fallbackContextWindow !== undefined) compiled.contextWindow = fallbackContextWindow
+  if (entry.maxTokens !== undefined) compiled.maxTokens = entry.maxTokens
+  else if (fallbackMaxTokens !== undefined) compiled.maxTokens = fallbackMaxTokens
+  if (entry.reasoningEfforts !== undefined) {
+    compiled.reasoningEfforts = buildReasoningEffortsMap(entry.reasoningEfforts)
+  }
+  if (entry.input !== undefined) compiled.input = entry.input
+  if (entry.compat !== undefined) compiled.compat = entry.compat
+  return compiled
+}
+
+function compilePersistedProviderRow(
+  providerId: string,
+  spec: SettingsProviderConfig,
+): Record<string, unknown> {
+  const rowConfig: Record<string, unknown> = {
+    provider: providerId,
+  }
+  if (spec.displayName !== undefined) rowConfig.displayName = spec.displayName
+  if (spec.apiKeyEnv !== undefined) rowConfig.apiKeyEnv = spec.apiKeyEnv
+  if (spec.api !== undefined) rowConfig.api = spec.api
+  if (spec.baseURL !== undefined) rowConfig.baseURL = spec.baseURL
+  if (spec.models !== undefined && spec.models.length > 0) {
+    rowConfig.models = spec.models.map((m) =>
+      compileSettingsModel(m, spec.defaultContextWindow, spec.defaultMaxTokens),
+    )
+  }
+  if (spec.defaultContextWindow !== undefined) rowConfig.defaultContextWindow = spec.defaultContextWindow
+  if (spec.defaultMaxTokens !== undefined) rowConfig.defaultMaxTokens = spec.defaultMaxTokens
+  if (spec.defaultInput !== undefined) rowConfig.defaultInput = spec.defaultInput
+  if (spec.reasoning !== undefined) rowConfig.reasoning = spec.reasoning
+  if (spec.compat !== undefined) rowConfig.compat = spec.compat
+
+  return {
+    id: `dsh-cli-provider-${sanitizeRowIdSegment(providerId)}`,
+    name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+    config: rowConfig,
+  }
+}
+
+function compileMcpServerRow(serverName: string, spec: McpServerSpec, idx: number): Record<string, unknown> {
+  const { enabled, ...entryWithoutEnabled } = spec
+  const row: Record<string, unknown> = {
+    id: `dsh-cli-mcp-${sanitizeRowIdSegment(serverName)}-${idx}`,
+    name: '@deepseek-ai/dsh-mcp-manager/server',
+    config: {
+      serverName,
+      ...entryWithoutEnabled,
+    },
+  }
+  if (enabled === false) {
+    row.disabled = true
+  }
+  return row
 }
 
 export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRuntimePatch {
@@ -82,6 +178,13 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     )
   }
 
+  // Persisted providers (user settings.json + project config), skipping any id overridden by CLI customRoute
+  const overriddenProviderId = config.customRoute?.provider
+  for (const [providerId, spec] of Object.entries(config.providers ?? {})) {
+    if (providerId === overriddenProviderId) continue
+    inserts.push(compilePersistedProviderRow(providerId, spec))
+  }
+
   if (config.customRoute) {
     const route = config.customRoute
     const reasoningEfforts = buildReasoningEffortsMap(route.reasoningEfforts)
@@ -93,7 +196,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
       reasoningEfforts,
     }))
     inserts.push({
-      id: `dsh-cli-provider-${route.provider}`,
+      id: `dsh-cli-provider-${sanitizeRowIdSegment(route.provider)}`,
       name: '@deepseek-ai/dsh-llm-pi-ai/provider',
       config: {
         provider: route.provider,
@@ -106,13 +209,12 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     })
   }
 
-  if (Object.keys(mcpServers).length > 0) {
-    patchDocument.push({
-      id: 'mcp-manager',
-      config: {
-        servers: mcpServers,
-      },
-    })
+  // MCP servers injected as individual @deepseek-ai/dsh-mcp-manager/server rows so DSH global/profile
+  // mcp-manager.config.servers entries remain untouched and take precedence on name collisions.
+  let mcpIdx = 0
+  for (const [serverName, spec] of Object.entries(mcpServers)) {
+    inserts.push(compileMcpServerRow(serverName, spec, mcpIdx))
+    mcpIdx += 1
   }
 
   inserts.push({

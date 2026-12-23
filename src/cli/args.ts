@@ -1,19 +1,38 @@
 /**
- * CLI argument parser, 5-level priority resolver, and ephemeral preference guard.
- * Priority: CLI args > DSH_CLI_* env > project config (.dsh-cli.json) > user prefs > DSH default.
+ * CLI argument parser, subcommand dispatcher (`dst setting [section]`),
+ * 5-level priority resolver, and ephemeral preference guard.
+ *
+ * Priority:
+ *   CLI args > DSH_CLI_* env > project config (.dsh/cli.json > .agents/dsh-cli.json > .dsh-cli.json)
+ *   > user settings ($DSH_HOME/config/dsh-cli/settings.json, fallback ~/.config/dsh-cli/prefs.json)
+ *   > DSH default.
  */
 
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
   type CustomRouteConfig,
   type LaunchConfig,
   type ModelSelectionOverride,
   type PiAiThinkingLevel,
+  type SettingSection,
+  type SettingsDefaults,
+  type SettingsProviderConfig,
 } from '../protocol/types.js'
+import {
+  SettingsStoreError,
+  loadProjectConfig,
+  loadUserSettings,
+  resolveAgentsHome,
+  resolveCliConfigDir,
+  resolveDshHome,
+  resolveLegacyPrefsPath,
+  saveUserDefaults,
+} from './settings-store.js'
 
 export class CliArgError extends Error {
   readonly code: string
@@ -25,15 +44,20 @@ export class CliArgError extends Error {
   }
 }
 
-export interface StoredUserPrefs {
-  provider?: string
-  model?: string
-  effort?: string
-  permission?: string
-}
+export type StoredUserPrefs = SettingsDefaults
 
 export const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const THINKING_LEVEL_SET = new Set<string>(PI_AI_THINKING_LEVELS)
+
+const SETTING_SECTION_ALIASES: Record<string, SettingSection> = {
+  provider: 'provider',
+  providers: 'provider',
+  default: 'default',
+  defaults: 'default',
+  mcp: 'mcp',
+  path: 'path',
+  paths: 'path',
+}
 
 export function readCliVersion(): string {
   const here = path.dirname(fileURLToPath(import.meta.url))
@@ -45,36 +69,83 @@ export function readCliVersion(): string {
   return pkg.version
 }
 
-export function formatHelpText(): string {
+export function formatHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
+  if (locale === 'zh') {
+    return [
+      `dst v${version} — 面向 DeepSeek Harness 的极简 Inline 终端客户端`,
+      '',
+      '用法:',
+      '  dst [options]                   启动交互会话',
+      '  dst setting [section] [options] 打开独立 Inline TUI 设置面板',
+      '',
+      '设置分区:',
+      '  provider                        管理模型提供商与 DSH 凭据 (~/.dsh/.credentials.yaml)',
+      '  default                         配置默认模型、推理强度、权限预设与模式',
+      '  mcp                             查看生效的 MCP 服务、来源层并重启',
+      '  path                            检查配置、MCP 与 DSH 路径优先级及命中状态',
+      '',
+      '选项:',
+      '  --provider <id>                 指定本次运行的 Provider ID（临时覆盖）',
+      '  -m, --model <id>                指定本次运行的模型 ID（临时覆盖）',
+      '  -e, --effort <level>            指定本次运行的推理强度（临时覆盖）',
+      '  --api-key-env <ENV_NAME>        自定义 pi-ai 路由读取密钥的环境变量名',
+      '  --base-url <url>                自定义 pi-ai 路由的基础 URL',
+      '  --api <protocol>                自定义路由 API 协议（默认: openai-completions）',
+      '  --models <csv>                  自定义路由额外可选模型 ID（逗号分隔）',
+      '  --reasoning-efforts <csv>       允许的 pi-ai 推理档位（off,minimal,low,medium,high,xhigh,max）',
+      '  --no-reasoning                  禁用自定义路由的推理能力',
+      '  --context-window <n>            自定义路由上下文窗口大小',
+      '  --max-tokens <n>                自定义路由最大输出 Token 数',
+      '  --env-credentials               强制使用进程环境变量凭据（忽略 ~/.dsh/.credentials.yaml）',
+      '  --permission <preset>           权限预设（read-only|workspace-write|auto|danger-full-access）',
+      '  --auto                          --permission auto 的简写',
+      '  -c, --continue                  继续最近一次历史会话（无历史则新建）',
+      '  -r, --resume <sessionId>        按会话 ID 恢复指定历史会话',
+      '  --worktree [name]               启动时新建或进入 Git worktree',
+      '  --cwd <dir>                     会话工作目录及项目配置/MCP 发现目录',
+      '  --dsh-bin <path>                dsh 可执行文件路径（默认: dsh）',
+      '  --startup-timeout-ms <n>        启动总超时毫秒数（默认: 25000）',
+      '  -v, --version                   显示版本号并退出',
+      '  -h, --help                      显示帮助信息并退出',
+    ].join('\n')
+  }
   return [
     `dst v${version} — Minimalist inline CLI for DeepSeek Harness`,
     '',
-    'Usage: dst [options]',
+    'Usage:',
+    '  dst [options]                   Start interactive session',
+    '  dst setting [section] [options] Open inline TUI settings manager',
+    '',
+    'Setting Sections:',
+    '  provider                        Manage providers & DSH credentials (~/.dsh/.credentials.yaml)',
+    '  default                         Configure default model, effort, permission & mode',
+    '  mcp                             Inspect active MCP servers, sources & restart',
+    '  path                            Inspect resolved config/MCP/DSH paths & precedence',
     '',
     'Options:',
-    '  --provider <id>               Provider id for this run (ephemeral)',
-    '  -m, --model <id>              Model id for this run (ephemeral)',
-    '  -e, --effort <level>          Reasoning effort for this run (ephemeral)',
-    '  --api-key-env <ENV_NAME>      Env var holding API key for custom pi-ai route',
-    '  --base-url <url>              Base URL for custom pi-ai route',
-    '  --api <protocol>              API protocol (default: openai-completions)',
-    '  --models <csv>                Extra model ids for custom pi-ai route',
-    '  --reasoning-efforts <csv>     Allowed pi-ai thinking levels (off,minimal,low,medium,high,xhigh,max)',
-    '  --no-reasoning                Disable reasoning for custom pi-ai route',
-    '  --context-window <n>          Context window size for custom pi-ai route',
-    '  --max-tokens <n>              Max output tokens for custom pi-ai route',
-    '  --env-credentials             Force process env credentials (ignore ~/.dsh/.credentials.yaml)',
-    '  --permission <preset>         Permission preset (read-only|workspace-write|auto|danger-full-access)',
-    '  --auto                        Shorthand for --permission auto',
-    '  -c, --continue                Continue most recent session (or start new if none)',
-    '  -r, --resume <sessionId>      Resume specific session by id',
-    '  --worktree [name]             Create or enter git worktree on startup',
-    '  --cwd <dir>                   Working directory for session & project MCP discovery',
-    '  --dsh-bin <path>              Path to dsh binary (default: dsh)',
-    '  --startup-timeout-ms <n>      Total startup timeout in ms (default: 25000)',
-    '  -v, --version                 Print version and exit',
-    '  -h, --help                    Print help and exit',
+    '  --provider <id>                 Provider id for this run (ephemeral)',
+    '  -m, --model <id>                Model id for this run (ephemeral)',
+    '  -e, --effort <level>            Reasoning effort for this run (ephemeral)',
+    '  --api-key-env <ENV_NAME>        Env var holding API key for custom pi-ai route',
+    '  --base-url <url>                Base URL for custom pi-ai route',
+    '  --api <protocol>                API protocol (default: openai-completions)',
+    '  --models <csv>                  Extra model ids for custom pi-ai route',
+    '  --reasoning-efforts <csv>       Allowed pi-ai thinking levels (off,minimal,low,medium,high,xhigh,max)',
+    '  --no-reasoning                  Disable reasoning for custom pi-ai route',
+    '  --context-window <n>            Context window size for custom pi-ai route',
+    '  --max-tokens <n>                Max output tokens for custom pi-ai route',
+    '  --env-credentials               Force process env credentials (ignore ~/.dsh/.credentials.yaml)',
+    '  --permission <preset>           Permission preset (read-only|workspace-write|auto|danger-full-access)',
+    '  --auto                          Shorthand for --permission auto',
+    '  -c, --continue                  Continue most recent session (or start new if none)',
+    '  -r, --resume <sessionId>        Resume specific session by id',
+    '  --worktree [name]               Create or enter git worktree on startup',
+    '  --cwd <dir>                     Working directory for session & project config/MCP discovery',
+    '  --dsh-bin <path>                Path to dsh binary (default: dsh)',
+    '  --startup-timeout-ms <n>        Total startup timeout in ms (default: 25000)',
+    '  -v, --version                   Print version and exit',
+    '  -h, --help                      Print help and exit',
   ].join('\n')
 }
 
@@ -114,66 +185,27 @@ function parseThinkingLevelsCsv(raw: string, sourceLabel: string): PiAiThinkingL
   return unique
 }
 
-function readJsonObjectIfExists(filePath: string): Record<string, unknown> {
-  if (!fs.existsSync(filePath)) return {}
-  let parsed: unknown
+function wrapSettingsError<T>(fn: () => T): T {
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    return fn()
   } catch (err) {
-    throw new CliArgError(
-      'INVALID_CONFIG',
-      `Invalid JSON in ${filePath}: ${(err as Error).message}`,
-    )
+    if (err instanceof SettingsStoreError) {
+      throw new CliArgError(err.code, err.message)
+    }
+    throw err
   }
-  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    throw new CliArgError('INVALID_CONFIG', `Config file ${filePath} must contain a JSON object`)
-  }
-  return parsed as Record<string, unknown>
 }
 
-function parseStoredPrefs(raw: Record<string, unknown>): StoredUserPrefs {
-  const prefs: StoredUserPrefs = {}
-  if (typeof raw.provider === 'string' && raw.provider.trim()) prefs.provider = raw.provider.trim()
-  if (typeof raw.model === 'string' && raw.model.trim()) prefs.model = raw.model.trim()
-  if (typeof raw.effort === 'string' && raw.effort.trim()) prefs.effort = raw.effort.trim()
-  if (typeof raw.permission === 'string' && raw.permission.trim()) prefs.permission = raw.permission.trim()
-  return prefs
-}
-
-export function loadUserPrefs(configDir: string): StoredUserPrefs {
-  const prefsPath = path.join(configDir, 'prefs.json')
-  return parseStoredPrefs(readJsonObjectIfExists(prefsPath))
+export function loadUserPrefs(configDir: string, options?: { legacyPrefsPath?: string }): StoredUserPrefs {
+  return wrapSettingsError(() => loadUserSettings(configDir, options).settings.defaults ?? {})
 }
 
 export function saveUserPrefs(
   configDir: string,
   patch: StoredUserPrefs,
-  options: { ephemeral: boolean },
+  options: { ephemeral: boolean; legacyPrefsPath?: string },
 ): boolean {
-  if (options.ephemeral) {
-    return false
-  }
-  fs.mkdirSync(configDir, { recursive: true, mode: 0o700 })
-  const prefsPath = path.join(configDir, 'prefs.json')
-  const existing = loadUserPrefs(configDir)
-  const merged: StoredUserPrefs = { ...existing, ...patch }
-  fs.writeFileSync(prefsPath, `${JSON.stringify(merged, null, 2)}\n`, { mode: 0o600 })
-  return true
-}
-
-function findNearestProjectConfig(resolvedCwd: string): StoredUserPrefs {
-  let cursor = resolvedCwd
-  while (true) {
-    const cfgPath = path.join(cursor, '.dsh-cli.json')
-    if (fs.existsSync(cfgPath)) {
-      return parseStoredPrefs(readJsonObjectIfExists(cfgPath))
-    }
-    if (fs.existsSync(path.join(cursor, '.git'))) break
-    const parent = path.dirname(cursor)
-    if (parent === cursor) break
-    cursor = parent
-  }
-  return {}
+  return wrapSettingsError(() => saveUserDefaults(configDir, patch, options))
 }
 
 export interface ParseArgsOptions {
@@ -189,6 +221,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
 
   let showHelp = false
   let showVersion = false
+  let settingCommand: { section: SettingSection } | undefined
   let cliProvider: string | undefined
   let cliModel: string | undefined
   let cliEffort: string | undefined
@@ -217,7 +250,27 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     return val
   }
 
-  for (let i = 0; i < argv.length; i += 1) {
+  let startIdx = 0
+  const firstArg = argv[0]
+  if (firstArg === 'setting' || firstArg === 'settings') {
+    startIdx = 1
+    let section: SettingSection = 'home'
+    const secondArg = argv[1]
+    if (secondArg !== undefined && !secondArg.startsWith('-')) {
+      const normalized = SETTING_SECTION_ALIASES[secondArg.toLowerCase()]
+      if (!normalized) {
+        throw new CliArgError(
+          'UNKNOWN_SETTING_SECTION',
+          `Unknown setting section "${secondArg}"; expected one of: provider, default, mcp, path`,
+        )
+      }
+      section = normalized
+      startIdx = 2
+    }
+    settingCommand = { section }
+  }
+
+  for (let i = startIdx; i < argv.length; i += 1) {
     const arg = argv[i]!
     if (arg === '-h' || arg === '--help') {
       showHelp = true
@@ -296,19 +349,31 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     }
   }
 
+  const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
+  const dshHome = resolveDshHome(env, home)
+  const agentsHome = resolveAgentsHome(env, home)
+  const { configDir, explicitOverride: explicitConfigDir } = resolveCliConfigDir(dshHome, env, home)
+  const legacyPrefsCandidate = explicitConfigDir ? undefined : resolveLegacyPrefsPath(home)
+  const settingsPath = path.join(configDir, 'settings.json')
+  const dshBin = cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+
   if (showHelp || showVersion) {
-    const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
     return {
       resolvedCwd,
-      dshBin: cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh',
-      dshHome: env.DSH_HOME?.trim() || path.join(home, '.dsh'),
-      configDir: env.DSH_CLI_CONFIG_DIR?.trim() || path.join(home, '.config', 'dsh-cli'),
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
       startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
       routeSource: 'dsh default',
       ephemeral: false,
       useEphemeralCredentials: false,
       selection: {},
+      providers: {},
+      providerSources: {},
       continueLatest: false,
+      ...(settingCommand ? { settingCommand } : {}),
       showHelp,
       showVersion,
     }
@@ -317,11 +382,6 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (continueLatest && resumeSessionId !== undefined) {
     throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine -c/--continue with -r/--resume')
   }
-
-  const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
-  const dshHome = env.DSH_HOME?.trim() || path.join(home, '.dsh')
-  const configDir = env.DSH_CLI_CONFIG_DIR?.trim() || path.join(home, '.config', 'dsh-cli')
-  const dshBin = cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
 
   const envStartupTimeout = env.DSH_CLI_STARTUP_TIMEOUT_MS?.trim()
   const startupTimeoutMs =
@@ -339,15 +399,32 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   const envPermission = env.DSH_CLI_PERMISSION?.trim() || undefined
   const envForceCredentials = parseBoolEnv(env.DSH_CLI_ENV_CREDENTIALS)
 
-  const projectPrefs = findNearestProjectConfig(resolvedCwd)
-  const userPrefs = loadUserPrefs(configDir)
+  const loadedProject = wrapSettingsError(() => loadProjectConfig(resolvedCwd))
+  const loadedUser = wrapSettingsError(() =>
+    loadUserSettings(configDir, { legacyPrefsPath: legacyPrefsCandidate }),
+  )
 
-  // Priority: CLI > DSH_CLI_* env > project config > user prefs > DSH default (undefined here)
+  const projectPrefs = loadedProject.settings.defaults ?? {}
+  const userPrefs = loadedUser.settings.defaults ?? {}
+
+  const providers: Record<string, SettingsProviderConfig> = {}
+  const providerSources: Record<string, 'user' | 'project'> = {}
+  for (const [id, spec] of Object.entries(loadedUser.settings.providers ?? {})) {
+    providers[id] = spec
+    providerSources[id] = 'user'
+  }
+  for (const [id, spec] of Object.entries(loadedProject.settings.providers ?? {})) {
+    providers[id] = spec
+    providerSources[id] = 'project'
+  }
+
+  // Priority: CLI > DSH_CLI_* env > project config > user settings > DSH default (undefined here)
   const provider = cliProvider ?? envProvider ?? projectPrefs.provider ?? userPrefs.provider
   const model = cliModel ?? envModel ?? projectPrefs.model ?? userPrefs.model
   const explicitEffort = cliEffort ?? envEffort
   const inheritedEffort = projectPrefs.effort ?? userPrefs.effort
   const permission = cliPermission ?? envPermission ?? projectPrefs.permission ?? userPrefs.permission
+  const mode = projectPrefs.mode ?? userPrefs.mode
 
   const apiKeyEnv = cliApiKeyEnv ?? envApiKeyEnv
   const baseURL = cliBaseUrl ?? envBaseUrl
@@ -421,7 +498,6 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         const typedEffort = explicitEffort as PiAiThinkingLevel
         if (!defaults.includes(typedEffort)) defaults.push(typedEffort)
       } else if (effort !== undefined && !THINKING_LEVEL_SET.has(effort)) {
-        // Stale non-pi-ai effort from saved prefs must not crash a custom pi-ai route
         effort = undefined
       } else if (effort !== undefined && !defaults.includes(effort as PiAiThinkingLevel)) {
         defaults.push(effort as PiAiThinkingLevel)
@@ -470,6 +546,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       envForceCredentials,
   )
   const ephemeral = hasCliOverride || hasEnvOverride
+  // Persisted settings.json providers intentionally share ~/.dsh/.credentials.yaml;
+  // only CLI/env custom routes or explicit --env-credentials isolate credentials to process.env.
   const useEphemeralCredentials = Boolean(customRoute || cliEnvCredentials || envForceCredentials)
 
   let routeSource = 'dsh default'
@@ -478,9 +556,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   } else if (hasEnvOverride) {
     routeSource = customRoute ? `env custom (${customRoute.provider})` : 'env override'
   } else if (projectPrefs.provider || projectPrefs.model || projectPrefs.effort) {
-    routeSource = 'project .dsh-cli.json'
+    routeSource = `project ${loadedProject.label ?? '.dsh/cli.json'}`
   } else if (userPrefs.provider || userPrefs.model || userPrefs.effort) {
-    routeSource = 'user prefs'
+    routeSource = loadedUser.legacyFallbackPath ? 'user prefs (legacy)' : 'user settings'
   }
 
   const selection: ModelSelectionOverride = {}
@@ -492,17 +570,25 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     resolvedCwd,
     dshBin,
     dshHome,
+    agentsHome,
     configDir,
+    settingsPath,
+    ...(loadedUser.legacyFallbackPath ? { legacyPrefsPath: loadedUser.legacyFallbackPath } : {}),
+    ...(loadedProject.sourcePath ? { projectConfigPath: loadedProject.sourcePath } : {}),
     startupTimeoutMs,
     routeSource,
     ephemeral,
     useEphemeralCredentials,
     selection,
+    providers,
+    providerSources,
     customRoute,
     permission,
+    ...(mode !== undefined ? { mode } : {}),
     continueLatest,
     resumeSessionId,
     worktreeName,
+    ...(settingCommand ? { settingCommand } : {}),
     showHelp,
     showVersion,
   }

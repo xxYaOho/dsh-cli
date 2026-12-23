@@ -20,17 +20,30 @@ test('translateEnvTemplates converts ${VAR} and $VAR into ${credential:VAR} with
   assert.equal(translateEnvTemplates('${credential:ALREADY_DONE}'), '${credential:ALREADY_DONE}')
 })
 
-test('compileProjectMcp prefers .dsh/mcp.json over .mcp.json, resolves projectRoot across --cwd subdirs, and compiles stdio/HTTP', () => {
+test('compileProjectMcp merges .dsh/mcp.json > .agents/mcp*.json > .mcp.json > ~/.agents/mcp*.json by server name', () => {
   const tmp = makeTempDir('dsh-mcp-')
   const repo = path.join(tmp, 'my-repo')
   const nested = path.join(repo, 'apps', 'web')
+  const fakeAgentsHome = path.join(tmp, 'user-agents')
   fs.mkdirSync(path.join(repo, '.git'), { recursive: true })
   fs.mkdirSync(nested, { recursive: true })
+  fs.mkdirSync(fakeAgentsHome, { recursive: true })
 
   try {
     assert.equal(findProjectRoot(nested), repo)
 
-    // .mcp.json alone
+    // Lowest layer: ~/.agents/mcp_config.json
+    fs.writeFileSync(
+      path.join(fakeAgentsHome, 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          sharedUser: { url: 'http://localhost:9001/mcp' },
+          sketch: { url: 'http://localhost:9999/old-user' },
+        },
+      }),
+    )
+
+    // .mcp.json
     fs.writeFileSync(
       path.join(repo, '.mcp.json'),
       JSON.stringify({
@@ -45,11 +58,12 @@ test('compileProjectMcp prefers .dsh/mcp.json over .mcp.json, resolves projectRo
             url: 'https://mcp.example.com',
             headers: { Authorization: 'Bearer $HTTP_TOKEN' },
           },
+          sketch: { url: 'http://localhost:31126/from-dot-mcp' },
         },
       }),
     )
 
-    const compiled1 = compileProjectMcp(nested)
+    const compiled1 = compileProjectMcp(nested, { agentsHome: fakeAgentsHome })
     assert.equal(compiled1.projectRoot, repo)
     assert.equal(compiled1.sourceFile, path.join(repo, '.mcp.json'))
     const stdio = compiled1.servers.localStdio
@@ -62,12 +76,39 @@ test('compileProjectMcp prefers .dsh/mcp.json over .mcp.json, resolves projectRo
     assert.ok(http && http.transport === 'streamable-http')
     assert.equal(http.headers?.Authorization, 'Bearer ${credential:HTTP_TOKEN}')
 
-    // .dsh/mcp.json takes priority over .mcp.json
+    // User ~/.agents server is merged in; project .mcp.json wins on duplicate "sketch"
+    assert.equal(compiled1.servers.sharedUser?.transport, 'streamable-http')
+    assert.equal(compiled1.serverSources.sharedUser?.layer, 'user-agents')
+    assert.equal(compiled1.serverSources.sketch?.layer, 'project-root')
+    if (compiled1.servers.sketch?.transport === 'streamable-http') {
+      assert.equal(compiled1.servers.sketch.url, 'http://localhost:31126/from-dot-mcp')
+    }
+
+    // .agents/mcp_config.json wins over .mcp.json on "sketch" while preserving non-conflicting servers
+    fs.mkdirSync(path.join(repo, '.agents'), { recursive: true })
+    fs.writeFileSync(
+      path.join(repo, '.agents', 'mcp_config.json'),
+      JSON.stringify({
+        mcpServers: {
+          sketch: { url: 'http://localhost:31126/from-agents' },
+          agentsOnly: { command: 'node', args: ['agents.mjs'] },
+        },
+      }),
+    )
+    const compiled2 = compileProjectMcp(nested, { agentsHome: fakeAgentsHome })
+    assert.equal(compiled2.sourceFile, path.join(repo, '.agents', 'mcp_config.json'))
+    assert.equal(compiled2.serverSources.sketch?.layer, 'project-agents')
+    assert.equal(compiled2.serverSources.agentsOnly?.layer, 'project-agents')
+    assert.equal(compiled2.serverSources.localStdio?.layer, 'project-root')
+    assert.equal(compiled2.serverSources.sharedUser?.layer, 'user-agents')
+
+    // .dsh/mcp.json takes highest priority over .agents and .mcp.json on conflicts, still keeping non-conflicting servers
     fs.mkdirSync(path.join(repo, '.dsh'), { recursive: true })
     fs.writeFileSync(
       path.join(repo, '.dsh', 'mcp.json'),
       JSON.stringify({
         mcpServers: {
+          sketch: { url: 'http://localhost:31126/from-dsh' },
           overrideOnly: {
             command: 'node',
             args: ['override.mjs'],
@@ -76,12 +117,18 @@ test('compileProjectMcp prefers .dsh/mcp.json over .mcp.json, resolves projectRo
         },
       }),
     )
-    const compiled2 = compileProjectMcp(nested)
-    assert.equal(compiled2.sourceFile, path.join(repo, '.dsh', 'mcp.json'))
-    assert.deepEqual(Object.keys(compiled2.servers), ['overrideOnly'])
-    assert.equal(compiled2.servers.overrideOnly?.transport, 'stdio')
-    if (compiled2.servers.overrideOnly?.transport === 'stdio') {
-      assert.equal(compiled2.servers.overrideOnly.cwd, nested)
+    const compiled3 = compileProjectMcp(nested, { agentsHome: fakeAgentsHome })
+    assert.equal(compiled3.sourceFile, path.join(repo, '.dsh', 'mcp.json'))
+    assert.equal(compiled3.serverSources.sketch?.layer, 'project-dsh')
+    if (compiled3.servers.sketch?.transport === 'streamable-http') {
+      assert.equal(compiled3.servers.sketch.url, 'http://localhost:31126/from-dsh')
+    }
+    assert.ok(compiled3.servers.overrideOnly)
+    assert.ok(compiled3.servers.agentsOnly)
+    assert.ok(compiled3.servers.localStdio)
+    assert.ok(compiled3.servers.sharedUser)
+    if (compiled3.servers.overrideOnly?.transport === 'stdio') {
+      assert.equal(compiled3.servers.overrideOnly.cwd, nested)
     }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -90,10 +137,11 @@ test('compileProjectMcp prefers .dsh/mcp.json over .mcp.json, resolves projectRo
 
 test('compileProjectMcp fails loudly on malformed JSON or missing transport', () => {
   const tmp = makeTempDir('dsh-mcp-err-')
+  const emptyAgents = path.join(tmp, 'empty-agents')
   try {
     fs.writeFileSync(path.join(tmp, '.mcp.json'), '{not-valid-json')
     assert.throws(
-      () => compileProjectMcp(tmp),
+      () => compileProjectMcp(tmp, { agentsHome: emptyAgents }),
       (err: unknown) => err instanceof McpCompileError && err.code === 'INVALID_MCP_JSON',
     )
 
@@ -102,7 +150,7 @@ test('compileProjectMcp fails loudly on malformed JSON or missing transport', ()
       JSON.stringify({ mcpServers: { broken: { env: { A: '1' } } } }),
     )
     assert.throws(
-      () => compileProjectMcp(tmp),
+      () => compileProjectMcp(tmp, { agentsHome: emptyAgents }),
       (err: unknown) => err instanceof McpCompileError && err.code === 'MISSING_TRANSPORT',
     )
   } finally {

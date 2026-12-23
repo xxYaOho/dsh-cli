@@ -16,6 +16,90 @@ export const PI_AI_THINKING_LEVELS = [
 
 export type PiAiThinkingLevel = (typeof PI_AI_THINKING_LEVELS)[number]
 
+export const PI_AI_PROTOCOLS = [
+  'openai-completions',
+  'openai-responses',
+  'anthropic-messages',
+  'google-generative-ai',
+] as const
+
+export type PiAiProtocol = (typeof PI_AI_PROTOCOLS)[number]
+
+export type ModelInputModality = 'text' | 'image'
+
+export interface SettingsModelEntry {
+  id: string
+  name?: string
+  contextWindow?: number
+  maxTokens?: number
+  reasoningEfforts?: PiAiThinkingLevel[] | Record<string, string | null> | false
+  input?: ModelInputModality[]
+  compat?: Record<string, unknown>
+}
+
+export interface SettingsProviderConfig {
+  displayName?: string
+  apiKeyEnv?: string
+  api?: PiAiProtocol | string
+  baseURL?: string
+  models?: Array<string | SettingsModelEntry>
+  defaultContextWindow?: number
+  defaultMaxTokens?: number
+  defaultInput?: ModelInputModality[]
+  reasoning?: string
+  compat?: Record<string, unknown>
+}
+
+export interface SettingsDefaults {
+  provider?: string
+  model?: string
+  effort?: string
+  permission?: string
+  mode?: string
+}
+
+export interface DshCliSettings {
+  version?: 1
+  defaults?: SettingsDefaults
+  providers?: Record<string, SettingsProviderConfig>
+}
+
+export type SettingSection = 'home' | 'provider' | 'default' | 'mcp' | 'path'
+
+export type McpConfigLayer = 'project-dsh' | 'project-agents' | 'project-root' | 'user-agents'
+
+export interface CompiledMcpSourceInfo {
+  layer: McpConfigLayer
+  filePath: string
+  serverNames: string[]
+}
+
+export interface CredentialDescribeItem {
+  ref: string
+  configured: boolean
+  source?: string
+  writable: boolean
+  masked?: string
+}
+
+export interface CredentialsDescribeParams {
+  refs: string[]
+}
+
+export interface CredentialsDescribeResult {
+  items: Record<string, CredentialDescribeItem>
+}
+
+export interface CredentialsSetParams {
+  ref: string
+  /** Non-empty secret string to store, or null to unset from ~/.dsh/.credentials.yaml */
+  value: string | null
+}
+
+export interface CredentialsSetResult {
+  info: CredentialDescribeItem
+}
+
 export const APPROVAL_OUTCOMES = [
   'allowed-once',
   'rejected',
@@ -172,6 +256,7 @@ export interface SessionCreateParams {
 export interface SessionCreateResult {
   sessionId: string
   status: StatusSnapshot
+  skills?: SkillCatalogEntry[]
 }
 
 export interface SessionListItem {
@@ -213,6 +298,7 @@ export interface SessionResumeParams {
 export interface SessionResumeResult {
   sessionId: string
   status: StatusSnapshot
+  skills?: SkillCatalogEntry[]
   history: {
     totalTurns: number
     omittedTurns: number
@@ -337,6 +423,7 @@ export interface WorktreeActionResult {
   branch?: string
   repositoryRoot?: string
   status: StatusSnapshot
+  skills?: SkillCatalogEntry[]
 }
 
 export interface McpStatusParams {
@@ -365,6 +452,8 @@ export interface BridgeMethodMap {
   'worktree.list': { params: WorktreeListParams; result: WorktreeListResult }
   'worktree.action': { params: WorktreeActionParams; result: WorktreeActionResult }
   'mcp.status': { params: McpStatusParams; result: McpStatusResult }
+  'credentials.describe': { params: CredentialsDescribeParams; result: CredentialsDescribeResult }
+  'credentials.set': { params: CredentialsSetParams; result: CredentialsSetResult }
 }
 
 export type BridgeMethod = keyof BridgeMethodMap
@@ -387,6 +476,8 @@ export const BRIDGE_METHODS = [
   'worktree.list',
   'worktree.action',
   'mcp.status',
+  'credentials.describe',
+  'credentials.set',
 ] as const satisfies readonly BridgeMethod[]
 
 export type BridgeEvent =
@@ -463,6 +554,8 @@ export interface ClientEngine {
   listWorktrees(params: WorktreeListParams): Promise<WorktreeListResult>
   runWorktreeAction(params: WorktreeActionParams): Promise<WorktreeActionResult>
   getMcpStatus(params?: McpStatusParams): Promise<McpStatusResult>
+  describeCredentials(params: CredentialsDescribeParams): Promise<CredentialsDescribeResult>
+  setCredential(params: CredentialsSetParams): Promise<CredentialsSetResult>
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void
   onDisconnect(listener: (info: DisconnectInfo) => void): () => void
   close(): void
@@ -509,17 +602,25 @@ export interface LaunchConfig {
   resolvedCwd: string
   dshBin: string
   dshHome: string
+  agentsHome: string
   configDir: string
+  settingsPath: string
+  legacyPrefsPath?: string
+  projectConfigPath?: string
   startupTimeoutMs: number
   routeSource: string
   ephemeral: boolean
   useEphemeralCredentials: boolean
   selection: ModelSelectionOverride
+  providers: Record<string, SettingsProviderConfig>
+  providerSources: Record<string, 'user' | 'project'>
   customRoute?: CustomRouteConfig
   permission?: string
+  mode?: string
   continueLatest: boolean
   resumeSessionId?: string
   worktreeName?: string | true
+  settingCommand?: { section: SettingSection }
   showHelp: boolean
   showVersion: boolean
 }

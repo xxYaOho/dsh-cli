@@ -1,4 +1,5 @@
 import path from 'node:path'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 
 export const BUILTINS = [
   'models',
@@ -18,7 +19,23 @@ export const BUILTINS = [
 
 export type BuiltinName = (typeof BUILTINS)[number]
 
-export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = {
+export const BUILTIN_DESCRIPTIONS_EN: Record<BuiltinName, string> = {
+  models: 'Select model',
+  effort: 'Switch reasoning effort',
+  mode: 'Switch agent preset (standard/chat/ptc/minimal; starts new session)',
+  worktree: 'Manage git worktrees',
+  permission: 'Switch permission preset',
+  new: 'Start a new session (keep scrollback)',
+  clear: 'Start a new session and clear screen',
+  resume: 'Resume a previous session',
+  compact: 'Compact conversation context',
+  status: 'Show session status details',
+  context: 'Show context details (alias of /status)',
+  mcp: 'Show or restart MCP servers',
+  plan: 'Toggle plan mode',
+}
+
+export const BUILTIN_DESCRIPTIONS_ZH: Record<BuiltinName, string> = {
   models: '选择模型',
   effort: '切换推理强度',
   mode: '切换预设模式（standard/chat/ptc/minimal，将创建新会话）',
@@ -33,6 +50,12 @@ export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = {
   mcp: 'MCP 连接状态',
   plan: '切换 Plan 规划模式',
 }
+
+export function getBuiltinDescriptions(locale: UiLocale = detectTerminalLocale()): Record<BuiltinName, string> {
+  return locale === 'zh' ? BUILTIN_DESCRIPTIONS_ZH : BUILTIN_DESCRIPTIONS_EN
+}
+
+export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = BUILTIN_DESCRIPTIONS_EN
 
 export type ParsedUserInput =
   | { kind: 'command'; name: BuiltinName; args: string }

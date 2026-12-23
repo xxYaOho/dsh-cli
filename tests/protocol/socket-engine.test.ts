@@ -25,7 +25,7 @@ const sampleStatus: StatusSnapshot = {
   branch: 'main',
 }
 
-test('createSocketClientEngine covers all 17 Bridge RPC methods and event dispatch over Unix Socket', async () => {
+test('createSocketClientEngine covers all 19 Bridge RPC methods and event dispatch over Unix Socket', async () => {
   const runDir = createPrivateSocketPath('dsh-eng-')
   const server = new NdjsonSocketServer(runDir.socketPath)
   const calledMethods: BridgeMethod[] = []
@@ -79,6 +79,16 @@ test('createSocketClientEngine covers all 17 Bridge RPC methods and event dispat
         return { path: '/tmp/proj/.agents/worktrees/feat', branch: 'feat', status: sampleStatus } as never
       case 'mcp.status':
         return { servers: [{ name: 'demo', status: 'connected', toolCount: 2 }] } as never
+      case 'credentials.describe':
+        return {
+          items: {
+            DEEPSEEK_API_KEY: { ref: 'DEEPSEEK_API_KEY', configured: true, source: 'file', writable: true, masked: 'sk-12…89' },
+          },
+        } as never
+      case 'credentials.set':
+        return {
+          info: { ref: 'DEEPSEEK_API_KEY', configured: true, source: 'file', writable: true, masked: 'sk-12…89' },
+        } as never
       default: {
         const exhaustive: never = method
         throw new Error(`Unexpected method: ${String(exhaustive)}`)
@@ -117,6 +127,8 @@ test('createSocketClientEngine covers all 17 Bridge RPC methods and event dispat
     assert.equal((await engine.listWorktrees({ sessionId: 's1' })).isGitRepo, true)
     assert.equal((await engine.runWorktreeAction({ sessionId: 's1', action: 'create', name: 'feat' })).branch, 'feat')
     assert.equal((await engine.getMcpStatus()).servers[0]?.status, 'connected')
+    assert.equal((await engine.describeCredentials({ refs: ['DEEPSEEK_API_KEY'] })).items.DEEPSEEK_API_KEY?.configured, true)
+    assert.equal((await engine.setCredential({ ref: 'DEEPSEEK_API_KEY', value: 'sk-1234567890' })).info.source, 'file')
     assert.equal((await engine.shutdown()).ok, true)
 
     assert.deepEqual([...calledMethods].sort(), [...BRIDGE_METHODS].sort())

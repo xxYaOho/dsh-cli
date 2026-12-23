@@ -15,6 +15,9 @@ import {
   type ConfigSetModelParams,
   type ConfigSetPermissionParams,
   type ConfigSetPlanModeParams,
+  type CredentialDescribeItem,
+  type CredentialsDescribeParams,
+  type CredentialsSetParams,
   type DisconnectInfo,
   type FileDiff,
   type HistoryTurn,
@@ -117,6 +120,7 @@ export class MockEngine implements ClientEngine {
   private turnDriver: MockTurnDriver
   private readonly initSnapshot: RuntimeInitResult
   private readonly baseStatus: StatusSnapshot
+  private readonly storedCredentials = new Map<string, string>()
   private closed = false
 
   readonly sentTurns: TurnSendParams[] = []
@@ -531,6 +535,36 @@ export class MockEngine implements ClientEngine {
       }
     }
     return { servers: structuredClone(this.initSnapshot.mcpServers) }
+  }
+
+  async describeCredentials(params: CredentialsDescribeParams) {
+    this.assertOpen()
+    const items: Record<string, CredentialDescribeItem> = {}
+    for (const ref of params.refs) {
+      const val = this.storedCredentials.get(ref)
+      if (val !== undefined) {
+        const masked = val.length > 9 ? `${val.slice(0, 5)}…${val.slice(-4)}` : '••••••••'
+        items[ref] = { ref, configured: true, source: 'file', writable: true, masked }
+      } else {
+        items[ref] = { ref, configured: false, writable: true }
+      }
+    }
+    return { items }
+  }
+
+  async setCredential(params: CredentialsSetParams) {
+    this.assertOpen()
+    if (params.value === null) {
+      this.storedCredentials.delete(params.ref)
+    } else {
+      const trimmed = params.value.trim()
+      if (!trimmed) {
+        throw new ProtocolError('INVALID_CREDENTIAL_VALUE', 'Credential value must be non-empty')
+      }
+      this.storedCredentials.set(params.ref, trimmed)
+    }
+    const res = await this.describeCredentials({ refs: [params.ref] })
+    return { info: res.items[params.ref]! }
   }
 
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void {

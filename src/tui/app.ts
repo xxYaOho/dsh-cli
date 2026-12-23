@@ -7,6 +7,7 @@ import {
   type OverlayBounds,
   type Terminal,
 } from '@earendil-works/pi-tui'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   ProtocolError,
   type AgentModeEntry,
@@ -19,6 +20,7 @@ import {
   type RuntimeInitResult,
   type SessionCreateResult,
   type SessionResumeResult,
+  type SkillCatalogEntry,
   type StatusSnapshot,
 } from '../protocol/types.js'
 import { BannerHeader } from './banner.js'
@@ -56,6 +58,7 @@ export interface SavePrefsPayload {
 export interface DshTuiAppOptions {
   version: string
   terminal?: Terminal
+  locale?: UiLocale
   ephemeral?: boolean
   onSavePrefs?: (prefs: SavePrefsPayload) => Promise<void> | void
   onRequestExit?: () => Promise<void> | void
@@ -86,6 +89,7 @@ export class DshTuiApp {
 
   private currentSessionId: string
   private currentStatus: StatusSnapshot
+  private skillsCatalog: SkillCatalogEntry[]
   private mcpServers: McpServerStatus[]
   private runningState = false
   private cancellingState = false
@@ -123,6 +127,7 @@ export class DshTuiApp {
     this.options = options
     this.currentSessionId = initialSession.sessionId
     this.currentStatus = { ...initialSession.status }
+    this.skillsCatalog = (initialSession.skills ?? initResult.skills).map((s) => ({ ...s }))
     this.mcpServers = initResult.mcpServers.map((s) => ({ ...s }))
 
     const terminal = options.terminal ?? new ProcessTerminal()
@@ -150,7 +155,8 @@ export class DshTuiApp {
     this.cardSlot = new InlineCardSlot(this.tui, this.editor)
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
-      skills: initResult.skills,
+      skills: this.skillsCatalog,
+      locale: options.locale ?? detectTerminalLocale(),
       ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     })
     this.editor.setAutocompleteProvider(this.autocompleteProvider)
@@ -553,7 +559,7 @@ export class DshTuiApp {
 
   private async handleSubmittedInput(raw: string): Promise<void> {
     if (this.disposed) return
-    const knownSkills = this.initResult.skills.map((s) => s.name)
+    const knownSkills = this.skillsCatalog.map((s) => s.name)
     const parsed = parseUserInput(raw, knownSkills, this.currentStatus.cwd)
 
     if (parsed.kind === 'command') {
@@ -607,6 +613,7 @@ export class DshTuiApp {
   }
 
   private async runBuiltinCommand(name: BuiltinName, args: string): Promise<void> {
+    const locale = this.options.locale ?? detectTerminalLocale()
     switch (name) {
       case 'models': {
         if (args) {
@@ -620,11 +627,12 @@ export class DshTuiApp {
           this.currentStatus,
           (choice) => {
             this.activeOverlay = null
-            void this.applyModelChoice(choice.provider, choice.model)
+            void this.applyModelChoice(choice.provider, choice.model, choice.effort)
           },
           () => {
             this.activeOverlay = null
           },
+          locale,
         )
         this.scheduleRender()
         return
@@ -646,6 +654,7 @@ export class DshTuiApp {
           () => {
             this.activeOverlay = null
           },
+          locale,
         )
         this.activeOverlay = effortCtrl
         this.scheduleRender()
@@ -667,6 +676,7 @@ export class DshTuiApp {
           () => {
             this.activeOverlay = null
           },
+          locale,
         )
         this.scheduleRender()
         return
@@ -687,6 +697,7 @@ export class DshTuiApp {
           () => {
             this.activeOverlay = null
           },
+          locale,
         )
         this.scheduleRender()
         return
@@ -704,6 +715,7 @@ export class DshTuiApp {
             () => {
               this.activeOverlay = null
             },
+            locale,
           )
           this.scheduleRender()
         } catch (err) {
@@ -728,6 +740,7 @@ export class DshTuiApp {
             () => {
               this.activeOverlay = null
             },
+            locale,
           )
           this.scheduleRender()
         } catch (err) {
@@ -787,11 +800,19 @@ export class DshTuiApp {
     )
   }
 
-  private async applyModelChoice(provider: string, model: string): Promise<void> {
+  private async applyModelChoice(provider: string, model: string, effort?: string): Promise<void> {
     try {
       const res = await this.engine.setModel({ sessionId: this.currentSessionId, provider, model })
       this.currentStatus = { ...res.status }
       this.lastModelEfforts = { provider, model, efforts: res.efforts }
+      if (
+        effort !== undefined &&
+        effort !== this.currentStatus.effort &&
+        res.efforts.some((e) => e.id === effort)
+      ) {
+        const effRes = await this.engine.setEffort({ sessionId: this.currentSessionId, effort })
+        this.currentStatus = { ...effRes.status }
+      }
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
       this.maybeSavePrefs({ provider: this.currentStatus.provider, model: this.currentStatus.model, effort: this.currentStatus.effort })
@@ -829,6 +850,16 @@ export class DshTuiApp {
     void Promise.resolve(this.options.onSavePrefs(prefs)).catch(() => {})
   }
 
+  get skills(): readonly SkillCatalogEntry[] {
+    return this.skillsCatalog
+  }
+
+  private syncSkills(skills?: SkillCatalogEntry[]): void {
+    if (skills === undefined) return
+    this.skillsCatalog = skills.map((s) => ({ ...s }))
+    this.autocompleteProvider.setSkills(this.skillsCatalog)
+  }
+
   private async runWorktree(action: 'enter' | 'create' | 'exit', wtName?: string): Promise<void> {
     try {
       const params =
@@ -840,6 +871,7 @@ export class DshTuiApp {
       const res = await this.engine.runWorktreeAction(params)
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
+      this.syncSkills(res.skills)
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
     } catch (err) {
@@ -905,6 +937,7 @@ export class DshTuiApp {
       this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
+      this.syncSkills(res.skills)
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.editor.setText('')
@@ -969,6 +1002,7 @@ export class DshTuiApp {
       this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
+      this.syncSkills(res.skills)
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.editor.setText('')
@@ -1011,6 +1045,7 @@ export class DshTuiApp {
       this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
+      this.syncSkills(res.skills)
       this.statusBar.setStatus(this.currentStatus)
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)

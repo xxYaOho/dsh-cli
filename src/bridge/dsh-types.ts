@@ -161,10 +161,14 @@ export interface DshLlm {
 export interface DshSkillSummary {
   readonly name: string
   readonly description?: string
+  readonly invocation?: {
+    readonly modelInvocable?: boolean
+    readonly userInvocable?: boolean
+  }
 }
 
 export interface DshSkills {
-  list(options?: { readonly cwd?: string }): Promise<readonly DshSkillSummary[]>
+  list(options?: { readonly cwd?: string; readonly scope?: unknown }): Promise<readonly DshSkillSummary[]>
 }
 
 export interface DshPermissionOption {
@@ -259,8 +263,18 @@ export interface DshLoader {
   await(): Promise<void>
 }
 
+export interface DshCredentialInfo {
+  readonly configured: boolean
+  readonly source?: string
+  readonly writable: boolean
+  readonly masked?: string
+}
+
 export interface DshCredentials {
   readonly ready?: boolean
+  describe?(ref: string): Promise<DshCredentialInfo>
+  set?(ref: string, value: string): Promise<void>
+  unset?(ref: string): Promise<void>
 }
 
 export interface DshSessionProjections {

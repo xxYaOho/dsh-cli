@@ -60,8 +60,8 @@ dst
 
 Detailed guides and references live in [`documents/`](./documents/) (in Chinese):
 
-- [CLI Reference & Custom Routing](./documents/cli-reference.md) — flags, environment variable precedence, custom providers, and credential isolation
-- [Project-Level MCP](./documents/mcp.md) — `.dsh/mcp.json` / `.mcp.json` discovery, zero-plaintext credential templates, and process-group cleanup
+- [CLI Reference, Settings & Providers](./documents/cli-reference.md) — `dst setting`, `$DSH_HOME/config/dsh-cli/settings.json`, precedence, custom providers, and credential isolation
+- [Project & Shared MCP](./documents/mcp.md) — DSH native > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` merged discovery, zero-plaintext credential templates, and process-group cleanup
 - [Interactive Reference](./documents/interactive.md) — slash commands, DSH agent presets (`/mode`), `/plan`, inline skills/files, and header logo customization
 
 Release notes are tracked in [CHANGELOG.md](./CHANGELOG.md).

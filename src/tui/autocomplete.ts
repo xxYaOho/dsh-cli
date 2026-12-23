@@ -12,7 +12,8 @@ import {
   type EditorTheme,
   type TUI,
 } from '@earendil-works/pi-tui'
-import { BUILTINS, BUILTIN_DESCRIPTIONS } from './input-parser.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
 
 // Type-only guard: SkillCatalogEntry lives in protocol/types, not pi-tui.
 export interface SkillSuggestionSource {
@@ -23,6 +24,7 @@ export interface SkillSuggestionSource {
 export interface DshAutocompleteProviderOptions {
   cwd: string
   skills: Iterable<string | SkillSuggestionSource>
+  locale?: UiLocale
   maxFiles?: number
   maxSuggestions?: number
   cacheTtlMs?: number
@@ -35,10 +37,24 @@ export interface DshEditorRenderLimits {
   maxTotalRows: number
 }
 
+interface DshAutocompleteItem extends AutocompleteItem {
+  kind?: 'file' | 'cmd' | 'skill'
+}
+
 interface SelectableItemLike {
   value: string
   label: string
   description?: string
+  kind?: 'file' | 'cmd' | 'skill'
+}
+
+const BUILTIN_SET: ReadonlySet<string> = new Set<string>(BUILTINS)
+
+function inferItemKind(item: SelectableItemLike): 'file' | 'cmd' | 'skill' {
+  if (item.kind) return item.kind
+  if (!item.value.startsWith('/')) return 'file'
+  const cmdName = item.value.slice(1)
+  return BUILTIN_SET.has(cmdName) ? 'cmd' : 'skill'
 }
 
 interface EditorInternals {
@@ -89,6 +105,7 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
   readonly maxFiles: number
   readonly maxSuggestions: number
   readonly cacheTtlMs: number
+  private readonly locale?: UiLocale
   private readonly hasPresetFiles: boolean
   private skills: SkillSuggestionSource[] = []
   private fileIndex: string[] | null
@@ -100,6 +117,7 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
     this.maxFiles = Math.max(1, options.maxFiles ?? 5_000)
     this.maxSuggestions = Math.max(1, options.maxSuggestions ?? 8)
     this.cacheTtlMs = Math.max(0, options.cacheTtlMs ?? 15_000)
+    this.locale = options.locale
     this.hasPresetFiles = options.presetFiles !== undefined
     this.fileIndex = options.presetFiles ? [...options.presetFiles] : null
     this.fileIndexLoadedAt = options.presetFiles ? Date.now() : 0
@@ -174,7 +192,7 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
       const matched = fuzzyFilter(files, query, (f) => f).slice(0, this.maxSuggestions)
       if (matched.length === 0) return null
       return {
-        items: matched.map((f) => ({ value: f, label: `[file] ${f}` })),
+        items: matched.map((f): DshAutocompleteItem => ({ value: f, label: f, kind: 'file' })),
         prefix: query,
       }
     }
@@ -186,15 +204,16 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
       const beforeToken = line.slice(0, cursorCol - fullPrefix.length)
       const atLineStart = beforeToken.trim() === ''
 
-      const cmdItems: AutocompleteItem[] = atLineStart
+      const descriptions = getBuiltinDescriptions(this.locale ?? detectTerminalLocale())
+      const cmdItems: DshAutocompleteItem[] = atLineStart
         ? fuzzyFilter(
-            BUILTINS.map((name) => ({ name, description: BUILTIN_DESCRIPTIONS[name] })),
+            BUILTINS.map((name) => ({ name, description: descriptions[name] })),
             query,
             (c) => c.name,
-          ).map((c) => ({ value: `/${c.name}`, label: `[cmd] /${c.name}`, description: c.description }))
+          ).map((c) => ({ value: `/${c.name}`, label: `/${c.name}`, description: c.description, kind: 'cmd' }))
         : []
 
-      const skillItems: AutocompleteItem[] = fuzzyFilter(
+      const skillItems: DshAutocompleteItem[] = fuzzyFilter(
         this.skills,
         query,
         (s) => s.name,
@@ -202,8 +221,9 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
         .slice(0, this.maxSuggestions)
         .map((s) => ({
           value: `/${s.name}`,
-          label: `[skill] /${s.name}`,
-          ...(s.description ? { description: s.description } : {}),
+          label: `/${s.name}`,
+          description: s.description ? `skill: ${s.description}` : 'skill',
+          kind: 'skill',
         }))
 
       const items = [...cmdItems, ...skillItems]
@@ -219,7 +239,7 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
       const matched = fuzzyFilter(files, token, (f) => f).slice(0, this.maxSuggestions)
       if (matched.length === 0) return null
       return {
-        items: matched.map((f) => ({ value: f, label: `[file] ${f}` })),
+        items: matched.map((f): DshAutocompleteItem => ({ value: f, label: f, kind: 'file' })),
         prefix: token,
       }
     }
@@ -239,7 +259,7 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
     const afterCursor = currentLine.slice(cursorCol)
 
     let insert: string
-    if (item.label.startsWith('[file]')) {
+    if (inferItemKind(item as SelectableItemLike) === 'file') {
       const body = item.value.replace(/^@/, '')
       const suffix = body.endsWith('/') ? '' : ' '
       insert = `${beforeToken.endsWith('@') ? '' : '@'}${body}${suffix}`
@@ -319,7 +339,7 @@ export class DshEditor extends Editor {
     if (!selected) return 'none'
     if (!this.internals.applySelectedCompletion()) return 'none'
     this.onChange?.(this.getText())
-    return selected.label.startsWith('[cmd]') ? 'submit' : 'applied'
+    return inferItemKind(selected) === 'cmd' ? 'submit' : 'applied'
   }
 
   override render(width: number): string[] {

@@ -15,6 +15,7 @@ import type {
   SessionListResult,
   SessionResumeParams,
   SessionResumeResult,
+  SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
   TurnCancelResult,
@@ -46,6 +47,7 @@ export interface ActiveSession {
 export interface SessionAdapterDeps {
   emit(event: BridgeEvent): void
   buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
+  listSkillsFor?(agent: DshAgent, cwd?: string): Promise<SkillCatalogEntry[]>
   clearPending?(sessionId?: string): void
 }
 
@@ -433,9 +435,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
           mapAgentError(error)
         }
       }
+      const status = await deps.buildStatus(installed.agent, installed.session)
+      const skills = deps.listSkillsFor ? await deps.listSkillsFor(installed.agent, status.cwd) : undefined
       return {
         sessionId,
-        status: await deps.buildStatus(installed.agent, installed.session),
+        status,
+        ...(skills !== undefined ? { skills } : {}),
       }
     },
 
@@ -500,9 +505,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
         const loaded = await ctx.sessionQuery.readSession(params.sessionId)
         const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
+        const status = await deps.buildStatus(installed.agent, installed.session)
+        const skills = deps.listSkillsFor ? await deps.listSkillsFor(installed.agent, status.cwd) : undefined
         return {
           sessionId: params.sessionId,
-          status: await deps.buildStatus(installed.agent, installed.session),
+          status,
+          ...(skills !== undefined ? { skills } : {}),
           history,
         }
       } catch (error) {

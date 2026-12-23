@@ -267,6 +267,7 @@ export class DshSupervisor {
     const childEnv: NodeJS.ProcessEnv = {
       ...(this.options.env ?? process.env),
       DSH_HOME: config.dshHome,
+      DSH_AGENTS_HOME: config.agentsHome,
     }
 
     const command = spawnSpec ? spawnSpec.command : config.dshBin

@@ -8,6 +8,7 @@ import {
   TuiMainScreen,
   visibleWidth,
 } from '@earendil-works/pi-tui'
+import { detectTerminalLocale } from '../../dist/protocol/locale.js'
 import {
   DshAutocompleteProvider,
   DshEditor,
@@ -64,20 +65,23 @@ function renderedPlain(ed: DshEditor, width = 80): string[] {
   return ed.render(width).map((l) => stripTerminalSequences(l))
 }
 
-test('1. line-start [cmd] triggers on /, prioritizes cmd, and Enter submits immediately', async () => {
+test('1. line-start builtin triggers on / without [cmd] tag, prioritizes cmd, and Enter submits immediately', async () => {
   const h = createHarness()
   try {
     typeText(h.ed, '/plan')
     await wait(30)
     assert.equal(h.ed.isShowingAutocomplete(), true)
     const plain = renderedPlain(h.ed)
-    assert.ok(plain.some((l) => l.includes('[cmd] /plan')), plain.join('|'))
-    // Skill named plan-thing is also listed but cmd comes first
+    assert.ok(plain.some((l) => l.includes('/plan')), plain.join('|'))
+    assert.equal(plain.some((l) => l.includes('[cmd]') || l.includes('[skill]')), false, plain.join('|'))
+    // Skill named plan-thing is also listed with `skill:` description prefix, and cmd comes first
     const suggestions = await h.provider.getSuggestions(h.ed.getLines(), 0, h.ed.getCursor().col, {
       signal: new AbortController().signal,
     })
     assert.ok(suggestions)
-    assert.ok(suggestions.items[0]?.label.startsWith('[cmd] '))
+    assert.equal(suggestions.items[0]?.label, '/plan')
+    assert.equal(suggestions.items[1]?.label, '/plan-thing')
+    assert.equal(suggestions.items[1]?.description, 'skill: Custom plan skill')
 
     h.ed.handleInput('\r')
     await wait(20)
@@ -88,13 +92,15 @@ test('1. line-start [cmd] triggers on /, prioritizes cmd, and Enter submits imme
   }
 })
 
-test('2. inline [skill] Enter inserts only without submitting, then submits full prompt', async () => {
+test('2. inline skill shows skill: description prefix without [skill] tag, Enter inserts without submitting', async () => {
   const h = createHarness()
   try {
     typeText(h.ed, '请用 /go')
     await wait(30)
     assert.equal(h.ed.isShowingAutocomplete(), true)
-    assert.ok(renderedPlain(h.ed).some((l) => l.includes('[skill] /go-spec')))
+    const plain = renderedPlain(h.ed)
+    assert.ok(plain.some((l) => l.includes('/go-spec') && l.includes('skill: Spec planning')), plain.join('|'))
+    assert.equal(plain.some((l) => l.includes('[skill]')), false, plain.join('|'))
     h.ed.handleInput('\r')
     await wait(20)
     assert.equal(h.ed.getText(), '请用 /go-spec ')
@@ -137,13 +143,15 @@ test('3. multiple skills across lines complete and parse into multi-skill prompt
   }
 })
 
-test('4. @files async fuzzy completion works via Enter and Tab and inserts relative path', async () => {
+test('4. @files async fuzzy completion works via Enter and Tab without [file] tag and inserts relative path', async () => {
   const h = createHarness()
   try {
     typeText(h.ed, '请看 @src/ed')
     await wait(50)
     assert.equal(h.ed.isShowingAutocomplete(), true)
-    assert.ok(renderedPlain(h.ed).some((l) => l.includes('[file] src/components/editor.ts')))
+    const plain = renderedPlain(h.ed)
+    assert.ok(plain.some((l) => l.includes('src/components/editor.ts')), plain.join('|'))
+    assert.equal(plain.some((l) => l.includes('[file]')), false, plain.join('|'))
     h.ed.handleInput('\r')
     await wait(20)
     assert.equal(h.ed.getText(), '请看 @src/components/editor.ts ')
@@ -318,4 +326,26 @@ test('DshEditor prototype contract guard & DshAutocompleteProvider setCwd', asyn
   const provider = new DshAutocompleteProvider({ cwd: '/tmp/a', skills: [{ name: 's1', description: 'desc' }] })
   provider.setCwd('/tmp/b')
   assert.equal(provider.cwd, '/tmp/b')
+})
+
+test('detectTerminalLocale follows LC_ALL > LC_MESSAGES > LANG and defaults unsupported locales to en', async () => {
+  assert.equal(detectTerminalLocale({}), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'en_US.UTF-8' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'ja_JP.UTF-8' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'fr_FR.UTF-8' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'C' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'POSIX' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'zh_CN.UTF-8' }), 'zh')
+  assert.equal(detectTerminalLocale({ LANG: 'zh-TW' }), 'zh')
+  assert.equal(detectTerminalLocale({ LANG: 'en_US.UTF-8', LC_MESSAGES: 'zh_CN.UTF-8' }), 'zh')
+  assert.equal(detectTerminalLocale({ LANG: 'zh_CN.UTF-8', LC_ALL: 'en_US.UTF-8' }), 'en')
+  assert.equal(detectTerminalLocale({ LANG: 'zh_CN.UTF-8', LC_ALL: 'C' }), 'en')
+
+  const enProvider = new DshAutocompleteProvider({ cwd: '/tmp/a', skills: [], locale: 'en' })
+  const enRes = await enProvider.getSuggestions(['/plan'], 0, 5, { signal: new AbortController().signal })
+  assert.equal(enRes?.items[0]?.description, 'Toggle plan mode')
+
+  const zhProvider = new DshAutocompleteProvider({ cwd: '/tmp/a', skills: [], locale: 'zh' })
+  const zhRes = await zhProvider.getSuggestions(['/plan'], 0, 5, { signal: new AbortController().signal })
+  assert.equal(zhRes?.items[0]?.description, '切换 Plan 规划模式')
 })
