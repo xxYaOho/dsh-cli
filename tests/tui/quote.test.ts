@@ -1,0 +1,713 @@
+import assert from 'node:assert/strict'
+import test from 'node:test'
+import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { MockEngine, type MockTurnDriver } from '../../dist/protocol/mock-engine.js'
+import type { HistoryTurn, StatusSnapshot } from '../../dist/protocol/types.js'
+import { DshTuiApp } from '../../dist/tui/app.js'
+import { QuoteReviewController } from '../../dist/tui/quote-review.js'
+import { QuoteStore, assembleQuotesMarkdown, type QuoteHistoryMessage, type QuoteItem } from '../../dist/tui/quote-store.js'
+// @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
+import { MemoryTerminal } from './memory-terminal.ts'
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function waitFor(cond: () => boolean, timeoutMs = 4000, label = 'condition'): Promise<void> {
+  const start = Date.now()
+  while (!cond()) {
+    if (Date.now() - start > timeoutMs) throw new Error(`Timed out waiting for ${label}`)
+    await sleep(10)
+  }
+}
+
+function countOccurrences(haystack: string, needle: string): number {
+  return haystack.split(needle).length - 1
+}
+
+const RESTORE_SEQ = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
+
+function makeReview(opts: {
+  cols?: number
+  rows?: number
+  store?: QuoteStore
+  history?: QuoteHistoryMessage[]
+}) {
+  const mt = new MemoryTerminal(opts.cols ?? 120, opts.rows ?? 30, false)
+  const store = opts.store ?? new QuoteStore()
+  const sent: QuoteItem[][] = []
+  let backCalls = 0
+  let remaining = -1
+  const controller = new QuoteReviewController(mt, store, {
+    history: opts.history ?? [],
+    onBack: (n) => {
+      backCalls++
+      remaining = n
+    },
+    onSend: (items) => {
+      sent.push(items)
+    },
+  })
+  return {
+    mt,
+    store,
+    controller,
+    sent,
+    backCalls: () => backCalls,
+    remaining: () => remaining,
+  }
+}
+
+function screenPlain(controller: QuoteReviewController): string[] {
+  return controller.getScreenLines().map((l) => stripTerminalSequences(l))
+}
+
+function screenText(controller: QuoteReviewController): string {
+  return screenPlain(controller).join('\n')
+}
+
+function assertFrameWidths(controller: QuoteReviewController, cols: number): void {
+  for (const line of controller.getScreenLines()) {
+    assert.ok(
+      visibleWidth(line) <= cols,
+      `line width ${visibleWidth(line)} > ${cols} :: ${stripTerminalSequences(line)}`,
+    )
+  }
+}
+
+const SAMPLE_HISTORY: QuoteHistoryMessage[] = [
+  { role: 'user', text: '请解释引用评论功能' },
+  { role: 'assistant', text: '第一行助手回复\n第二行补充说明\n第三行结论' },
+]
+
+const defaultDriver: MockTurnDriver = async (ctx) => {
+  ctx.emit({
+    kind: 'text.delta',
+    turnId: ctx.turnId,
+    channel: 'assistant',
+    text: '这是助手的回复第一行\n第二行内容',
+  })
+}
+
+function baseStatus(cwd: string): StatusSnapshot {
+  return {
+    provider: 'mock-provider',
+    model: 'mock-pro',
+    effort: 'medium',
+    routeSource: 'mock',
+    permission: 'workspace-write',
+    planMode: false,
+    cwd,
+    branch: 'main',
+  }
+}
+
+interface AppHarness {
+  mt: MemoryTerminal
+  engine: MockEngine
+  app: DshTuiApp
+  allAnsi: () => string
+}
+
+async function createAppHarness(opts: {
+  cols?: number
+  rows?: number
+  driver?: MockTurnDriver
+  engineOptions?: ConstructorParameters<typeof MockEngine>[0]
+} = {}): Promise<AppHarness> {
+  const cols = opts.cols ?? 120
+  const rows = opts.rows ?? 30
+  const mt = new MemoryTerminal(cols, rows, false)
+  const engine = new MockEngine({
+    initialStatus: { cwd: process.cwd(), branch: 'main' },
+    ...(opts.engineOptions ?? {}),
+    ...(opts.driver ? { onTurn: opts.driver } : {}),
+  })
+  const init = await engine.init()
+  const created = await engine.createSession({ cwd: process.cwd() })
+  const app = new DshTuiApp(engine, init, created, {
+    version: '0.1.0',
+    terminal: mt,
+    presetFiles: ['src/index.ts', 'README.md'],
+  })
+  app.start()
+  await sleep(10)
+  return {
+    mt,
+    engine,
+    app,
+    allAnsi: () => mt.writes.join(''),
+  }
+}
+
+function makeHistoryTurns(n: number): HistoryTurn[] {
+  return Array.from({ length: n }, (_, i) => ({
+    turnId: `hist-turn-${i}`,
+    userText: `历史问题第 ${i} 条`,
+    thinkingText: '',
+    assistantText: `历史回答第 ${i} 条\n\n补充说明 ${i}`,
+    tools: [],
+  }))
+}
+
+test('QuoteStore: add/update/toggle/remove/cleanup and take operations', () => {
+  const store = new QuoteStore()
+  let changes = 0
+  store.onChange = () => {
+    changes++
+  }
+
+  const q1 = store.add('第一段引用')
+  const q2 = store.add('第二段引用', { selected: false })
+  const q3 = store.add('第三段引用', { comment: '初评' })
+  assert.equal(q1.id, 1)
+  assert.equal(q2.id, 2)
+  assert.equal(q3.id, 3)
+  assert.equal(q1.selected, true)
+  assert.equal(q2.selected, false)
+  assert.equal(store.size, 3)
+  assert.equal(store.selectedCount, 2)
+  assert.equal(store.unselectedCount, 1)
+
+  assert.equal(store.updateComment(q1.id, '新评论'), true)
+  assert.equal(q1.comment, '新评论')
+  assert.equal(store.updateComment(999, 'x'), false)
+  assert.equal(store.toggle(q2.id), true)
+  assert.equal(q2.selected, true)
+  store.setSelected(q2.id, false)
+  assert.equal(q2.selected, false)
+
+  // 选择性取出：保留未勾选
+  const selected = store.takeSelected()
+  assert.deepEqual(selected.map((q) => q.id), [1, 3])
+  assert.equal(store.size, 1)
+  assert.equal(store.items[0]?.id, 2)
+
+  const removed = store.remove(2)
+  assert.equal(removed?.id, 2)
+  assert.equal(store.size, 0)
+  assert.equal(store.takeSelected().length, 0)
+  assert.equal(store.takeAll().length, 0)
+
+  store.add('A', { selected: true })
+  store.add('B', { selected: false })
+  store.add('C', { selected: false })
+  assert.equal(store.clearUnselected(), 2)
+  assert.equal(store.size, 1)
+  assert.equal(store.items[0]?.comment, '')
+  assert.equal(store.clearAll(), 1)
+  assert.equal(store.size, 0)
+
+  store.add('D')
+  store.add('E', { selected: false })
+  const all = store.takeAll()
+  assert.deepEqual(all.map((q) => q.quoteText), ['D', 'E'])
+  assert.equal(store.size, 0)
+  assert.ok(changes > 0)
+})
+
+test('assembleQuotesMarkdown: standard blockquote format, comments, multiline and extra text', () => {
+  const quotes: QuoteItem[] = [
+    { id: 1, quoteText: '单行引用', comment: '这里评论', selected: true },
+    { id: 2, quoteText: '第一行\n第二行', comment: '  ', selected: true },
+    { id: 3, quoteText: '无评论引用', comment: '', selected: true },
+  ]
+  const md = assembleQuotesMarkdown(quotes, '  补充 instructions  ')
+  assert.equal(
+    md,
+    [
+      '> 单行引用\n\n这里评论',
+      '> 第一行\n> 第二行',
+      '> 无评论引用',
+      '补充 instructions',
+    ].join('\n\n'),
+  )
+  assert.equal(assembleQuotesMarkdown([quotes[1]!], ''), '> 第一行\n> 第二行')
+  assert.equal(assembleQuotesMarkdown([], '只有补充'), '只有补充')
+  assert.equal(assembleQuotesMarkdown([], '   '), '')
+})
+
+test('QuoteReviewController: horizontal layout, default scroll to latest assistant, resize to breakpoint', () => {
+  const history: QuoteHistoryMessage[] = [
+    { role: 'user', text: '早期问题' },
+    {
+      role: 'assistant',
+      text: ['早期回答', ...Array.from({ length: 40 }, (_, i) => `早期行 ${i}`)].join('\n'),
+    },
+    { role: 'user', text: '最新问题' },
+    { role: 'assistant', text: '最新回答第一行\n最新回答第二行' },
+  ]
+  const h = makeReview({ cols: 100, rows: 30, history })
+  h.controller.open()
+  try {
+    const ansi = h.mt.writes.join('')
+    assert.ok(ansi.includes('\x1b[?1049h'), 'enters alternate screen')
+    assert.ok(ansi.includes('\x1b[?1000h\x1b[?1002h\x1b[?1006h'), 'enables SGR mouse tracking')
+    assert.equal(h.controller.getScreenLines().length, 30)
+    assertFrameWidths(h.controller, 100)
+    const row0 = screenPlain(h.controller)[0] ?? ''
+    assert.ok(row0.includes('主内容区') && row0.includes('引用卡') && row0.includes('│'), row0)
+    const text = screenText(h.controller)
+    assert.ok(text.includes('最新回答第一行'), 'default view lands on latest assistant reply')
+    assert.ok(!text.includes('早期问题'), 'early message scrolled off screen')
+    assert.ok(text.includes('还没有引用卡'))
+
+    h.mt.resize(99, 30)
+    assert.equal(h.controller.getScreenLines().length, 30)
+    assertFrameWidths(h.controller, 99)
+    const narrowPlain = screenPlain(h.controller)
+    assert.ok(!(narrowPlain[0] ?? '').includes('引用卡'), 'cols<100 stacks vertically')
+    assert.ok(narrowPlain.some((l) => l.includes('引用卡')))
+    assert.ok(narrowPlain.some((l) => l.includes('主内容区')))
+
+    h.mt.resize(100, 30)
+    assertFrameWidths(h.controller, 100)
+    const restoredRow0 = screenPlain(h.controller)[0] ?? ''
+    assert.ok(restoredRow0.includes('主内容区') && restoredRow0.includes('引用卡') && restoredRow0.includes('│'), 'cols>=100 restores horizontal split')
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test('QuoteReviewController: mouse drag only highlights (no popup), Ctrl+L creates card and focuses editing', () => {
+  const h = makeReview({
+    cols: 120,
+    rows: 30,
+    history: [{ role: 'assistant', text: 'MOUSE_TARGET_LINE 文本内容' }],
+  })
+  h.controller.open()
+  try {
+    assertFrameWidths(h.controller, 120)
+    // 左栏内容从屏幕列 2 开始（SGR 1-based），首行在屏幕第 3 行
+    h.mt.emitInput('\x1b[<0;3;3M')
+    h.mt.emitInput('\x1b[<32;12;3M')
+    h.mt.emitInput('\x1b[<0;12;3m')
+    assert.ok(h.controller.selection, 'drag keeps a selection highlight')
+    assert.equal(h.store.size, 0, 'selection alone never creates a quote card')
+    assert.equal(h.controller.editingCard, false)
+    assert.equal(h.controller.focus, 'left')
+
+    h.mt.emitInput('\x0c')
+    assert.equal(h.store.size, 1)
+    assert.equal(h.store.items[0]?.quoteText, 'OUSE_TARG')
+    assert.equal(h.controller.focus, 'right')
+    assert.equal(h.controller.editingCard, true)
+
+    h.mt.emitInput('中文评论')
+    assert.equal(h.store.items[0]?.comment, '中文评论')
+    h.mt.emitInput('\r')
+    assert.equal(h.controller.editingCard, false)
+    const text = screenText(h.controller)
+    assert.ok(text.includes('[✓]'))
+    assert.ok(text.includes('#1'))
+    assert.ok(text.includes('中文评论'))
+    assert.ok(text.includes('[s] select (1)'))
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test('QuoteReviewController: keyboard row select (v), Kitty Cmd+L/Super+L triggers, Space/Enter/d actions', () => {
+  const h = makeReview({
+    cols: 120,
+    rows: 30,
+    history: [{ role: 'assistant', text: 'FIRST_LINE_TEXT\nSECOND_LINE_TEXT' }],
+  })
+  h.controller.open()
+  try {
+    h.mt.emitInput('v')
+    assert.ok(h.controller.selection)
+    h.mt.emitInput('\x0c')
+    assert.equal(h.store.size, 1)
+    assert.equal(h.store.items[0]?.quoteText, 'FIRST_LINE_TEXT')
+    assert.equal(h.controller.editingCard, true)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.controller.editingCard, false)
+
+    // Kitty: Cmd+L (Super modifier)
+    h.mt.emitInput('\t')
+    assert.equal(h.controller.focus, 'left')
+    h.mt.emitInput('v')
+    h.mt.emitInput('\x1b[108;9u')
+    assert.equal(h.store.size, 2)
+    assert.equal(h.controller.focus, 'right')
+    h.mt.emitInput('\x1b')
+    assert.equal(h.controller.editingCard, false)
+
+    // Kitty: Ctrl+L (modifier 5)
+    h.mt.emitInput('\t')
+    h.mt.emitInput('v')
+    h.mt.emitInput('\x1b[108;5u')
+    assert.equal(h.store.size, 3)
+    assert.equal(h.controller.editingCard, true)
+    h.mt.emitInput('\x1b')
+
+    // 右栏：Space 勾选切换 / Enter 编辑 / d 删除
+    const activeId = h.store.items[h.controller.activeCardIdx]?.id ?? 0
+    assert.equal(h.store.get(activeId)?.selected, true)
+    h.mt.emitInput(' ')
+    assert.equal(h.store.get(activeId)?.selected, false)
+    h.mt.emitInput(' ')
+    assert.equal(h.store.get(activeId)?.selected, true)
+
+    h.mt.emitInput('\r')
+    assert.equal(h.controller.editingCard, true)
+    h.mt.emitInput('改')
+    assert.equal(h.store.get(activeId)?.comment, '改')
+    h.mt.emitInput('\r')
+    assert.equal(h.controller.editingCard, false)
+
+    h.mt.emitInput('d')
+    assert.equal(h.store.size, 2)
+    assert.equal(h.store.get(activeId), undefined)
+    assert.ok(screenText(h.controller).includes('已删除引用'))
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test('QuoteReviewController: bidirectional anchors and scrolling follow active card, mouse card click works', () => {
+  const assistantLines = [
+    'ANCHOR_ALPHA 行',
+    ...Array.from({ length: 35 }, (_, i) => `填充行 ${i}`),
+    'ANCHOR_BETA 行',
+  ].join('\n')
+  const store = new QuoteStore()
+  store.add('ANCHOR_ALPHA')
+  store.add('ANCHOR_BETA')
+  const h = makeReview({
+    cols: 120,
+    rows: 30,
+    store,
+    history: [{ role: 'assistant', text: assistantLines }],
+  })
+  h.controller.open()
+  try {
+    h.controller.handleInput('\t')
+    assert.equal(h.controller.focus, 'right')
+    assert.equal(h.controller.activeCardIdx, 0)
+    assert.equal(h.controller.leftCursorRow, 0)
+    assert.ok(screenText(h.controller).includes('[#1]'))
+
+    h.mt.emitInput('\x1b[B')
+    assert.equal(h.controller.activeCardIdx, 1)
+    assert.equal(h.controller.leftCursorRow, 36)
+    assert.equal(h.controller.leftScroll, 10, 'clamped to max scroll 37-27')
+    const textAfter = screenText(h.controller)
+    assert.ok(textAfter.includes('ANCHOR_BETA'))
+    assert.ok(textAfter.includes('[#2]'))
+    const leftPaneAfter = screenPlain(h.controller)
+      .map((l) => l.split('│')[0] ?? '')
+      .join('\n')
+    assert.ok(leftPaneAfter.includes('ANCHOR_BETA'))
+    assert.ok(!leftPaneAfter.includes('ANCHOR_ALPHA'))
+
+    // 点击右栏第一张卡（左栏宽 73，分隔线 1，右栏内容起于 0-based x=75；SGR col = x+2）
+    h.mt.emitInput('\x1b[<0;77;3M')
+    h.mt.emitInput('\x1b[<0;77;3m')
+    assert.equal(h.controller.activeCardIdx, 0)
+    assert.equal(h.controller.leftCursorRow, 0)
+    assert.equal(h.controller.leftScroll, 0)
+  } finally {
+    h.controller.dispose()
+  }
+})
+
+test('QuoteReviewController: clear confirm x/u/Esc, selected send keeps unselected, send all, empty send guard', () => {
+  const store = new QuoteStore()
+  store.add('A', { selected: true })
+  store.add('B', { selected: false })
+  store.add('C', { selected: true })
+  const h = makeReview({ cols: 120, rows: 30, store, history: SAMPLE_HISTORY })
+  h.controller.open()
+  try {
+    h.controller.handleInput('\t')
+    assert.equal(h.controller.focus, 'right')
+    h.controller.handleInput('x')
+    assert.equal(h.controller.clearConfirm, true)
+    const confirmText = screenText(h.controller)
+    assert.ok(confirmText.includes('确认清理'))
+    assert.ok(confirmText.includes('全清(3)'))
+    assert.ok(confirmText.includes('清未选(1)'))
+    h.controller.handleInput('u')
+    assert.equal(h.controller.clearConfirm, false)
+    assert.deepEqual(store.items.map((q) => q.quoteText), ['A', 'C'])
+    assert.ok(screenText(h.controller).includes('已清理 1 条未勾选卡片'))
+
+    store.add('D', { selected: false })
+    h.controller.handleInput('x')
+    h.controller.handleInput('\x1b')
+    assert.equal(h.controller.clearConfirm, false)
+    assert.equal(store.size, 3)
+    assert.equal(h.controller.active, true)
+    assert.ok(screenText(h.controller).includes('已取消清理'))
+
+    h.controller.handleInput('x')
+    h.controller.handleInput('x')
+    assert.equal(store.size, 0)
+    assert.ok(screenText(h.controller).includes('还没有引用卡'))
+
+    // 没有勾选卡片时 s 只提示不退出
+    store.add('E', { selected: false })
+    h.controller.handleInput('s')
+    assert.equal(h.sent.length, 0)
+    assert.equal(h.controller.active, true)
+    assert.ok(screenText(h.controller).includes('没有已勾选的引用卡可发送'))
+
+    // 勾选一张后 s 只发送勾选并保留未勾选
+    store.add('F', { selected: true })
+    h.controller.handleInput('s')
+    assert.equal(h.sent.length, 1)
+    assert.deepEqual(h.sent[0]?.map((q) => q.quoteText), ['F'])
+    assert.deepEqual(store.items.map((q) => q.quoteText), ['E'])
+    assert.equal(h.controller.active, false)
+    const writes = h.mt.writes.join('')
+    assert.ok(writes.includes(RESTORE_SEQ), 'restores mouse/screen/cursor on send')
+    assert.equal(h.mt.stopped, true)
+  } finally {
+    h.controller.dispose()
+  }
+
+  // a: send all
+  const store2 = new QuoteStore()
+  store2.add('G')
+  store2.add('H')
+  const h2 = makeReview({ cols: 120, rows: 30, store: store2, history: SAMPLE_HISTORY })
+  h2.controller.open()
+  try {
+    h2.controller.handleInput('\t')
+    h2.controller.handleInput('a')
+    assert.equal(h2.sent.length, 1)
+    assert.deepEqual(h2.sent[0]?.map((q) => q.quoteText), ['G', 'H'])
+    assert.equal(store2.size, 0)
+  } finally {
+    h2.controller.dispose()
+  }
+})
+
+test('QuoteReviewController: Esc clears selection first then exits; dispose restores terminal; wheel scrolls', () => {
+  const h = makeReview({ cols: 120, rows: 30, history: SAMPLE_HISTORY })
+  h.controller.open()
+  try {
+    h.controller.handleInput('v')
+    assert.ok(h.controller.selection)
+    h.controller.handleInput('\x1b')
+    assert.equal(h.controller.selection, null)
+    assert.equal(h.controller.active, true)
+    assert.equal(h.backCalls(), 0)
+
+    h.controller.handleInput('\x1b')
+    assert.equal(h.controller.active, false)
+    assert.equal(h.backCalls(), 1)
+    assert.equal(h.remaining(), 0)
+    const writes = h.mt.writes.join('')
+    assert.ok(writes.includes(RESTORE_SEQ))
+    assert.ok(writes.includes('\x1b[?2026h') && writes.includes('\x1b[?2026l'))
+    assert.equal(writes.includes('\x1b[2026l'), false)
+    assert.equal(h.mt.stopped, true)
+  } finally {
+    h.controller.dispose()
+  }
+
+  const hCtrlC = makeReview({ cols: 120, rows: 30, history: SAMPLE_HISTORY })
+  hCtrlC.controller.open()
+  try {
+    hCtrlC.controller.handleInput('\x03')
+    assert.equal(hCtrlC.controller.active, false)
+    assert.equal(hCtrlC.backCalls(), 1)
+  } finally {
+    hCtrlC.controller.dispose()
+  }
+
+  const store = new QuoteStore()
+  store.add('WHEEL')
+  const h2 = makeReview({
+    cols: 120,
+    rows: 30,
+    store,
+    history: [{ role: 'assistant', text: Array.from({ length: 60 }, (_, i) => `行 ${i}`).join('\n') }],
+  })
+  h2.controller.open()
+  try {
+    h2.controller.leftScroll = 10
+    h2.controller.handleInput('\x1b[<64;5;3M')
+    assert.equal(h2.controller.leftScroll, 7)
+    h2.controller.handleInput('\x1b[<65;5;3M')
+    assert.equal(h2.controller.leftScroll, 10)
+    h2.controller.dispose()
+    assert.equal(h2.controller.active, false)
+    const writes = h2.mt.writes.join('')
+    assert.ok(writes.includes(RESTORE_SEQ))
+    assert.equal(h2.backCalls(), 0)
+  } finally {
+    h2.controller.dispose()
+  }
+})
+
+test('DshTuiApp: Quote badge hidden when empty, Quote +N / Quote sel/total when populated', async () => {
+  const h = await createAppHarness()
+  try {
+    const topBorder = () => stripTerminalSequences(h.app.editor.render(100)[0] ?? '')
+    assert.ok(!topBorder().includes('Quote'), 'no badge without quotes')
+
+    h.app.quoteStore.add('引用一')
+    h.app.quoteStore.add('引用二')
+    h.app.tui.renderNow()
+    assert.ok(topBorder().includes('Quote +2'), topBorder())
+
+    h.app.quoteStore.toggle(h.app.quoteStore.items[1]!.id)
+    h.app.tui.renderNow()
+    assert.ok(topBorder().includes('Quote 1/2'), topBorder())
+
+    h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
+    h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
+    h.app.tui.renderNow()
+    assert.ok(!topBorder().includes('Quote'), 'badge disappears when store emptied')
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: Ctrl+L / Kitty Cmd+L toggles split review and restores main screen with zero clears', async () => {
+  const h = await createAppHarness({ driver: defaultDriver })
+  try {
+    await h.app.submitPrompt('先来一轮对话')
+    await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
+
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    let ansi = h.allAnsi()
+    assert.ok(ansi.includes('\x1b[?1049h'))
+    assert.ok(ansi.includes('\x1b[?1000h\x1b[?1002h\x1b[?1006h'))
+    assert.ok(stripTerminalSequences(ansi).includes('主内容区'))
+
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+    ansi = h.allAnsi()
+    assert.ok(ansi.includes(RESTORE_SEQ))
+    assert.equal(h.mt.stopped, false, 'main terminal restarted after review')
+    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'main screen never emits clear2J')
+    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'main screen never emits clear3J')
+
+    h.mt.emitInput('\x1b[108;9u')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+
+    h.mt.emitInput('\x1b[108;5u')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: split selection + comment + s sends standard Markdown and clears draft', async () => {
+  const h = await createAppHarness({ driver: defaultDriver })
+  try {
+    await h.app.submitPrompt('请解释')
+    await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 2500, 'first turn done')
+
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    h.mt.emitInput('v')
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.quoteStore.size, 1)
+    assert.equal(h.app.quoteStore.items[0]?.quoteText, '这是助手的回复第一行')
+    h.mt.emitInput('补充评论')
+    h.mt.emitInput('\r')
+    h.mt.emitInput('s')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+    await waitFor(() => h.engine.sentTurns.length === 2, 2500, 'quote turn submitted')
+    assert.equal(
+      h.engine.sentTurns[1]?.text,
+      '> 这是助手的回复第一行\n\n补充评论',
+    )
+    assert.equal(h.app.quoteStore.size, 0)
+    assert.equal(h.app.editor.getText(), '')
+    const ansi = h.allAnsi()
+    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0)
+    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: main empty Enter sends selected quotes; typed text merges with selected quotes; unselected kept', async () => {
+  const h = await createAppHarness({ driver: defaultDriver })
+  try {
+    h.app.quoteStore.add('引用原文', { comment: '评论体' })
+    h.mt.emitInput('\r')
+    await waitFor(() => h.engine.sentTurns.length === 1, 2500, 'empty-input quote submit')
+    assert.equal(h.engine.sentTurns[0]?.text, '> 引用原文\n\n评论体')
+    assert.equal(h.app.quoteStore.size, 0)
+    await waitFor(() => !h.app.isRunning, 2000, 'first turn done')
+
+    h.app.quoteStore.add('Q1', { comment: 'C1' })
+    h.app.quoteStore.add('Q2', { selected: false })
+    h.app.editor.setText('请补充')
+    h.mt.emitInput('\r')
+    await waitFor(() => h.engine.sentTurns.length === 2, 2500, 'merged submit')
+    assert.equal(h.engine.sentTurns[1]?.text, '> Q1\n\nC1\n\n请补充')
+    assert.deepEqual(h.app.quoteStore.items.map((q) => q.quoteText), ['Q2'])
+    assert.equal(h.app.quoteStore.items[0]?.selected, false)
+    const top = stripTerminalSequences(h.app.editor.render(100)[0] ?? '')
+    assert.ok(top.includes('Quote 0/1'), top)
+    await waitFor(() => !h.app.isRunning, 2000, 'second turn done')
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: slash command does not consume quotes; /new /clear /mode /resume clear drafts and resume history loads', async () => {
+  const h = await createAppHarness({
+    engineOptions: { initialHistory: { 'resume-me': makeHistoryTurns(2) } },
+    driver: defaultDriver,
+  })
+  try {
+    h.app.quoteStore.add('保留引用', { comment: '保留评论' })
+    await h.app.submitPrompt('/status')
+    assert.equal(h.app.quoteStore.size, 1, '/status keeps draft')
+    assert.equal(h.engine.sentTurns.length, 0)
+
+    await h.app.submitPrompt('/new')
+    assert.equal(h.app.quoteStore.size, 0, '/new clears quotes')
+    assert.ok(!stripTerminalSequences(h.app.editor.render(100)[0] ?? '').includes('Quote'))
+
+    h.app.quoteStore.add('待清引用')
+    await h.app.submitPrompt('/clear')
+    assert.equal(h.app.quoteStore.size, 0, '/clear clears quotes')
+
+    h.app.quoteStore.add('模式引用')
+    await h.app.submitPrompt('/mode chat')
+    assert.equal(h.app.quoteStore.size, 0, '/mode switch clears quotes')
+
+    h.app.quoteStore.add('恢复前引用')
+    await h.app.submitPrompt('/resume resume-me')
+    assert.equal(h.app.quoteStore.size, 0, '/resume clears quotes')
+    assert.equal(h.app.sessionId, 'resume-me')
+
+    h.mt.consumeWrites()
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    const reviewPlain = stripTerminalSequences(h.mt.writes.join(''))
+    assert.ok(reviewPlain.includes('历史回答第 1 条'), 'resumed history available to split review')
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isQuoteReviewOpen, false)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: dispose during active split restores mouse, alternate screen and cursor', async () => {
+  const h = await createAppHarness()
+  try {
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteReviewOpen, true)
+    await h.app.dispose()
+    const ansi = h.allAnsi()
+    assert.ok(ansi.includes(RESTORE_SEQ))
+    assert.equal(h.app.isQuoteReviewOpen, false)
+  } finally {
+    await h.app.dispose()
+  }
+})
