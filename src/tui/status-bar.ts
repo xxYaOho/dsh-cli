@@ -1,4 +1,4 @@
-import { truncateToWidth, type Component } from '@earendil-works/pi-tui'
+import { truncateToWidth, visibleWidth, type Component } from '@earendil-works/pi-tui'
 import type { McpServerStatus, RuntimeInitResult, StatusSnapshot } from '../protocol/types.js'
 import { paint, paintTruecolor, semantic } from './theme.js'
 
@@ -6,6 +6,7 @@ export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', 
 
 const PLAN_PURPLE_HEX = '#c084fc'
 const AUTO_AMBER_HEX = '#f0b429'
+const CTX_BAR_CELLS = 10
 
 export function formatContextLabel(status: StatusSnapshot): string {
   if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
@@ -22,13 +23,33 @@ export function formatContextLabel(status: StatusSnapshot): string {
   return 'ctx --'
 }
 
-/**
- * Returns a non-empty plan badge ONLY when plan mode is active or queued.
- * Default off state returns '' so idle status bar stays clean.
- */
 export function formatPlanLabel(status: StatusSnapshot): string {
   if (status.planPending) return 'plan(queued)'
   return status.planMode ? 'plan' : ''
+}
+
+function contextPercentValue(status: StatusSnapshot): number | null {
+  if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
+    return status.contextPercent
+  }
+  if (
+    typeof status.contextTokens === 'number' &&
+    typeof status.contextWindow === 'number' &&
+    status.contextWindow > 0
+  ) {
+    return (status.contextTokens / status.contextWindow) * 100
+  }
+  return null
+}
+
+export function renderContextProgressBar(status: StatusSnapshot): string {
+  const pct = contextPercentValue(status)
+  if (pct === null) return semantic.muted('▯'.repeat(CTX_BAR_CELLS))
+  const filled = Math.max(0, Math.min(CTX_BAR_CELLS, Math.round(pct / 10)))
+  const color = pct >= 90 ? 1 : pct >= 70 ? 3 : 4
+  const solid = filled > 0 ? paint('▮'.repeat(filled), { color }) : ''
+  const hollow = filled < CTX_BAR_CELLS ? paint('▯'.repeat(CTX_BAR_CELLS - filled), { color: 8 }) : ''
+  return solid + hollow
 }
 
 function formatPermissionBadge(permission: string): string {
@@ -46,11 +67,43 @@ function formatPermissionBadge(permission: string): string {
   }
 }
 
+function formatBadgeGroup(status: StatusSnapshot): string {
+  const badgeParts: string[] = [formatPermissionBadge(status.permission)]
+  const planLabel = formatPlanLabel(status)
+  if (planLabel) badgeParts.push(paintTruecolor(planLabel, { color: PLAN_PURPLE_HEX, bold: true }))
+  if (status.mode && status.mode !== 'standard') badgeParts.push(paint(status.mode, { color: 4, bold: true }))
+  return badgeParts.join(' · ')
+}
+
+function shortCwdLabel(cwd: string): string {
+  const clean = cwd.replace(/\/+$/, '')
+  const parts = clean.split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? cwd
+}
+
+function joinLeftRight(left: string, right: string, w: number): string {
+  const lw = visibleWidth(left)
+  const rw = visibleWidth(right)
+  let out: string
+  if (lw + rw + 2 <= w) {
+    out = left + ' '.repeat(w - lw - rw) + right
+  } else if (rw + 2 <= w) {
+    const leftBudget = w - rw - 1
+    const clippedLeft = lw > leftBudget ? truncateToWidth(left, leftBudget, '…') : left
+    out = `${clippedLeft} ${right}`
+  } else {
+    out = truncateToWidth(left !== '' ? `${left} ${right}` : right, w, '')
+  }
+  return truncateToWidth(out, w, '')
+}
+
 export class StatusBar implements Component {
   private status: StatusSnapshot
   private running = false
   private spinnerIndex = 0
   private hint: string | null = null
+  private compact = false
+  private maxRows: number | undefined = undefined
   private cachedKey = ''
   private cached: readonly string[] = []
 
@@ -84,40 +137,66 @@ export class StatusBar implements Component {
     this.invalidate()
   }
 
+  setCompact(compact: boolean): void {
+    this.compact = compact
+    this.invalidate()
+  }
+
+  setMaxRows(maxRows: number): void {
+    const next = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : 1))
+    if (this.maxRows !== next) {
+      this.maxRows = next
+      this.invalidate()
+    }
+  }
+
   invalidate(): void {
     this.cachedKey = ''
   }
 
-  render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(width))
-    const spin = this.running ? `${semantic.accent(SPINNER_FRAMES[this.spinnerIndex] ?? '⠋')} ` : ''
+  private wantsTwoRows(): boolean {
+    if (this.compact) return false
+    if (this.maxRows !== undefined) return this.maxRows >= 2
+    return true
+  }
+
+  private renderRowOne(w: number): string {
     const effort = this.status.effort ?? '-'
     const loc = this.status.worktreePath
-      ? `wt:${this.status.worktreePath.split('/').filter(Boolean).pop() ?? this.status.worktreePath}`
+      ? `wt:${shortCwdLabel(this.status.worktreePath)}`
       : (this.status.branch ?? 'no-git')
+    const sep = semantic.muted(' · ')
+    const left = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(effort)}${sep}${semantic.muted(loc)} ${semantic.muted(shortCwdLabel(this.status.cwd))}`
+    const right = formatBadgeGroup(this.status)
+    return joinLeftRight(left, right, w)
+  }
 
-    const badgeParts: string[] = [formatPermissionBadge(this.status.permission)]
-    const planLabel = formatPlanLabel(this.status)
-    if (planLabel) {
-      badgeParts.push(paintTruecolor(planLabel, { color: PLAN_PURPLE_HEX, bold: true }))
-    }
-    if (this.status.mode && this.status.mode !== 'standard') {
-      badgeParts.push(paint(this.status.mode, { color: 4, bold: true }))
-    }
-    const leftLead = `${spin}${badgeParts.join(' · ')} ${semantic.muted('(shift+tab)')}`
+  private renderRowTwo(w: number): string {
+    const left = this.hint ? `  ${paint(this.hint, { color: 3 })}` : ''
+    const ctxPart = `${semantic.muted('CTX ')}${renderContextProgressBar(this.status)}`
+    const tailHint = w >= 96 ? `  ${semantic.muted('ctrl+t 过程')}` : ''
+    return joinLeftRight(left, `${ctxPart}${tailHint}`, w)
+  }
 
+  private renderCompactRow(w: number): string {
+    const spin = this.running ? `${semantic.accent(SPINNER_FRAMES[this.spinnerIndex] ?? '⠋')} ` : ''
     const parts: string[] = [
-      leftLead,
-      `${paint(this.status.model, { bold: true })}(${effort})`,
-      loc,
-      formatContextLabel(this.status),
+      formatBadgeGroup(this.status),
+      paint(this.status.model, { bold: true }),
+      semantic.muted(formatContextLabel(this.status)),
     ]
     if (this.hint) parts.unshift(paint(this.hint, { color: 3 }))
-    const line = parts.join(' · ')
-    const key = `${w}|${line}`
+    return truncateToWidth(`  ${spin}${parts.join(' · ')}`, w, '')
+  }
+
+  render(width: number): readonly string[] {
+    const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
+    const twoRows = this.wantsTwoRows()
+    const out = twoRows ? [this.renderRowOne(w), this.renderRowTwo(w)] : [this.renderCompactRow(w)]
+    const key = `${w}|${twoRows}|${out.join('\n')}`
     if (key === this.cachedKey) return this.cached
     this.cachedKey = key
-    this.cached = [truncateToWidth(line, w, '')]
+    this.cached = out.map((l) => truncateToWidth(l, w, ''))
     return this.cached
   }
 }
