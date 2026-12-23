@@ -44,6 +44,8 @@ const THEMES: Record<ActivityGroup, WaveTheme> = {
   },
 }
 
+export const BASE_CYCLE_TICKS = 34
+
 const BRAILLE_BITS = [
   [0x01, 0x08],
   [0x02, 0x10],
@@ -203,6 +205,144 @@ function renderCalmSwell(tick: number, theme: WaveTheme): string {
     brightness[x] = 0.16 + 0.54 * primary
   }
   return paintCells(grid, brightness, theme)
+}
+
+interface WaveShape {
+  heights: number[]
+  glow: number[]
+}
+
+function normalizePhase(phase: number): number {
+  if (!Number.isFinite(phase)) return 0
+  return ((phase % 1) + 1) % 1
+}
+
+function beachSurfShape(phase: number, crestScale: number): WaveShape {
+  const cols = 12
+  const heights = Array<number>(cols).fill(0)
+  const glow = Array<number>(cols).fill(0)
+  const p = normalizePhase(phase)
+
+  if (p < 0.48) {
+    const progress = easeOutCubic(p / 0.48)
+    const crestX = -1.5 + progress * (cols + 1)
+    const crestHeight = (2.6 + 1.15 * Math.sin(progress * Math.PI * 0.85)) * crestScale
+    for (let x = 0; x < cols; x += 1) {
+      const distance = x - crestX
+      if (distance > 1.2) {
+        if (x === 0) {
+          heights[x] = 1
+          glow[x] = 0.08
+        }
+        continue
+      }
+      if (distance >= -0.8) {
+        const face = clamp01(1 - (distance + 0.8) / 2)
+        heights[x] = Math.max(1, crestHeight * face)
+        glow[x] = 0.72 + 0.28 * face
+      } else {
+        const tail = Math.exp(distance / 4.2)
+        heights[x] = Math.max(1, Math.max(0.85, crestHeight * (0.28 + 0.72 * tail)))
+        glow[x] = 0.12 + 0.68 * tail
+      }
+    }
+  } else if (p < 0.66) {
+    const progress = (p - 0.48) / 0.18
+    const reach = cols - 1 - progress * 0.4
+    for (let x = 0; x < cols; x += 1) {
+      const nearShore = clamp01((x - (cols - 5)) / 5)
+      if (x <= reach) {
+        heights[x] = Math.max(1, Math.round((1 - progress * 0.55) * (1.3 + 1.5 * nearShore)))
+      }
+      if (progress < 0.42 && x === cols - 2) {
+        const sprayRow = (x + Math.floor(progress * 4)) % 2 === 0 ? 1 : 0
+        heights[x] = Math.max(heights[x] ?? 0, sprayRow === 0 ? 4 : 3)
+      }
+      glow[x] = clamp01(0.25 + 0.75 * nearShore * (1 - progress * 0.35))
+    }
+  } else if (p < 0.9) {
+    const progress = easeInOutSine((p - 0.66) / 0.24)
+    const edge = (cols - 1) * (1 - progress * 0.88)
+    for (let x = 0; x <= Math.floor(edge); x += 1) {
+      const distance = edge - x
+      heights[x] = distance > 4 && progress < 0.45 && x < 4 ? 2 : 1
+      const rim = Math.exp(-distance / 1.8)
+      glow[x] = clamp01((0.12 + 0.55 * rim) * (1 - progress * 0.65))
+    }
+  } else {
+    const progress = (p - 0.9) / 0.1
+    for (let x = 0; x < 2; x += 1) {
+      heights[x] = 1
+      glow[x] = 0.08 + 0.12 * progress
+    }
+  }
+
+  return { heights, glow }
+}
+
+function calmSwellShape(phase: number): WaveShape {
+  const cols = 12
+  const heights = Array<number>(cols).fill(0)
+  const glow = Array<number>(cols).fill(0)
+  const angle = normalizePhase(phase) * Math.PI * 2
+
+  for (let x = 0; x < cols; x += 1) {
+    const primary = (Math.sin(x * 0.72 - angle) + 1) / 2
+    const secondary = (Math.sin(x * 0.31 - angle * 0.5 + 1.2) + 1) / 2
+    const wave = primary * 0.72 + secondary * 0.28
+    heights[x] = 1 + clamp01((wave - 0.37) / 0.25)
+    glow[x] = 0.16 + 0.54 * primary
+  }
+
+  return { heights, glow }
+}
+
+function blendShapes(from: WaveShape, to: WaveShape, amount: number): WaveShape {
+  const mix = clamp01(amount)
+  const heights = from.heights.map((height, index) =>
+    height + ((to.heights[index] ?? 0) - height) * mix,
+  )
+  const glow = from.glow.map((value, index) => value + ((to.glow[index] ?? 0) - value) * mix)
+  return { heights, glow }
+}
+
+function rasterizeShape(shape: WaveShape, theme: WaveTheme): string {
+  const cols = 12
+  const grid = Array.from({ length: 4 }, () => Array<boolean>(cols).fill(false))
+  const brightness = Array<number>(cols).fill(0)
+
+  for (let x = 0; x < cols; x += 1) {
+    const height = shape.heights[x] ?? 0
+    const dots = height > 0 ? Math.min(4, Math.max(1, Math.round(height))) : 0
+    for (let dot = 0; dot < dots; dot += 1) grid[3 - dot]![x] = true
+    brightness[x] = shape.glow[x] ?? 0
+  }
+
+  return paintCells(grid, brightness, theme)
+}
+
+export function advanceWavePhase(currentPhase: number, group: ActivityGroup): number {
+  const phase = normalizePhase(currentPhase)
+  return (phase + THEMES[group].speed / BASE_CYCLE_TICKS) % 1
+}
+
+export function renderBeachSurfWaveAtPhase(
+  phase: number,
+  group: ActivityGroup,
+  options: { calmMix?: number } = {},
+): string {
+  const theme = THEMES[group]
+  const normalized = normalizePhase(phase)
+  const fallbackCalm = group === 'waiting' ? 1 : 0
+  const requestedCalm = options.calmMix ?? fallbackCalm
+  const calmMix = clamp01(Number.isFinite(requestedCalm) ? requestedCalm : fallbackCalm)
+  const crestScale = group === 'acting' ? 1.22 : group === 'exploring' || group === 'waiting' ? 0.78 : 1
+
+  const surf = beachSurfShape(normalized, crestScale)
+  if (calmMix <= 0) return rasterizeShape(surf, theme)
+  const calm = calmSwellShape(normalized)
+  if (calmMix >= 1) return rasterizeShape(calm, theme)
+  return rasterizeShape(blendShapes(surf, calm, calmMix), theme)
 }
 
 export function renderBeachSurfWave(tick: number, group: ActivityGroup): string {

@@ -14,11 +14,16 @@ import {
   computeMutableBandBudget,
   FileDiffComponent,
   TranscriptContainer,
+  WAITING_HOLD_MS,
   WindowedToolBox,
   type MutableBandBudget,
 } from '../../dist/tui/renderers.js'
 import { computeLineChanges as computeDiffLinesRef } from '../../dist/tui/diff-lines.js'
-import { classifyToolActivity, renderBeachSurfWave } from '../../dist/tui/activity-wave.js'
+import {
+  classifyToolActivity,
+  renderBeachSurfWave,
+  renderBeachSurfWaveAtPhase,
+} from '../../dist/tui/activity-wave.js'
 import { BannerHeader } from '../../dist/tui/banner.js'
 import type { ProcessPhaseBlock } from '../../dist/tui/process-store.js'
 import {
@@ -734,6 +739,12 @@ test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, pa
   assert.ok(thinkPlain.includes('(0s · esc to interrupt)'), thinkPlain)
   assert.ok(thinkPlain.includes(renderBeachSurfWave(Math.floor(clock / 80), 'thinking').replace(/\x1b\[[0-9;]*m/g, '')) || visibleWidth(sliceByColumn(thinkRaw, 0, 6)) === 6)
   assert.equal(visibleWidth(sliceByColumn(thinkRaw, 0, 6)), 6, 'wave occupies exactly 6 visible columns')
+  const firstWave = stripTerminalSequences(sliceByColumn(thinkRaw, 0, 6))
+  bar.advanceTick()
+  const nextThinkRaw = bar.render(80)[0] ?? ''
+  const nextWave = stripTerminalSequences(sliceByColumn(nextThinkRaw, 0, 6))
+  assert.notEqual(nextWave, firstWave, 'advanceTick advances the continuous phase wave')
+  assert.equal(visibleWidth(sliceByColumn(nextThinkRaw, 0, 6)), 6)
   clock += 6500
   assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('(6s · esc to interrupt)'), 'timer advances with injected clock')
 
@@ -809,7 +820,7 @@ test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, pa
   assert.equal(bar.render(80).length, 0)
 })
 
-test('LiveActivityBar keeps a Waiting… row during running gaps until assistant output or turn end', () => {
+test('LiveActivityBar holds the last activity for 3s before Waiting… and switches directly on new activity', () => {
   let clock = 2_000_000
   const bar = new LiveActivityBar({ now: () => clock })
 
@@ -821,28 +832,56 @@ test('LiveActivityBar keeps a Waiting… row during running gaps until assistant
   bar.toolStarted('gap-1', 'read', '{"path":"src/a.ts"}')
   assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Reading'))
   bar.toolFinished('gap-1')
+  const gapStart = clock
 
-  const gapLines = bar.render(80)
-  assert.equal(gapLines.length, 1, 'gap between sub-actions stays visible instead of collapsing')
-  const gapRaw = gapLines[0] ?? ''
-  const gapPlain = stripTerminalSequences(gapRaw)
-  assert.ok(gapPlain.includes('Waiting…'), gapPlain)
-  assert.ok(gapPlain.includes('(0s · esc to interrupt)'), gapPlain)
-  const waitingWave = stripTerminalSequences(renderBeachSurfWave(Math.floor(clock / 80), 'waiting'))
-  assert.ok(gapPlain.startsWith(waitingWave), `gap uses the waiting swell wave: ${gapPlain}`)
-  assert.equal(visibleWidth(sliceByColumn(gapRaw, 0, 6)), 6, 'waiting wave keeps six visible columns')
+  const renderAt = (offset: number): string => {
+    clock = gapStart + offset
+    const lines = bar.render(80)
+    assert.equal(lines.length, 1, 'gap between sub-actions stays visible instead of collapsing')
+    return stripTerminalSequences(lines[0] ?? '')
+  }
 
-  clock += 2100
-  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('(2s · esc to interrupt)'), 'gap timer continues from turn start')
+  const at1000 = renderAt(1000)
+  assert.ok(at1000.includes('Reading') && at1000.includes('src/a.ts'), at1000)
+  assert.ok(!at1000.includes('Waiting…'), 'no Waiting flash during the 3s hold window')
+  const at2900 = renderAt(2900)
+  assert.ok(at2900.includes('Reading'), at2900)
+  assert.ok(!at2900.includes('Waiting…'), 'still holds the last tool at 2900ms')
+  const at3000 = renderAt(WAITING_HOLD_MS)
+  assert.ok(at3000.includes('Waiting…'), at3000)
+  assert.ok(!at3000.includes('Reading'), 'last tool releases to Waiting… at 3000ms')
+  assert.ok(at3000.includes('(3s · esc to interrupt)'), 'waiting timer continues from turn start')
 
+  // A new tool within the hold window switches directly without passing through Waiting….
+  clock = 3_000_000
+  const direct = new LiveActivityBar({ now: () => clock })
+  direct.setRunning(true)
+  direct.toolStarted('direct-1', 'bash', '{"command":"echo ok"}')
+  direct.toolFinished('direct-1')
+  const directStart = clock
+  clock = directStart + 1500
+  assert.ok(stripTerminalSequences(direct.render(80)[0] ?? '').includes('Running'))
+  direct.toolStarted('direct-2', 'edit', '{"path":"src/b.ts"}')
+  const afterSwitch = stripTerminalSequences(direct.render(80)[0] ?? '')
+  assert.ok(afterSwitch.includes('Editing') && afterSwitch.includes('src/b.ts'), afterSwitch)
+  assert.ok(!afterSwitch.includes('Waiting'), 'direct switch never flashes Waiting')
+  direct.toolFinished('direct-2')
+  clock = directStart + 1500 + 1500
+  assert.ok(stripTerminalSequences(direct.render(80)[0] ?? '').includes('Editing'))
+  clock = directStart + 1500 + WAITING_HOLD_MS
+  assert.ok(stripTerminalSequences(direct.render(80)[0] ?? '').includes('Waiting…'))
+
+  // Thinking silence also expires into Waiting…, while a fresh delta resumes Thinking immediately.
   bar.thinkingDelta('继续分析')
   const thinkingPlain = stripTerminalSequences(bar.render(80)[0] ?? '')
   assert.ok(thinkingPlain.includes('Thinking'), thinkingPlain)
   assert.ok(!thinkingPlain.includes('Waiting…'), 'next thinking switches away from waiting')
-
-  bar.toolStarted('gap-2', 'bash', '{"command":"echo ok"}')
-  bar.toolFinished('gap-2')
-  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting…'), 'later gaps return to waiting')
+  clock += WAITING_HOLD_MS - 1
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Thinking'), 'thinking holds for just under 3s')
+  clock += 1
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting…'), 'thinking pause expires into Waiting…')
+  bar.thinkingDelta('再续一段')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Thinking'), 'resumed thinking leaves Waiting immediately')
 
   bar.setMaxRows(0)
   assert.equal(bar.render(80).length, 0, 'maxRows=0 still hides waiting in tiny/card budget')
@@ -853,9 +892,58 @@ test('LiveActivityBar keeps a Waiting… row during running gaps until assistant
   bar.setRunning(false)
   assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
   bar.setRunning(true)
-  assert.equal(bar.render(80).length, 1, 'a fresh running turn starts waiting again')
+  const freshLines = bar.render(80)
+  assert.equal(freshLines.length, 1, 'a fresh running turn starts waiting again')
+  assert.ok(stripTerminalSequences(freshLines[0] ?? '').includes('Waiting…'))
   bar.setRunning(false)
   assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
+})
+
+test('LiveActivityBar accumulates continuous phase across thinking -> acting and blends calm swell while waiting', () => {
+  let clock = 5_000_000
+  const bar = new LiveActivityBar({ now: () => clock })
+
+  bar.setRunning(true)
+  const freshWave = stripTerminalSequences(sliceByColumn(bar.render(80)[0] ?? '', 0, 6))
+  assert.equal(
+    freshWave,
+    stripTerminalSequences(renderBeachSurfWaveAtPhase(0, 'waiting', { calmMix: 0 })),
+    'fresh waiting starts at phase 0 before the first tick',
+  )
+  for (let i = 0; i < 6; i += 1) bar.advanceTick()
+  const waitingRaw = bar.render(80)[0] ?? ''
+  assert.equal(visibleWidth(sliceByColumn(waitingRaw, 0, 6)), 6)
+  assert.equal(
+    stripTerminalSequences(sliceByColumn(waitingRaw, 0, 6)),
+    stripTerminalSequences(renderBeachSurfWaveAtPhase((6 * 0.65) / 34, 'waiting', { calmMix: 1 })),
+    'waiting reaches calm swell after stepped calmMix frames',
+  )
+  assert.ok(stripTerminalSequences(waitingRaw).includes('Waiting…'))
+
+  clock = 6_000_000
+  const switched = new LiveActivityBar({ now: () => clock })
+  switched.setRunning(true)
+  switched.thinkingDelta('定位改动点')
+  for (let i = 0; i < 15; i += 1) switched.advanceTick()
+  const phaseBeforeSwitch = (15 * 1.0) / 34
+  switched.toolStarted('switch-1', 'bash', '{"command":"pnpm test"}')
+  switched.advanceTick()
+  const actingRaw = switched.render(80)[0] ?? ''
+  const actingWaveRaw = sliceByColumn(actingRaw, 0, 6)
+  assert.equal(visibleWidth(actingWaveRaw), 6)
+  const expectedPhase = (phaseBeforeSwitch + 1.55 / 34) % 1
+  assert.equal(
+    stripTerminalSequences(actingWaveRaw),
+    stripTerminalSequences(renderBeachSurfWaveAtPhase(expectedPhase, 'acting', { calmMix: 0 })),
+    'phase keeps advancing monotonically across thinking -> acting while the palette switches',
+  )
+  const rgb = extractTruecolorCodes(actingWaveRaw).map((code) => code.split(';').map(Number))
+  assert.ok(rgb.length > 0, 'acting wave renders truecolor cells')
+  for (const parsed of rgb) {
+    const red = parsed[2] ?? 0
+    const blue = parsed[4] ?? 0
+    assert.ok(red > blue, `acting wave switches immediately to amber palette: ${parsed.join(';')}`)
+  }
 })
 
 test('skill activity extracts its readable name for the activity bar without exposing raw skill content', () => {

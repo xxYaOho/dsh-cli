@@ -2,8 +2,11 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import {
+  advanceWavePhase,
+  BASE_CYCLE_TICKS,
   classifyToolActivity,
   extractThinkingHeadline,
+  renderBeachSurfWaveAtPhase,
   renderBeachSurfWave,
   renderShimmerLabel,
   type ActivityGroup,
@@ -98,6 +101,64 @@ test('B1 Gentle Surf renders six cells, changes frames and separates four rhythm
 
   const firstRepeat = (frames: readonly string[]): number => frames.findIndex((frame, index) => index > 0 && frame === frames[0])
   assert.notEqual(firstRepeat(exploringPlain), firstRepeat(waitingPlain))
+})
+
+function truecolorRgbChannels(frame: string): Array<[number, number, number]> {
+  const matches = frame.matchAll(/38;2;(\d+);(\d+);(\d+)/g)
+  return [...matches].map((m) => [Number(m[1]), Number(m[2]), Number(m[3])])
+}
+
+test('continuous wave phase advances monotonically across state switches without dropping current surf', () => {
+  const phase = 0.45
+  const nextThinking = advanceWavePhase(phase, 'thinking')
+  const nextActing = advanceWavePhase(phase, 'acting')
+  assert.ok(nextThinking > phase && nextThinking < 1, 'thinking phase advances from 0.45')
+  assert.ok(nextActing > phase && nextActing < 1, 'acting phase advances from 0.45 without jumping backwards')
+  assert.ok(nextActing > nextThinking, 'acting moves faster than thinking')
+  assert.ok(Math.abs(nextThinking - (phase + 1 / BASE_CYCLE_TICKS)) < 1e-9)
+  assert.ok(Math.abs(nextActing - (phase + 1.55 / BASE_CYCLE_TICKS)) < 1e-9)
+
+  const wrapped = advanceWavePhase(0.99, 'acting')
+  assert.ok(wrapped >= 0 && wrapped < 1, 'phase wraps into [0, 1)')
+  assert.ok(Math.abs(wrapped - ((0.99 + 1.55 / BASE_CYCLE_TICKS) % 1)) < 1e-9)
+  assert.equal(advanceWavePhase(Number.NaN, 'thinking'), 1 / BASE_CYCLE_TICKS)
+
+  const thinkingFrame = renderBeachSurfWaveAtPhase(phase, 'thinking', { calmMix: 0 })
+  const actingFrame = renderBeachSurfWaveAtPhase(phase, 'acting', { calmMix: 0 })
+  assert.equal(visibleWidth(thinkingFrame), 6)
+  assert.equal(visibleWidth(actingFrame), 6)
+
+  const thinkingRgb = truecolorRgbChannels(thinkingFrame)
+  const actingRgb = truecolorRgbChannels(actingFrame)
+  assert.ok(thinkingRgb.length > 0 && actingRgb.length > 0)
+  assert.ok(thinkingRgb.every(([r, , b]) => b > r), 'thinking palette stays DSH blue')
+  assert.ok(actingRgb.every(([r, , b]) => r > b), 'acting palette switches immediately to warm amber')
+
+  let currentPhase = phase
+  for (let frame = 0; frame < 20; frame += 1) {
+    const previousPhase = currentPhase
+    currentPhase = advanceWavePhase(currentPhase, frame < 8 ? 'thinking' : 'acting')
+    assert.ok(currentPhase > previousPhase || currentPhase < 0.1, 'continuous phase only moves forward')
+    assert.equal(visibleWidth(renderBeachSurfWaveAtPhase(currentPhase, frame < 8 ? 'thinking' : 'acting')), 6)
+  }
+})
+
+test('calmMix smoothly interpolates beach surf and calm swell geometry while staying six cells wide', () => {
+  const mixes = [0, 0.25, 0.5, 0.75, 1]
+  const frames = mixes.map((calmMix) => renderBeachSurfWaveAtPhase(0.3, 'waiting', { calmMix }))
+  for (const frame of frames) assert.equal(visibleWidth(frame), 6)
+  assert.notEqual(frames[0], frames[4], 'calmMix=0 and calmMix=1 differ in geometry')
+  assert.notEqual(frames[2], frames[0], 'midpoint blend differs from surf geometry')
+  assert.notEqual(frames[2], frames[4], 'midpoint blend differs from calm geometry')
+
+  for (const group of ['thinking', 'exploring', 'acting', 'waiting'] as ActivityGroup[]) {
+    for (const p of [0, 0.12, 0.3, 0.45, 0.6, 0.75, 0.92, 1, Number.NaN, -0.4, Number.POSITIVE_INFINITY]) {
+      for (const calmMix of [0, 0.5, 1, Number.NaN]) {
+        const frame = renderBeachSurfWaveAtPhase(p, group, { calmMix })
+        assert.equal(visibleWidth(frame), 6, `${group} phase=${p} calmMix=${calmMix}`)
+      }
+    }
+  }
 })
 
 test('computeLineChanges and countDiffStats preserve additions, deletions and context', () => {

@@ -12,9 +12,10 @@ import type { BannerHeader } from './banner.js'
 import { countDiffStats, computeLineChanges } from './diff-lines.js'
 import type { ProcessPhaseBlock } from './process-store.js'
 import {
+  advanceWavePhase,
   classifyToolActivity,
   extractThinkingHeadline,
-  renderBeachSurfWave,
+  renderBeachSurfWaveAtPhase,
   renderShimmerLabel,
   type ActivityGroup,
 } from './activity-wave.js'
@@ -405,6 +406,30 @@ export interface LiveActivityBarOptions {
   now?: () => number
 }
 
+export const WAITING_HOLD_MS = 3000
+const CALM_MIX_STEP = 0.18
+
+interface HeldActivity {
+  group: ActivityGroup
+  label: string
+  target?: string
+  startRef: number
+}
+
+interface ResolvedActivity extends HeldActivity {
+  extraCount: number
+}
+
+function describeToolActivity(name: string, argsText: string): Omit<HeldActivity, 'startRef'> {
+  const info = classifyToolActivity(name, argsText)
+  const isSkill = name.trim().toLowerCase() === 'skill'
+  return {
+    group: info.group,
+    label: isSkill && info.target !== undefined ? 'skill ·' : info.verb,
+    ...(info.target !== undefined ? { target: info.target } : {}),
+  }
+}
+
 export class LiveActivityBar implements Component {
   private readonly active = new Map<string, ActiveToolState>()
   private readonly now: () => number
@@ -416,6 +441,10 @@ export class LiveActivityBar implements Component {
   private assistantOutputSeen = false
   private running = false
   private turnStartedAt = 0
+  private heldActivity: HeldActivity | null = null
+  private idleSinceMs: number | null = null
+  private wavePhase = 0
+  private calmMix = 0
 
   constructor(options: LiveActivityBarOptions = {}) {
     this.now = options.now ?? Date.now
@@ -446,6 +475,8 @@ export class LiveActivityBar implements Component {
     }
     this.active.delete(callId)
     this.active.set(callId, next)
+    this.idleSinceMs = null
+    this.heldActivity = { ...describeToolActivity(next.name, next.argsText), startRef: next.startedAt }
   }
 
   toolStarted(callId: string, name: string, argumentsJson: string): void {
@@ -463,18 +494,35 @@ export class LiveActivityBar implements Component {
     this.active.set(callId, next)
     this.thinkingActive = false
     this.thinkingText = ''
+    this.idleSinceMs = null
+    this.heldActivity = { ...describeToolActivity(next.name, next.argsText), startRef: next.startedAt }
   }
 
   toolFinished(callId: string): void {
+    const finished = this.active.get(callId)
+    if (finished === undefined) return
     this.active.delete(callId)
+    if (this.active.size === 0) {
+      this.heldActivity = { ...describeToolActivity(finished.name, finished.argsText), startRef: finished.startedAt }
+      this.idleSinceMs = this.now()
+    }
   }
 
   thinkingDelta(text: string): void {
     if (text === '') return
-    if (!this.thinkingActive) this.thinkingStartedAt = this.now()
+    const nowMs = this.now()
+    if (!this.thinkingActive) this.thinkingStartedAt = nowMs
     this.thinkingActive = true
     this.thinkingText = (this.thinkingText + text).slice(-20000)
     this.assistantOutputSeen = false
+    this.idleSinceMs = nowMs
+    const headline = extractThinkingHeadline(this.thinkingText)
+    this.heldActivity = {
+      group: 'thinking',
+      label: 'Thinking…',
+      ...(headline !== undefined ? { target: headline } : {}),
+      startRef: this.thinkingStartedAt,
+    }
   }
 
   setThinkingText(text: string): void {
@@ -483,10 +531,19 @@ export class LiveActivityBar implements Component {
       this.thinkingText = ''
       return
     }
-    if (!this.thinkingActive) this.thinkingStartedAt = this.now()
+    const nowMs = this.now()
+    if (!this.thinkingActive) this.thinkingStartedAt = nowMs
     this.thinkingActive = true
     this.thinkingText = text.slice(-20000)
     this.assistantOutputSeen = false
+    this.idleSinceMs = nowMs
+    const headline = extractThinkingHeadline(this.thinkingText)
+    this.heldActivity = {
+      group: 'thinking',
+      label: 'Thinking…',
+      ...(headline !== undefined ? { target: headline } : {}),
+      startRef: this.thinkingStartedAt,
+    }
   }
 
   assistantDelta(text: string): void {
@@ -508,6 +565,8 @@ export class LiveActivityBar implements Component {
     if (!this.running) {
       this.running = true
       this.turnStartedAt = this.now()
+      this.heldActivity = null
+      this.idleSinceMs = null
     }
     this.assistantOutputSeen = false
   }
@@ -520,21 +579,15 @@ export class LiveActivityBar implements Component {
     this.assistantOutputSeen = false
     this.running = false
     this.turnStartedAt = 0
+    this.heldActivity = null
+    this.idleSinceMs = null
+    this.wavePhase = 0
+    this.calmMix = 0
   }
 
   invalidate(): void {}
 
-  render(width: number): readonly string[] {
-    const w = Math.max(1, safeFloor(width, 1))
-    if (this.maxRows <= 0) return []
-
-    const nowMs = this.now()
-    let group: ActivityGroup
-    let label: string
-    let target: string | undefined
-    let extraCount = 0
-    let startRef = nowMs
-
+  private resolveActivity(nowMs: number): ResolvedActivity | null {
     if (this.active.size > 0) {
       let main: ActiveToolState | undefined
       let earliestStart = Infinity
@@ -542,33 +595,71 @@ export class LiveActivityBar implements Component {
         if (!main || entry.seq > main.seq) main = entry
         if (entry.startedAt < earliestStart) earliestStart = entry.startedAt
       }
-      if (!main) return []
-      const info = classifyToolActivity(main.name, main.argsText)
-      const isSkill = main.name.trim().toLowerCase() === 'skill'
-      group = info.group
-      label = isSkill && info.target !== undefined ? 'skill ·' : info.verb
-      target = info.target
-      extraCount = this.active.size - 1
-      startRef = earliestStart
-    } else if (this.thinkingActive && !this.assistantOutputSeen) {
-      group = 'thinking'
-      label = 'Thinking…'
-      target = extractThinkingHeadline(this.thinkingText)
-      startRef = this.thinkingStartedAt
-    } else if (this.running && !this.assistantOutputSeen) {
-      group = 'waiting'
-      label = 'Waiting…'
-      startRef = this.turnStartedAt > 0 ? this.turnStartedAt : nowMs
-    } else {
-      return []
+      if (!main) return null
+      return {
+        ...describeToolActivity(main.name, main.argsText),
+        startRef: earliestStart,
+        extraCount: this.active.size - 1,
+      }
     }
 
+    if (this.assistantOutputSeen) return null
+
+    if (this.running) {
+      if (
+        this.heldActivity !== null &&
+        this.idleSinceMs !== null &&
+        nowMs - this.idleSinceMs < WAITING_HOLD_MS
+      ) {
+        return { ...this.heldActivity, extraCount: 0 }
+      }
+      return {
+        group: 'waiting',
+        label: 'Waiting…',
+        startRef: this.turnStartedAt > 0 ? this.turnStartedAt : nowMs,
+        extraCount: 0,
+      }
+    }
+
+    if (this.thinkingActive) {
+      const headline = extractThinkingHeadline(this.thinkingText)
+      return {
+        group: 'thinking',
+        label: 'Thinking…',
+        ...(headline !== undefined ? { target: headline } : {}),
+        startRef: this.thinkingStartedAt,
+        extraCount: 0,
+      }
+    }
+    return null
+  }
+
+  advanceTick(): void {
+    const activity = this.resolveActivity(this.now())
+    if (activity === null) return
+    this.wavePhase = advanceWavePhase(this.wavePhase, activity.group)
+    const targetCalm = activity.group === 'waiting' ? 1 : 0
+    if (this.calmMix < targetCalm) this.calmMix = Math.min(targetCalm, this.calmMix + CALM_MIX_STEP)
+    else if (this.calmMix > targetCalm) this.calmMix = Math.max(targetCalm, this.calmMix - CALM_MIX_STEP)
+  }
+
+  render(width: number): readonly string[] {
+    const w = Math.max(1, safeFloor(width, 1))
+    if (this.maxRows <= 0) return []
+
+    const nowMs = this.now()
+    const activity = this.resolveActivity(nowMs)
+    if (activity === null) return []
+
     const tick = Math.max(0, Math.floor(nowMs / 80))
-    const elapsedSec = Math.max(0, Math.floor((nowMs - startRef) / 1000))
-    const parts: string[] = [renderBeachSurfWave(tick, group), renderShimmerLabel(label, tick, group)]
-    const cleanTarget = target?.replace(/\s+/g, ' ').trim()
+    const elapsedSec = Math.max(0, Math.floor((nowMs - activity.startRef) / 1000))
+    const parts: string[] = [
+      renderBeachSurfWaveAtPhase(this.wavePhase, activity.group, { calmMix: this.calmMix }),
+      renderShimmerLabel(activity.label, tick, activity.group),
+    ]
+    const cleanTarget = activity.target?.replace(/\s+/g, ' ').trim()
     if (cleanTarget) parts.push(semantic.processMuted(cleanTarget))
-    if (extraCount > 0) parts.push(semantic.processMuted(`(+${extraCount})`))
+    if (activity.extraCount > 0) parts.push(semantic.processMuted(`(+${activity.extraCount})`))
     parts.push(semantic.processMuted(`(${elapsedSec}s · esc to interrupt)`))
 
     return [truncateToWidth(parts.join(' '), w, '')]
