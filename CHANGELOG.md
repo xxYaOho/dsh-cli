@@ -6,6 +6,7 @@
 
 ### Added
 
+- TUI 分栏引用评论工作台（Quote Split Review）：主屏按 `Ctrl+L`（同时兼容 Kitty 协议 `Cmd+L`/`Super+L`）进入 Alternate Screen 响应式分栏（宽屏左右分栏、窄屏自动上下分栏），支持鼠标拖选与键盘 `v` 行选且不弹窗打断、显式 `Ctrl+L` 生成右侧引用卡、左右锚点双向联动、选择性发送（保留未勾选草稿）、一键全发、防误碰二次确认清理（全清/仅清未勾选），以及主屏输入框右上角 `Quote +N` / `Quote sel/total` 草稿徽标与自动 Markdown 合并发送，同时保持主屏 Inline 零清屏闪烁（`clear2J=0, clear3J=0`）。
 - 独立 TypeScript 终端客户端 `dst`（`dsh-cli`），采用 Route B 架构：`@earendil-works/pi-tui` Inline Normal Buffer 前端进程 + 独立 POSIX 进程组托管的 DSH Cordis Bridge 子进程（经 `0600` Unix Domain Socket NDJSON 通信）。
 - 底部固定输入区（`ViewportSpacer`）与 Claude Code / Codex 风格布局：顶部保留不可变 `BannerHeader`（内置 Sketch `LOGO-v2` 16x12 半块像素 Logo），底部固定输入框与单行状态栏，全尺寸终端保持零清屏闪烁与 Ghostty 原生滚动复制。
 - 独立用户设置文件 `$DSH_HOME/config/dsh-cli/settings.json`（对齐 DSH 单一根目录规范，兼容旧 `~/.config/dsh-cli/prefs.json` 只读回退迁移），统一承载 `defaults`（默认模型、推理强度、权限、预设模式）与持久化 `providers`（内置 pi-ai 目录厂商与自定义兼容网关，零明文密钥）。

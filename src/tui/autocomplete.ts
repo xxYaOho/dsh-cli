@@ -4,7 +4,9 @@ import {
   CURSOR_MARKER,
   Editor,
   fuzzyFilter,
+  stripTerminalSequences,
   truncateToWidth,
+  visibleWidth,
   type AutocompleteItem,
   type AutocompleteProvider,
   type AutocompleteSuggestions,
@@ -14,6 +16,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
+import { paint } from './theme.js'
 
 // Type-only guard: SkillCatalogEntry lives in protocol/types, not pi-tui.
 export interface SkillSuggestionSource {
@@ -283,10 +286,16 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
 
 export type DshEditorOptions = EditorOptions
 
+export interface QuoteBadgeSummary {
+  selected: number
+  total: number
+}
+
 export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
   private maxTotalRows: number
+  private quoteSummary: QuoteBadgeSummary | null = null
   onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
@@ -294,6 +303,26 @@ export class DshEditor extends Editor {
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
     this.maxTotalRows = 13
+  }
+
+  setQuoteSummary(summary: QuoteBadgeSummary | null): void {
+    this.quoteSummary = summary
+  }
+
+  protected override renderTopBorder(width: number, hiddenLineCount: number): string {
+    const summary = this.quoteSummary
+    if (!summary || summary.total <= 0) return super.renderTopBorder(width, hiddenLineCount)
+    const badgeText =
+      summary.selected === summary.total
+        ? ` Quote +${summary.total} `
+        : ` Quote ${summary.selected}/${summary.total} `
+    const badgeW = visibleWidth(badgeText)
+    if (width < badgeW + 2) return super.renderTopBorder(width, hiddenLineCount)
+    const leftLen = width - badgeW - 2
+    const basePlain = stripTerminalSequences(super.renderTopBorder(width, hiddenLineCount))
+    const left = truncateToWidth(basePlain, leftLen, '')
+    const badge = paint(badgeText, { color: '#38bdf8', bg: '#1e293b', bold: true, mode: 'truecolor' })
+    return `${this.borderColor(left)}${badge}${this.borderColor('──')}`
   }
 
   private get internals(): EditorInternals {

@@ -26,6 +26,8 @@ import {
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
+import { QuoteReviewController, isQuoteTriggerKey } from './quote-review.js'
+import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './quote-store.js'
 import {
   computeMutableBandBudget,
   TranscriptContainer,
@@ -79,6 +81,7 @@ export class DshTuiApp {
   readonly transcript: TranscriptContainer
   readonly toolBox: WindowedToolBox
   readonly statusBar: StatusBar
+  readonly quoteStore: QuoteStore = new QuoteStore()
 
   private readonly engine: ClientEngine
   private readonly initResult: RuntimeInitResult
@@ -112,6 +115,10 @@ export class DshTuiApp {
   private lastModelEfforts: { provider: string; model: string; efforts: ReasoningEffortOption[] } | null = null
   private readonly followUpQueue: FollowUpItem[] = []
   private activeOverlay: SelectOverlayController | null = null
+  private readonly sessionHistory: QuoteHistoryMessage[] = []
+  private activeHistoryAssistant: QuoteHistoryMessage | null = null
+  private review: QuoteReviewController | null = null
+  private splitActive = false
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
   private readonly unsubscribeInput: () => void
@@ -152,6 +159,10 @@ export class DshTuiApp {
     }
 
     this.editor = new DshEditor(this.tui, editorTheme, { paddingX: 1 })
+    this.quoteStore.onChange = () => {
+      this.syncQuoteBadge()
+      if (!this.splitActive && !this.disposed) this.scheduleRender()
+    }
     this.cardSlot = new InlineCardSlot(this.tui, this.editor)
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
@@ -226,6 +237,10 @@ export class DshTuiApp {
     return this.followUpQueue.length
   }
 
+  get isQuoteReviewOpen(): boolean {
+    return this.splitActive
+  }
+
   getBudget(): MutableBandBudget {
     return this.lastBudget
   }
@@ -259,7 +274,7 @@ export class DshTuiApp {
     this.spinnerTimer = setInterval(() => {
       if (this.runningState) {
         this.statusBar.advanceSpinner()
-        this.tui.requestRender()
+        if (!this.splitActive) this.tui.requestRender()
       }
     }, 80)
     this.spinnerTimer.unref()
@@ -275,7 +290,13 @@ export class DshTuiApp {
     this.unsubscribeEvent()
     this.unsubscribeDisconnect()
     this.activeOverlay?.close()
-    this.tui.stop()
+    if (this.review) {
+      this.review.dispose()
+      this.review = null
+      this.splitActive = false
+    } else {
+      this.tui.stop()
+    }
   }
 
   async exitGracefully(): Promise<void> {
@@ -296,6 +317,7 @@ export class DshTuiApp {
         this.lastFinishedTurnId = null
         this.activeAssistantMd = null
         this.activeThinkingMd = null
+        this.activeHistoryAssistant = null
         this.assistantText = ''
         this.thinkingText = ''
         this.toolBox.clear()
@@ -312,6 +334,12 @@ export class DshTuiApp {
           this.activeThinkingMd.setText(this.thinkingText)
         } else {
           this.assistantText += event.text
+          if (!this.activeHistoryAssistant) {
+            const entry: QuoteHistoryMessage = { role: 'assistant', text: '' }
+            this.sessionHistory.push(entry)
+            this.activeHistoryAssistant = entry
+          }
+          this.activeHistoryAssistant.text = this.assistantText
           if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
           this.activeAssistantMd.setText(this.assistantText)
         }
@@ -333,6 +361,7 @@ export class DshTuiApp {
         this.toolBox.toolFinished(event.callId)
         this.activeAssistantMd = null
         this.activeThinkingMd = null
+        this.activeHistoryAssistant = null
         this.assistantText = ''
         this.thinkingText = ''
         this.transcript.appendToolSummary(
@@ -413,6 +442,7 @@ export class DshTuiApp {
         this.turnId = null
         this.activeAssistantMd = null
         this.activeThinkingMd = null
+        this.activeHistoryAssistant = null
         this.toolBox.clear()
         this.closeCardAndRestoreFocus()
         this.statusBar.setRunning(false)
@@ -464,6 +494,11 @@ export class DshTuiApp {
 
   private handleKeyPriority(data: string): { consume?: boolean } | undefined {
     if (this.disposed) return { consume: true }
+
+    if (isQuoteTriggerKey(data)) {
+      this.openQuoteReview()
+      return { consume: true }
+    }
 
     if (matchesKey(data, 'shift+tab')) {
       void this.cyclePermissionPreset()
@@ -557,6 +592,57 @@ export class DshTuiApp {
     return this.handleSubmittedInput(raw)
   }
 
+  openQuoteReview(): void {
+    if (this.disposed || this.splitActive) return
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    this.editor.closeAutocomplete()
+    const review = new QuoteReviewController(this.tui.terminal, this.quoteStore, {
+      history: this.sessionHistory.map((m) => ({ ...m })),
+      onBack: () => {
+        this.resumeFromQuoteReview(true)
+      },
+      onSend: (items) => {
+        this.resumeFromQuoteReview(false)
+        const markdown = assembleQuotesMarkdown(items)
+        void this.handleSubmittedInput(markdown)
+      },
+    })
+    this.review = review
+    this.splitActive = true
+    this.tui.stop({ preserveScreen: true })
+    review.open()
+  }
+
+  private resumeFromQuoteReview(showStashHint: boolean): void {
+    this.review = null
+    this.splitActive = false
+    this.syncQuoteBadge()
+    this.tui.start()
+    this.tui.setFocus(this.editor)
+    if (showStashHint) {
+      const remaining = this.quoteStore.size
+      this.statusBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用草稿` : null)
+    } else {
+      this.statusBar.setHint(null)
+    }
+    this.applyBudget()
+    this.tui.renderNow()
+  }
+
+  private syncQuoteBadge(): void {
+    const total = this.quoteStore.size
+    if (total > 0) {
+      this.editor.setQuoteSummary({ selected: this.quoteStore.selectedCount, total })
+    } else {
+      this.editor.setQuoteSummary(null)
+    }
+  }
+
   private async handleSubmittedInput(raw: string): Promise<void> {
     if (this.disposed) return
     const knownSkills = this.skillsCatalog.map((s) => s.name)
@@ -567,8 +653,13 @@ export class DshTuiApp {
       return
     }
 
-    if (!parsed.text) return
-    const item: FollowUpItem = { text: parsed.text, files: parsed.files }
+    let text = parsed.text
+    if (this.quoteStore.selectedCount > 0) {
+      const quotes = this.quoteStore.takeSelected()
+      text = assembleQuotesMarkdown(quotes, parsed.text)
+    }
+    if (!text) return
+    const item: FollowUpItem = { text, files: parsed.files }
     if (this.runningState || this.cancellingState) {
       this.followUpQueue.push(item)
       this.statusBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
@@ -583,6 +674,7 @@ export class DshTuiApp {
     this.cancellingState = false
     this.statusBar.setRunning(true)
     this.transcript.appendUserMessage(item.text)
+    this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
     this.scheduleRender()
@@ -940,6 +1032,9 @@ export class DshTuiApp {
       this.syncSkills(res.skills)
       this.toolBox.clear()
       this.followUpQueue.length = 0
+      this.sessionHistory.length = 0
+      this.activeHistoryAssistant = null
+      this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
       this.statusBar.setHint(null)
@@ -1005,6 +1100,9 @@ export class DshTuiApp {
       this.syncSkills(res.skills)
       this.toolBox.clear()
       this.followUpQueue.length = 0
+      this.sessionHistory.length = 0
+      this.activeHistoryAssistant = null
+      this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
       this.statusBar.setHint(null)
@@ -1046,6 +1144,9 @@ export class DshTuiApp {
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
+      this.sessionHistory.length = 0
+      this.activeHistoryAssistant = null
+      this.quoteStore.clearAll()
       this.statusBar.setStatus(this.currentStatus)
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)
@@ -1062,8 +1163,12 @@ export class DshTuiApp {
     }
     for (const turn of history.turns as HistoryTurn[]) {
       this.transcript.appendUserMessage(turn.userText)
+      if (turn.userText) this.sessionHistory.push({ role: 'user', text: turn.userText })
       if (turn.thinkingText) this.transcript.appendThinking(turn.thinkingText)
-      if (turn.assistantText) this.transcript.appendAssistantMarkdown(turn.assistantText)
+      if (turn.assistantText) {
+        this.transcript.appendAssistantMarkdown(turn.assistantText)
+        this.sessionHistory.push({ role: 'assistant', text: turn.assistantText })
+      }
       for (const tool of turn.tools) {
         this.transcript.appendToolSummary(`${tool.name}: ${tool.summary}`, tool.ok, tool.diffs)
       }
@@ -1139,7 +1244,7 @@ export class DshTuiApp {
   }
 
   private scheduleRender(): void {
-    if (this.disposed) return
+    if (this.disposed || this.splitActive) return
     this.applyBudget()
     this.tui.requestRender()
   }
