@@ -6,9 +6,9 @@
 
 ### Added
 
-- Codex 风格过程流 TUI：思考折叠、连续只读探索归并、编辑单行 Diff 摘要与 2 行状态栏（权限/Plan/Mode 与上下文进度条）。
-- `Ctrl+T` 过程详单工作台（Alternate Screen）：完整展示思考原文、工具参数、无截断行级 Diff、失败与挂起态，副屏期间冻结主屏并延迟重放后台事件。
-- 三色四韵律 `B1 Gentle Surf` 拍岸浪花活动指示，按思考、探索、执行与等待切换色板与波形节奏。
+- Codex 风格过程流 TUI：主屏 1 行阶段汇总（`Thought for Xs` / `Worked for Xs · N commands · M reads · J skills`）、单行文件编辑 Diff 摘要与失败报错显露、过程块内部零空行，以及 2 行自适应底栏（模型/分支/路径 + 权限/Plan/Mode，第 2 行左动态显隐 `ctrl+t 展开过程`/瞬时提示、右自适应 `context`/`ctx` 10 格 `U+25AE`/`U+25AF` 进度条，矮屏自动降级 1 行）。
+- `Ctrl+T` 过程详单工作台（Alternate Screen）：完整展示思考原文、工具参数、`skill`/`bash` 语义摘要、无截断行级 Diff、失败与挂起态，实时会话与 `/resume` 历史完全同构，副屏期间冻结主屏活动块并延迟重放后台事件以维持零清屏（`clear2J=0, clear3J=0`）。
+- 三色四韵律 `B1 Gentle Surf` 连续相位拍岸浪花活动指示：按思考（DSH 蓝舒缓拍岸）、查阅（清透青平缓小浪）、行动（暖琥珀急浪）与等待（清透青平稳涌动海面）切换色板与波形速率，跨状态切换保持相位连续不中断，并内置 3 秒状态滞回缓冲防短暂间隙闪现。
 - TUI 分栏引用评论工作台（Quote Split Review）：主屏按 `Ctrl+L`（同时兼容 Kitty 协议 `Cmd+L`/`Super+L`）进入 Alternate Screen 响应式分栏（宽屏左右分栏、窄屏自动上下分栏），支持鼠标拖选与键盘 `v` 行选且不弹窗打断、显式 `Ctrl+L` 生成右侧引用卡、左右锚点双向联动、选择性发送（保留未勾选草稿）、一键全发、防误碰二次确认清理（全清/仅清未勾选），以及主屏输入框右上角 `Quote +N` / `Quote sel/total` 草稿徽标与自动 Markdown 合并发送，同时保持主屏 Inline 零清屏闪烁（`clear2J=0, clear3J=0`）。
 - 独立 TypeScript 终端客户端 `dst`（`dsh-cli`），采用 Route B 架构：`@earendil-works/pi-tui` Inline Normal Buffer 前端进程 + 独立 POSIX 进程组托管的 DSH Cordis Bridge 子进程（经 `0600` Unix Domain Socket NDJSON 通信）。
 - 底部固定输入区（`ViewportSpacer`）与 Claude Code / Codex 风格布局：顶部保留不可变 `BannerHeader`（内置 Sketch `LOGO-v2` 16x12 半块像素 Logo），底部固定输入框与单行状态栏，全尺寸终端保持零清屏闪烁与 Ghostty 原生滚动复制。
@@ -34,6 +34,8 @@
 
 ### Fixed
 
+- 修复支持 Kitty Keyboard Protocol Flag 2 的终端（如 Ghostty/Rex）中按键松手事件（Key Release）未被主屏与副屏输入监听过滤，导致按 `Ctrl+T` 秒关详单、按 `Space` 秒折叠及单次 `Ctrl+C` 误触发退出的问题。
+- 修复 DSH `auto-review` 与 `sandbox` 审批请求携带多语言对象 `displayReason` 导致 `ApprovalCard` 渲染抛出未捕获异常，以及 `onFatal` 与 `bin/dst.js` 退出竞态吞掉错误栈导致静默自动退出的问题。
 - 修复启用 `@deepseek-ai/dsh-sdk-preset` 后因 Host 顶层 `skill-filesystem` 被禁用、Bridge 仅在 `runtime.init` 无 `scope` 查询 `ctx.skills.list()` 导致无法加载 `~/.agents/skills` 及项目级技能目录的问题；改为在 `session.create` / `session.resume` / `worktree.action` 携带当前 `scope: agent` 与 `cwd` 拉取并同步刷新 TUI 技能补全目录。
 - 修复空闲态键入 `/`（如 `/pro`）及 `@` 时因编辑器预算未同步更新导致补全下拉列表被裁为 0 行的问题。
 - 修复 `ephemeral-credentials.yaml` 缺少 DSH `0.3.0-rc.2` 要求的 `version: 1` 头、异步发轮状态竞态、`/new` 与 `/clear` 连续会话 `turnId` 去重碰撞、断连日志路径截断、非断连报错误判及 `waitForSocketAndConnect` 未解包 `ProtocolError.cause` 错误码导致瞬态重试失效等问题。
