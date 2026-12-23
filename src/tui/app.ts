@@ -14,7 +14,7 @@ import {
   type BridgeEvent,
   type ClientEngine,
   type DisconnectInfo,
-  type HistoryTurn,
+  type HistoryToolEntry,
   type McpServerStatus,
   type ReasoningEffortOption,
   type RuntimeInitResult,
@@ -25,7 +25,14 @@ import {
 } from '../protocol/types.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
+import { classifyToolActivity } from './activity-wave.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
+import { ProcessInspectorController } from './process-inspector.js'
+import {
+  TurnProcessStore,
+  type ProcessBlock,
+  type ProcessTurnEndReason,
+} from './process-store.js'
 import { QuoteReviewController, isQuoteTriggerKey } from './quote-review.js'
 import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './quote-store.js'
 import {
@@ -73,7 +80,24 @@ interface FollowUpItem {
   files: string[]
 }
 
+type DeferredMainOp =
+  | { kind: 'process'; block: ProcessBlock }
+  | { kind: 'assistant-delta'; text: string }
+  | { kind: 'close-assistant' }
+  | { kind: 'user'; text: string }
+  | { kind: 'notice'; text: string }
+  | { kind: 'error'; text: string }
+  | { kind: 'divider'; label: string }
+  | { kind: 'card'; card: ApprovalCard | QuestionCard; hint: string }
+
 const DOUBLE_CTRL_C_MS = 1500
+
+function formatToolSummary(tool: HistoryToolEntry): string {
+  const base = tool.finished === false
+    ? `${tool.name}: interrupted/pending`
+    : `${tool.name}: ${tool.summary}`
+  return tool.error !== undefined && tool.error !== '' ? `${base} — ${tool.error}` : base
+}
 
 export class DshTuiApp {
   readonly tui: TuiMainScreen
@@ -86,6 +110,7 @@ export class DshTuiApp {
   private readonly engine: ClientEngine
   private readonly initResult: RuntimeInitResult
   private readonly options: DshTuiAppOptions
+  private readonly processStore = new TurnProcessStore()
   private readonly cardSlot: InlineCardSlot
   private readonly spacer: ViewportSpacer
   private readonly autocompleteProvider: DshAutocompleteProvider
@@ -102,11 +127,11 @@ export class DshTuiApp {
   private started = false
   private inBudgetSync = false
   private turnId: string | null = null
+  private pendingTurnUserText: string | null = null
   private lastFinishedTurnId: string | null = null
   private activeAssistantMd: Markdown | null = null
-  private activeThinkingMd: Markdown | null = null
-  private assistantText = ''
-  private thinkingText = ''
+  private activeAssistantSegmentText = ''
+  private assistantTurnText = ''
   private pendingPlanTarget: boolean | null = null
   private lastCtrlCAt = 0
   private hintTimer: ReturnType<typeof setTimeout> | null = null
@@ -119,6 +144,9 @@ export class DshTuiApp {
   private activeHistoryAssistant: QuoteHistoryMessage | null = null
   private review: QuoteReviewController | null = null
   private splitActive = false
+  private inspector: ProcessInspectorController | null = null
+  private inspectorActive = false
+  private readonly deferredMainOps: DeferredMainOp[] = []
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
   private readonly unsubscribeInput: () => void
@@ -241,6 +269,10 @@ export class DshTuiApp {
     return this.splitActive
   }
 
+  get isProcessInspectorOpen(): boolean {
+    return this.inspectorActive
+  }
+
   getBudget(): MutableBandBudget {
     return this.lastBudget
   }
@@ -272,10 +304,10 @@ export class DshTuiApp {
     this.tui.start()
     this.tui.setFocus(this.editor)
     this.spinnerTimer = setInterval(() => {
-      if (this.runningState) {
-        this.statusBar.advanceSpinner()
-        if (!this.splitActive) this.tui.requestRender()
-      }
+      if (!this.runningState || this.splitActive || this.inspectorActive) return
+      this.statusBar.advanceSpinner()
+      this.advanceActivityTick()
+      this.tui.requestRender()
     }, 80)
     this.spinnerTimer.unref()
     this.tui.requestRender()
@@ -290,13 +322,18 @@ export class DshTuiApp {
     this.unsubscribeEvent()
     this.unsubscribeDisconnect()
     this.activeOverlay?.close()
-    if (this.review) {
+    if (this.inspectorActive) {
+      this.inspector?.dispose()
+      this.inspector = null
+      this.inspectorActive = false
+    } else if (this.review) {
       this.review.dispose()
       this.review = null
       this.splitActive = false
     } else {
       this.tui.stop()
     }
+    this.deferredMainOps.length = 0
   }
 
   async exitGracefully(): Promise<void> {
@@ -309,70 +346,86 @@ export class DshTuiApp {
   handleEvent(event: BridgeEvent): void {
     if (this.disposed) return
     switch (event.kind) {
-      case 'turn.started':
+      case 'turn.started': {
         if (event.sessionId && event.sessionId !== this.currentSessionId) break
         this.runningState = true
         this.cancellingState = false
         this.turnId = event.turnId
         this.lastFinishedTurnId = null
+        const userText = this.pendingTurnUserText ?? ''
+        this.pendingTurnUserText = null
         this.activeAssistantMd = null
-        this.activeThinkingMd = null
+        this.activeAssistantSegmentText = ''
         this.activeHistoryAssistant = null
-        this.assistantText = ''
-        this.thinkingText = ''
-        this.toolBox.clear()
+        this.assistantTurnText = ''
+        this.processStore.startTurn(event.turnId, userText)
+        this.toolBox.setRunning(true)
         this.statusBar.setRunning(true)
         this.statusBar.setHint(null)
         this.scheduleRender()
         break
+      }
 
       case 'text.delta': {
         if (event.turnId !== this.turnId && this.turnId !== null) break
         if (event.channel === 'thinking') {
-          this.thinkingText += event.text
-          if (!this.activeThinkingMd) this.activeThinkingMd = this.transcript.appendAssistantMarkdown('')
-          this.activeThinkingMd.setText(this.thinkingText)
+          const blocks = this.processStore.appendThinkingDelta(event.text)
+          this.flushPendingProcessBlocks(blocks)
+          this.toolBox.thinkingDelta(event.text)
         } else {
-          this.assistantText += event.text
+          this.assistantTurnText += event.text
           if (!this.activeHistoryAssistant) {
             const entry: QuoteHistoryMessage = { role: 'assistant', text: '' }
             this.sessionHistory.push(entry)
             this.activeHistoryAssistant = entry
           }
-          this.activeHistoryAssistant.text = this.assistantText
-          if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
-          this.activeAssistantMd.setText(this.assistantText)
+          this.activeHistoryAssistant.text = this.assistantTurnText
+          const blocks = this.processStore.appendAssistantDelta(event.text)
+          this.flushPendingProcessBlocks(blocks)
+          this.toolBox.assistantDelta(event.text)
+          this.dispatchMainOp({ kind: 'assistant-delta', text: event.text })
         }
         this.scheduleRender()
         break
       }
 
-      case 'tool.call.delta':
+      case 'tool.call.delta': {
+        this.processStore.recordToolDelta(event.callId, event.name, event.argumentsDelta)
         this.toolBox.toolCallDelta(event.callId, event.name, event.argumentsDelta)
         this.scheduleRender()
         break
+      }
 
-      case 'tool.started':
+      case 'tool.started': {
         this.toolBox.toolStarted(event.callId, event.name, event.argumentsJson)
+        const blocks = this.processStore.recordToolStarted({
+          callId: event.callId,
+          name: event.name,
+          argumentsJson: event.argumentsJson,
+        })
+        this.flushPendingProcessBlocks(blocks)
         this.scheduleRender()
         break
+      }
 
-      case 'tool.finished':
+      case 'tool.finished': {
         this.toolBox.toolFinished(event.callId)
-        this.activeAssistantMd = null
-        this.activeThinkingMd = null
-        this.activeHistoryAssistant = null
-        this.assistantText = ''
-        this.thinkingText = ''
-        this.transcript.appendToolSummary(
-          `${event.name}: ${event.error ? `${event.summary} — ${event.error}` : event.summary}`,
-          event.ok,
-          event.diffs,
-        )
+        const blocks = this.processStore.recordToolFinished({
+          callId: event.callId,
+          name: event.name,
+          ok: event.ok,
+          summary: event.summary,
+          ...(event.diffs !== undefined ? { diffs: event.diffs } : {}),
+          ...(event.error !== undefined ? { error: event.error } : {}),
+        })
+        this.flushPendingProcessBlocks(blocks)
+        this.finishAssistantSegment()
         this.scheduleRender()
         break
+      }
 
       case 'approval.requested': {
+        this.flushPendingProcessBlocks()
         const card = new ApprovalCard(
           {
             requestId: event.requestId,
@@ -390,14 +443,13 @@ export class DshTuiApp {
             },
           },
         )
-        this.cardSlot.mount(card)
-        this.editor.disableSubmit = true
-        this.statusBar.setHint('审批待处理 · Esc 取消轮次')
+        this.dispatchMainOp({ kind: 'card', card, hint: '审批待处理 · Esc 取消轮次' })
         this.scheduleRender()
         break
       }
 
       case 'question.requested': {
+        this.flushPendingProcessBlocks()
         const card = new QuestionCard(
           event.requestId,
           event.questions,
@@ -414,9 +466,7 @@ export class DshTuiApp {
             },
           },
         )
-        this.cardSlot.mount(card)
-        this.editor.disableSubmit = true
-        this.statusBar.setHint('问卷待回答 · Esc 取消轮次')
+        this.dispatchMainOp({ kind: 'card', card, hint: '问卷待回答 · Esc 取消轮次' })
         this.scheduleRender()
         break
       }
@@ -437,20 +487,23 @@ export class DshTuiApp {
         const finishKey = `${this.currentSessionId}:${event.turnId}`
         if (finishKey === this.lastFinishedTurnId) break
         this.lastFinishedTurnId = finishKey
+        const reason: ProcessTurnEndReason = event.reason
+        this.flushPendingProcessBlocks()
+        this.dispatchProcessBlocks(this.processStore.finishTurn(reason))
         this.runningState = false
         this.cancellingState = false
         this.turnId = null
-        this.activeAssistantMd = null
-        this.activeThinkingMd = null
-        this.activeHistoryAssistant = null
+        this.finishAssistantSegment()
+        this.toolBox.setRunning(false)
         this.toolBox.clear()
         this.closeCardAndRestoreFocus()
+        this.dropDeferredCardOps()
         this.statusBar.setRunning(false)
         this.statusBar.setHint(null)
         if (event.reason === 'cancelled') {
-          this.transcript.appendNotice('本轮已取消')
+          this.dispatchMainOp({ kind: 'notice', text: '本轮已取消' })
         } else if (event.reason === 'error') {
-          this.transcript.appendError(`本轮出错: ${event.error ?? '未知错误'}`)
+          this.dispatchMainOp({ kind: 'error', text: `本轮出错: ${event.error ?? '未知错误'}` })
         }
         this.applyBudget()
         this.scheduleRender()
@@ -458,25 +511,33 @@ export class DshTuiApp {
         break
       }
     }
+    this.inspector?.refresh()
   }
 
   private handleDisconnect(info: DisconnectInfo): void {
     if (this.disposed || this.disconnecting) return
     this.disconnecting = true
+    this.flushPendingProcessBlocks()
+    this.dispatchProcessBlocks(this.processStore.finishTurn('error'))
+    this.pendingTurnUserText = null
     this.runningState = false
     this.cancellingState = false
     this.followUpQueue.length = 0
+    this.finishAssistantSegment()
+    this.toolBox.setRunning(false)
     this.toolBox.clear()
     this.closeCardAndRestoreFocus()
+    this.dropDeferredCardOps()
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.statusBar.setRunning(false)
     this.statusBar.setHint('后端已断开')
     const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
-    this.transcript.appendError(`后端连接已断开: ${info.reason}${codePart}`)
+    this.dispatchMainOp({ kind: 'error', text: `后端连接已断开: ${info.reason}${codePart}` })
     if (info.logPath) {
-      this.transcript.appendNotice(`日志: ${info.logPath}`)
+      this.dispatchMainOp({ kind: 'notice', text: `日志: ${info.logPath}` })
     }
-    this.tui.requestRender()
+    this.scheduleRender()
+    this.inspector?.refresh()
   }
 
   private appendRpcFailure(err: unknown): void {
@@ -488,12 +549,17 @@ export class DshTuiApp {
       this.handleDisconnect({ reason: message })
       return
     }
-    this.transcript.appendError(`操作失败: ${message}`)
+    this.dispatchMainOp({ kind: 'error', text: `操作失败: ${message}` })
     this.scheduleRender()
   }
 
   private handleKeyPriority(data: string): { consume?: boolean } | undefined {
     if (this.disposed) return { consume: true }
+
+    if (matchesKey(data, 'ctrl+t') || data === '\x14') {
+      this.openProcessInspector()
+      return { consume: true }
+    }
 
     if (isQuoteTriggerKey(data)) {
       this.openQuoteReview()
@@ -558,7 +624,7 @@ export class DshTuiApp {
       if (this.hintTimer) clearTimeout(this.hintTimer)
       this.hintTimer = setTimeout(() => {
         this.statusBar.setHint(null)
-        if (!this.disposed) this.tui.requestRender()
+        this.scheduleRender()
       }, DOUBLE_CTRL_C_MS)
       this.hintTimer.unref()
       this.scheduleRender()
@@ -575,16 +641,25 @@ export class DshTuiApp {
     try {
       const res = await this.engine.cancelTurn({ sessionId: this.currentSessionId })
       if (!res.cancelled && this.runningState) {
+        this.flushPendingProcessBlocks()
+        this.dispatchProcessBlocks(this.processStore.finishTurn('cancelled'))
         this.runningState = false
         this.cancellingState = false
+        this.turnId = null
+        this.finishAssistantSegment()
+        this.toolBox.setRunning(false)
         this.toolBox.clear()
+        this.closeCardAndRestoreFocus()
+        this.dropDeferredCardOps()
         this.statusBar.setRunning(false)
         this.statusBar.setHint(null)
         this.scheduleRender()
+        this.inspector?.refresh()
       }
     } catch (err) {
       this.cancellingState = false
       this.appendRpcFailure(err)
+      this.inspector?.refresh()
     }
   }
 
@@ -593,7 +668,7 @@ export class DshTuiApp {
   }
 
   openQuoteReview(): void {
-    if (this.disposed || this.splitActive) return
+    if (this.disposed || this.splitActive || this.inspectorActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -601,6 +676,7 @@ export class DshTuiApp {
     }
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.editor.closeAutocomplete()
+    this.freezeActiveAssistantForOverlay()
     const review = new QuoteReviewController(this.tui.terminal, this.quoteStore, {
       history: this.sessionHistory.map((m) => ({ ...m })),
       onBack: () => {
@@ -618,19 +694,56 @@ export class DshTuiApp {
     review.open()
   }
 
+  openProcessInspector(): void {
+    if (this.disposed || this.inspectorActive || this.splitActive) return
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    this.editor.closeAutocomplete()
+    this.freezeActiveAssistantForOverlay()
+    this.inspectorActive = true
+    this.tui.stop({ preserveScreen: true })
+    const inspector = new ProcessInspectorController(this.tui.terminal, {
+      getTurns: () => this.processStore.turns,
+      isRunning: () => this.runningState,
+      onCancelTurn: () => {
+        void this.requestCancelTurn()
+      },
+      onClose: () => {
+        this.resumeFromProcessInspector()
+      },
+    })
+    this.inspector = inspector
+    inspector.open()
+  }
+
   private resumeFromQuoteReview(showStashHint: boolean): void {
     this.review = null
     this.splitActive = false
     this.syncQuoteBadge()
+    this.replayDeferredMainOps()
     this.tui.start()
-    this.tui.setFocus(this.editor)
+    this.applyBudget()
+    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
     if (showStashHint) {
       const remaining = this.quoteStore.size
       this.statusBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用草稿` : null)
     } else {
       this.statusBar.setHint(null)
     }
+    this.tui.renderNow()
+  }
+
+  private resumeFromProcessInspector(): void {
+    this.inspector = null
+    this.inspectorActive = false
+    this.replayDeferredMainOps()
+    this.tui.start()
     this.applyBudget()
+    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
     this.tui.renderNow()
   }
 
@@ -673,7 +786,8 @@ export class DshTuiApp {
     this.runningState = true
     this.cancellingState = false
     this.statusBar.setRunning(true)
-    this.transcript.appendUserMessage(item.text)
+    this.pendingTurnUserText = item.text
+    this.dispatchMainOp({ kind: 'user', text: item.text })
     this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
@@ -686,9 +800,20 @@ export class DshTuiApp {
         mode: 'followup',
       })
     } catch (err) {
+      this.pendingTurnUserText = null
+      this.flushPendingProcessBlocks()
+      this.dispatchProcessBlocks(this.processStore.finishTurn('error'))
       this.runningState = false
+      this.cancellingState = false
+      this.turnId = null
+      this.finishAssistantSegment()
+      this.toolBox.setRunning(false)
+      this.toolBox.clear()
+      this.closeCardAndRestoreFocus()
+      this.dropDeferredCardOps()
       this.statusBar.setRunning(false)
       this.appendRpcFailure(err)
+      this.inspector?.refresh()
     }
   }
 
@@ -1033,7 +1158,11 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.activeAssistantMd = null
+      this.activeAssistantSegmentText = ''
+      this.assistantTurnText = ''
       this.activeHistoryAssistant = null
+      this.processStore.clear()
       this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
@@ -1101,7 +1230,11 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.activeAssistantMd = null
+      this.activeAssistantSegmentText = ''
+      this.assistantTurnText = ''
       this.activeHistoryAssistant = null
+      this.processStore.clear()
       this.quoteStore.clearAll()
       this.editor.setText('')
       this.statusBar.setRunning(false)
@@ -1145,6 +1278,9 @@ export class DshTuiApp {
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.sessionHistory.length = 0
+      this.activeAssistantMd = null
+      this.activeAssistantSegmentText = ''
+      this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.quoteStore.clearAll()
       this.statusBar.setStatus(this.currentStatus)
@@ -1161,17 +1297,42 @@ export class DshTuiApp {
     if (history.omittedTurns > 0) {
       this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
     }
-    for (const turn of history.turns as HistoryTurn[]) {
+    this.processStore.importResumeHistory(history.turns)
+    for (const turn of this.processStore.turns) {
       this.transcript.appendUserMessage(turn.userText)
       if (turn.userText) this.sessionHistory.push({ role: 'user', text: turn.userText })
-      if (turn.thinkingText) this.transcript.appendThinking(turn.thinkingText)
-      if (turn.assistantText) {
-        this.transcript.appendAssistantMarkdown(turn.assistantText)
-        this.sessionHistory.push({ role: 'assistant', text: turn.assistantText })
+      let pendingExplore: HistoryToolEntry[] = []
+      const flushExplore = (): void => {
+        if (pendingExplore.length === 0) return
+        this.transcript.appendExploreGroup(pendingExplore)
+        pendingExplore = []
       }
-      for (const tool of turn.tools) {
-        this.transcript.appendToolSummary(`${tool.name}: ${tool.summary}`, tool.ok, tool.diffs)
+      for (const step of turn.steps) {
+        if (step.kind === 'thinking') {
+          flushExplore()
+          this.transcript.appendThinkingFolded(step.durationMs)
+          continue
+        }
+        if (step.kind === 'assistant') {
+          flushExplore()
+          this.transcript.appendAssistantMarkdown(step.text)
+          if (step.text) this.sessionHistory.push({ role: 'assistant', text: step.text })
+          continue
+        }
+        const tool = step.tool
+        const activity = classifyToolActivity(tool.name, tool.argumentsJson)
+        if (activity.readOnlyExplore && tool.ok) {
+          pendingExplore.push(tool)
+          continue
+        }
+        flushExplore()
+        if (activity.verb === 'Editing' && tool.ok && tool.diffs !== undefined && tool.diffs.length > 0) {
+          this.transcript.appendEditedSummary(tool.diffs)
+        } else {
+          this.transcript.appendToolSummary(formatToolSummary(tool), tool.finished !== false && tool.ok, tool.diffs)
+        }
       }
+      flushExplore()
     }
   }
 
@@ -1225,6 +1386,7 @@ export class DshTuiApp {
     this.lastBudget = b
 
     this.toolBox.setMaxRows(b.toolBoxMaxRows)
+    this.statusBar.setMaxRows(b.statusBarRows)
     this.cardSlot.setBandHidden(b.mode === 'tiny')
     const activeCard = this.cardSlot.activeCard as (typeof this.cardSlot.activeCard & { setMaxRows?: (r: number) => void }) | null
     activeCard?.setMaxRows?.(b.cardMaxRows)
@@ -1243,8 +1405,113 @@ export class DshTuiApp {
     return b
   }
 
+  private freezeActiveAssistantForOverlay(): void {
+    this.activeAssistantMd = null
+    this.activeAssistantSegmentText = ''
+  }
+
+  private finishAssistantSegment(): void {
+    this.dispatchMainOp({ kind: 'close-assistant' })
+    this.assistantTurnText = ''
+    this.activeHistoryAssistant = null
+  }
+
+  private flushPendingProcessBlocks(blocks?: readonly ProcessBlock[]): void {
+    if (blocks !== undefined) {
+      this.dispatchProcessBlocks(blocks)
+      return
+    }
+    this.dispatchProcessBlocks([
+      ...this.processStore.flushThinking(),
+      ...this.processStore.flushExploreGroup(),
+    ])
+  }
+
+  private dispatchProcessBlocks(blocks: readonly ProcessBlock[]): void {
+    for (const block of blocks) this.dispatchMainOp({ kind: 'process', block })
+  }
+
+  private dispatchMainOp(op: DeferredMainOp): void {
+    if (this.splitActive || this.inspectorActive) {
+      this.deferredMainOps.push(op)
+      return
+    }
+    this.applyMainOp(op)
+  }
+
+  private applyMainOp(op: DeferredMainOp): void {
+    switch (op.kind) {
+      case 'process':
+        this.appendProcessBlock(op.block)
+        break
+      case 'assistant-delta':
+        this.activeAssistantSegmentText += op.text
+        if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
+        this.activeAssistantMd.setText(this.activeAssistantSegmentText)
+        break
+      case 'close-assistant':
+        this.activeAssistantMd = null
+        this.activeAssistantSegmentText = ''
+        break
+      case 'user':
+        this.transcript.appendUserMessage(op.text)
+        break
+      case 'notice':
+        this.transcript.appendNotice(op.text)
+        break
+      case 'error':
+        this.transcript.appendError(op.text)
+        break
+      case 'divider':
+        this.transcript.appendDivider(op.label)
+        break
+      case 'card':
+        this.editor.disableSubmit = true
+        this.statusBar.setHint(op.hint)
+        this.cardSlot.mount(op.card)
+        break
+    }
+  }
+
+  private appendProcessBlock(block: ProcessBlock): void {
+    if (block.kind === 'thinking') {
+      this.transcript.appendThinkingFolded(block.durationMs)
+      return
+    }
+    if (block.kind === 'explore') {
+      this.transcript.appendExploreGroup(block)
+      return
+    }
+    if (block.kind === 'edited') {
+      this.transcript.appendEditedSummary(block.tool.diffs ?? [])
+      return
+    }
+    this.transcript.appendToolSummary(
+      formatToolSummary(block.tool),
+      block.tool.finished !== false && block.tool.ok,
+      block.tool.diffs,
+    )
+  }
+
+  private replayDeferredMainOps(): void {
+    if (this.deferredMainOps.length === 0) return
+    const ops = this.deferredMainOps.splice(0)
+    for (const op of ops) this.applyMainOp(op)
+  }
+
+  private dropDeferredCardOps(): void {
+    for (let index = this.deferredMainOps.length - 1; index >= 0; index -= 1) {
+      if (this.deferredMainOps[index]?.kind === 'card') this.deferredMainOps.splice(index, 1)
+    }
+  }
+
+  private advanceActivityTick(): void {
+    const activity = this.toolBox as WindowedToolBox & { advanceTick?: () => void }
+    activity.advanceTick?.()
+  }
+
   private scheduleRender(): void {
-    if (this.disposed || this.splitActive) return
+    if (this.disposed || this.splitActive || this.inspectorActive) return
     this.applyBudget()
     this.tui.requestRender()
   }
