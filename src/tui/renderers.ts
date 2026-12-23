@@ -7,9 +7,19 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from '@earendil-works/pi-tui'
-import type { FileDiff } from '../protocol/types.js'
+import type { FileDiff, HistoryToolEntry } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
-import { markdownTheme, paint, semantic } from './theme.js'
+import { countDiffStats, computeLineChanges } from './diff-lines.js'
+import {
+  classifyToolActivity,
+  extractThinkingHeadline,
+  renderBeachSurfWave,
+  renderShimmerLabel,
+  type ActivityGroup,
+} from './activity-wave.js'
+import { markdownTheme, paint, paintUserBand, semantic } from './theme.js'
+
+export { computeLineChanges, type DiffLine } from './diff-lines.js'
 
 export type MutableBandMode = 'tiny' | 'card' | 'normal'
 
@@ -31,11 +41,15 @@ export interface MutableBandBudget {
   totalMutableRows: number
 }
 
+function safeFloor(value: number, fallback = 1): number {
+  return Math.floor(Number.isFinite(value) ? value : fallback)
+}
+
 export function computeMutableBandBudget(
   terminalRows: number,
   state: MutableBandBudgetState = {},
 ): MutableBandBudget {
-  const rows = Math.floor(terminalRows)
+  const rows = safeFloor(terminalRows, 1)
 
   if (rows <= 6) {
     return {
@@ -52,7 +66,7 @@ export function computeMutableBandBudget(
   }
 
   if (state.cardActive) {
-    const desiredCardRows = Math.max(2, Math.floor(state.desiredCardRows ?? 6))
+    const desiredCardRows = Math.max(2, safeFloor(state.desiredCardRows ?? 6, 6))
     const cardMaxRows = Math.max(2, Math.min(desiredCardRows, rows - 3))
     return {
       mode: 'card',
@@ -67,27 +81,30 @@ export function computeMutableBandBudget(
     }
   }
 
-  const editorMaxRows = Math.min(8, Math.max(1, Math.floor((rows - 2) * 0.45)))
-  const autocompleteMaxRows = Math.min(6, Math.max(0, rows - 2 - editorMaxRows))
+  const statusBarRows = rows >= 10 ? 2 : 1
+  const bodyBudgetRows = Math.max(1, rows - 1 - statusBarRows)
+  const editorMaxRows = Math.min(8, bodyBudgetRows, Math.max(1, Math.floor(bodyBudgetRows * 0.45)))
+  const autocompleteMaxRows = Math.min(6, Math.max(0, bodyBudgetRows - editorMaxRows))
   const editorCapacity = editorMaxRows + autocompleteMaxRows
   const fallbackOccupied = Math.min(3, editorMaxRows)
   const editorOccupiedRows = Math.min(
     editorCapacity,
-    Math.max(0, Math.floor(state.editorOccupiedRows ?? fallbackOccupied)),
+    bodyBudgetRows,
+    Math.max(0, safeFloor(state.editorOccupiedRows ?? fallbackOccupied, fallbackOccupied)),
   )
   const toolBoxMaxRows =
-    rows < 10 ? 0 : Math.min(10, Math.max(0, rows - 2 - editorOccupiedRows))
+    rows < 10 ? 0 : Math.min(10, Math.max(0, bodyBudgetRows - editorOccupiedRows))
 
   return {
     mode: 'normal',
     terminalRows: rows,
-    statusBarRows: 1,
+    statusBarRows,
     editorMaxRows,
     autocompleteMaxRows,
     editorOccupiedRows,
     toolBoxMaxRows,
     cardMaxRows: 0,
-    totalMutableRows: 1 + editorOccupiedRows + toolBoxMaxRows,
+    totalMutableRows: statusBarRows + editorOccupiedRows + toolBoxMaxRows,
   }
 }
 
@@ -107,7 +124,7 @@ class ImmutableBlock implements Component {
   }
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(width))
+    const w = Math.max(1, safeFloor(width, 1))
     if (this.cachedWidth === w) return this.cached
     const out: string[] = []
     for (const line of this.rawLines) {
@@ -128,6 +145,63 @@ export function createImmutableBlock(lines: readonly string[], wrap = true): Com
   return new ImmutableBlock(lines, wrap)
 }
 
+class UserMessageBlock implements Component {
+  private readonly lines: readonly string[]
+  private cachedWidth = -1
+  private cached: readonly string[] = []
+
+  constructor(text: string) {
+    this.lines = text.split('\n').map((line) => line.replace(/\t/g, '   '))
+  }
+
+  invalidate(): void {
+    this.cachedWidth = -1
+  }
+
+  render(width: number): readonly string[] {
+    const w = Math.max(1, safeFloor(width, 1))
+    if (this.cachedWidth === w) return this.cached
+    const contentWidth = Math.max(1, w - 2)
+    const out: string[] = []
+    let firstRow = true
+    for (const line of this.lines) {
+      const wrapped = wrapTextWithAnsi(line, contentWidth)
+      const segments = wrapped.length > 0 ? wrapped : ['']
+      for (const seg of segments) {
+        const prefix = firstRow ? semantic.userPrefix('› ') : '  '
+        firstRow = false
+        out.push(paintUserBand(truncateToWidth(prefix + seg, w, ''), w))
+      }
+    }
+    if (out.length === 0) out.push(paintUserBand('', w))
+    this.cachedWidth = w
+    this.cached = out
+    return out
+  }
+}
+
+export class AssistantMarkdownBlock extends Markdown {
+  constructor(initialText = '') {
+    super(initialText, 0, 0, markdownTheme)
+  }
+
+  override render(width: number): readonly string[] {
+    const w = Math.max(1, safeFloor(width, 1))
+    if (w <= 2) {
+      return super.render(w).map((line) => truncateToWidth(line, w, ''))
+    }
+    return super
+      .render(w - 2)
+      .map((line, idx) => truncateToWidth((idx === 0 ? '• ' : '  ') + line, w, ''))
+  }
+}
+
+function basenameOf(p: string): string {
+  const clean = p.replace(/\/+$/, '')
+  const parts = clean.split('/').filter(Boolean)
+  return parts[parts.length - 1] ?? clean ?? p
+}
+
 export class TranscriptContainer extends Container {
   private logicalBlocks = 0
 
@@ -135,14 +209,20 @@ export class TranscriptContainer extends Container {
     return this.logicalBlocks
   }
 
-  appendBanner(banner: BannerHeader): void {
-    this.addChild(banner)
+  private appendLogical(view: Component): void {
+    if (this.logicalBlocks > 0) {
+      this.addChild(new ImmutableBlock([''], false))
+    }
+    this.addChild(view)
     this.logicalBlocks += 1
+  }
+
+  appendBanner(banner: BannerHeader): void {
+    this.appendLogical(banner)
   }
 
   resetWithBanner(banner: BannerHeader): void {
     this.clear()
-    this.logicalBlocks = 0
     this.appendBanner(banner)
   }
 
@@ -152,64 +232,93 @@ export class TranscriptContainer extends Container {
   }
 
   appendView(view: Component): void {
-    this.addChild(view)
-    this.logicalBlocks += 1
+    this.appendLogical(view)
   }
 
   appendUserMessage(text: string): Component {
-    const lines = text.split('\n').map((line, idx) => (idx === 0 ? `${paint('❯ ', { color: 4, bold: true })}${line}` : `  ${line}`))
-    const block = new ImmutableBlock(lines, true)
-    this.addChild(block)
-    this.logicalBlocks += 1
+    const block = new UserMessageBlock(text)
+    this.appendLogical(block)
     return block
   }
 
   appendThinking(text: string): Component {
     const block = new ImmutableBlock([semantic.muted(`思考: ${text}`)], true)
-    this.addChild(block)
-    this.logicalBlocks += 1
+    this.appendLogical(block)
+    return block
+  }
+
+  appendThinkingFolded(durationMs: number): Component {
+    const ms = Number.isFinite(durationMs) ? durationMs : 0
+    const seconds = Math.max(0, Math.round(ms / 1000))
+    const block = new ImmutableBlock([semantic.processMuted(`▸ Thought for ${seconds}s`)], false)
+    this.appendLogical(block)
     return block
   }
 
   appendAssistantMarkdown(initialText = ''): Markdown {
-    const md = new Markdown(initialText, 0, 0, markdownTheme)
-    this.addChild(md)
-    this.logicalBlocks += 1
+    const md = new AssistantMarkdownBlock(initialText)
+    this.appendLogical(md)
     return md
   }
 
-  appendToolSummary(summary: string, ok = true, diffs?: FileDiff[]): void {
+  appendExploreGroup(group: { kind?: 'explore'; tools: readonly HistoryToolEntry[] } | readonly HistoryToolEntry[]): Component {
+    const tools: readonly HistoryToolEntry[] = Array.isArray(group)
+      ? group
+      : (group as { tools: readonly HistoryToolEntry[] }).tools
+    let files = 0
+    let searches = 0
+    const labels: string[] = []
+    for (const tool of tools) {
+      const activity = classifyToolActivity(tool.name, tool.argumentsJson)
+      if (activity.verb === 'Searching' || activity.verb === 'Browsing') searches += 1
+      else files += 1
+      const rawTarget = activity.target?.replace(/\s+/g, ' ').trim() ?? ''
+      const label = rawTarget
+        ? (/^[^\s]+\/[^\s]+$/.test(rawTarget) ? basenameOf(rawTarget) : rawTarget)
+        : tool.name
+      labels.push(label)
+    }
+    const headline = semantic.processMuted(`• Explored ${files} files, ${searches} searches`)
+    const shown = labels.slice(0, 8).join(', ')
+    const more = labels.length > 8 ? `, +${labels.length - 8}` : ''
+    const subline = semantic.processMuted(`  ${shown !== '' ? `${shown}${more}` : 'no files or searches'}`)
+    const block = new ImmutableBlock([headline, subline], false)
+    this.appendLogical(block)
+    return block
+  }
+
+  appendEditedSummary(diffs: readonly FileDiff[]): Component {
+    const lines = diffs.map((d) => {
+      const { adds, dels } = countDiffStats(d)
+      return `${semantic.processMuted('• Edited')} ${d.path} (${paint(`+${adds}`, { color: 2 })} ${paint(`-${dels}`, { color: 1 })})`
+    })
+    const block = new ImmutableBlock(lines, false)
+    this.appendLogical(block)
+    return block
+  }
+
+  appendToolSummary(summary: string, ok = true, _diffs?: FileDiff[]): void {
     const mark = ok ? paint('✓ ', { color: 2 }) : paint('✗ ', { color: 1 })
     const clean = summary.replace(/\s+/g, ' ').trim()
-    const block = new ImmutableBlock([`${mark}${clean}`], false)
-    this.addChild(block)
-    if (diffs && diffs.length > 0) {
-      this.addChild(new FileDiffComponent(diffs))
-    }
-    this.logicalBlocks += 1
+    const text = ok ? semantic.processMuted(clean) : paint(clean, { color: 1 })
+    const block = new ImmutableBlock([`${mark}${text}`], false)
+    this.appendLogical(block)
   }
 
   appendNotice(text: string): void {
-    const block = new ImmutableBlock([semantic.muted(text)], true)
-    this.addChild(block)
-    this.logicalBlocks += 1
+    this.appendLogical(new ImmutableBlock([semantic.muted(text)], true))
   }
 
   appendError(text: string): void {
-    const block = new ImmutableBlock([paint(text, { color: 1 })], true)
-    this.addChild(block)
-    this.logicalBlocks += 1
+    this.appendLogical(new ImmutableBlock([paint(text, { color: 1 })], true))
   }
 
   appendDivider(label: string): void {
-    const block = new ImmutableBlock([semantic.accent(`── ${label} ──`)], false)
-    this.addChild(block)
-    this.logicalBlocks += 1
+    this.appendLogical(new ImmutableBlock([semantic.accent(`── ${label} ──`)], false))
   }
 
   appendStaticLines(lines: readonly string[]): void {
-    this.addChild(new ImmutableBlock(lines, true))
-    this.logicalBlocks += 1
+    this.appendLogical(new ImmutableBlock(lines, true))
   }
 }
 
@@ -219,18 +328,35 @@ export interface ToolProgressEntry {
   argsText: string
 }
 
-export class WindowedToolBox implements Component {
-  private readonly active = new Map<string, ToolProgressEntry>()
+interface ActiveToolState extends ToolProgressEntry {
+  startedAt: number
+  seq: number
+}
+
+export interface LiveActivityBarOptions {
+  now?: () => number
+}
+
+export class LiveActivityBar implements Component {
+  private readonly active = new Map<string, ActiveToolState>()
+  private readonly now: () => number
   private maxRows = 10
-  private cachedKey = ''
-  private cached: readonly string[] = []
+  private seqCounter = 0
+  private thinkingActive = false
+  private thinkingText = ''
+  private thinkingStartedAt = 0
+  private assistantOutputSeen = false
+
+  constructor(options: LiveActivityBarOptions = {}) {
+    this.now = options.now ?? Date.now
+  }
 
   get activeCount(): number {
     return this.active.size
   }
 
   setMaxRows(maxRows: number): void {
-    this.maxRows = Math.max(0, Math.floor(maxRows))
+    this.maxRows = Math.max(0, safeFloor(maxRows, 0))
   }
 
   getMaxRows(): number {
@@ -238,81 +364,134 @@ export class WindowedToolBox implements Component {
   }
 
   toolCallDelta(callId: string, name: string | undefined, argumentsDelta: string): void {
+    if (callId === '') return
     const prev = this.active.get(callId)
-    const nextName = name ?? prev?.name ?? 'tool'
-    const nextArgs = ((prev?.argsText ?? '') + argumentsDelta).slice(-400)
-    this.active.set(callId, { callId, name: nextName, argsText: nextArgs })
+    const nowMs = this.now()
+    const next: ActiveToolState = {
+      callId,
+      name: name ?? prev?.name ?? 'tool',
+      argsText: ((prev?.argsText ?? '') + argumentsDelta).slice(0, 4000),
+      startedAt: prev ? Math.min(prev.startedAt, nowMs) : nowMs,
+      seq: ++this.seqCounter,
+    }
+    this.active.delete(callId)
+    this.active.set(callId, next)
   }
 
   toolStarted(callId: string, name: string, argumentsJson: string): void {
-    this.active.set(callId, { callId, name, argsText: argumentsJson.slice(-400) })
+    if (callId === '') return
+    const prev = this.active.get(callId)
+    const nowMs = this.now()
+    const next: ActiveToolState = {
+      callId,
+      name,
+      argsText: argumentsJson !== '' ? argumentsJson.slice(0, 4000) : (prev?.argsText ?? ''),
+      startedAt: prev ? Math.min(prev.startedAt, nowMs) : nowMs,
+      seq: ++this.seqCounter,
+    }
+    this.active.delete(callId)
+    this.active.set(callId, next)
+    this.thinkingActive = false
+    this.thinkingText = ''
   }
 
   toolFinished(callId: string): void {
     this.active.delete(callId)
   }
 
+  thinkingDelta(text: string): void {
+    if (text === '') return
+    if (!this.thinkingActive) this.thinkingStartedAt = this.now()
+    this.thinkingActive = true
+    this.thinkingText = (this.thinkingText + text).slice(-20000)
+    this.assistantOutputSeen = false
+  }
+
+  setThinkingText(text: string): void {
+    if (text === '') {
+      this.thinkingActive = false
+      this.thinkingText = ''
+      return
+    }
+    if (!this.thinkingActive) this.thinkingStartedAt = this.now()
+    this.thinkingActive = true
+    this.thinkingText = text.slice(-20000)
+    this.assistantOutputSeen = false
+  }
+
+  assistantDelta(text: string): void {
+    if (text === '') return
+    this.assistantOutputSeen = true
+    this.thinkingActive = false
+    this.thinkingText = ''
+  }
+
+  setAssistantOutput(seen = true): void {
+    this.assistantOutputSeen = seen
+  }
+
+  setRunning(running: boolean): void {
+    if (!running) this.clear()
+    else this.assistantOutputSeen = false
+  }
+
   clear(): void {
     this.active.clear()
+    this.thinkingActive = false
+    this.thinkingText = ''
+    this.thinkingStartedAt = 0
+    this.assistantOutputSeen = false
   }
 
-  invalidate(): void {
-    this.cachedKey = ''
-  }
+  invalidate(): void {}
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(width))
-    if (this.maxRows <= 0 || this.active.size === 0) {
-      this.cachedKey = `empty:${this.maxRows}`
-      this.cached = []
-      return this.cached
+    const w = Math.max(1, safeFloor(width, 1))
+    if (this.maxRows <= 0) return []
+
+    const nowMs = this.now()
+    let group: ActivityGroup
+    let label: string
+    let target: string | undefined
+    let extraCount = 0
+    let startRef = nowMs
+
+    if (this.active.size > 0) {
+      let main: ActiveToolState | undefined
+      let earliestStart = Infinity
+      for (const entry of this.active.values()) {
+        if (!main || entry.seq > main.seq) main = entry
+        if (entry.startedAt < earliestStart) earliestStart = entry.startedAt
+      }
+      if (!main) return []
+      const info = classifyToolActivity(main.name, main.argsText)
+      group = info.group
+      label = info.verb
+      target = info.target
+      extraCount = this.active.size - 1
+      startRef = earliestStart
+    } else if (this.thinkingActive && !this.assistantOutputSeen) {
+      group = 'thinking'
+      label = 'Thinking…'
+      target = extractThinkingHeadline(this.thinkingText)
+      startRef = this.thinkingStartedAt
+    } else {
+      return []
     }
-    const all: string[] = []
-    for (const entry of this.active.values()) {
-      const compactArgs = entry.argsText.replace(/\s+/g, ' ').trim()
-      all.push(`${semantic.accent('⠋')} ${paint(entry.name, { bold: true })}${compactArgs ? ' ' + semantic.muted(compactArgs) : ''}`)
-    }
-    const visible = all.slice(-this.maxRows)
-    const key = `${this.maxRows}|${w}|${all.join('\n')}`
-    if (key === this.cachedKey) return this.cached
-    this.cachedKey = key
-    this.cached = visible.map((l) => truncateToWidth(l, w, ''))
-    return this.cached
+
+    const tick = Math.max(0, Math.floor(nowMs / 80))
+    const elapsedSec = Math.max(0, Math.floor((nowMs - startRef) / 1000))
+    const parts: string[] = [renderBeachSurfWave(tick, group), renderShimmerLabel(label, tick, group)]
+    const cleanTarget = target?.replace(/\s+/g, ' ').trim()
+    if (cleanTarget) parts.push(semantic.processMuted(cleanTarget))
+    if (extraCount > 0) parts.push(semantic.processMuted(`(+${extraCount})`))
+    parts.push(semantic.processMuted(`(${elapsedSec}s · esc to interrupt)`))
+
+    return [truncateToWidth(parts.join(' '), w, '')]
   }
 }
 
-export interface DiffLine {
-  kind: 'add' | 'del' | 'ctx'
-  text: string
-}
-
-export function computeLineChanges(oldText: string | null, newText: string): DiffLine[] {
-  const oldLines = oldText === null || oldText === '' ? [] : oldText.split('\n')
-  const newLines = newText === '' ? [] : newText.split('\n')
-  if (oldText === null) return newLines.map((t) => ({ kind: 'add' as const, text: t }))
-
-  let prefix = 0
-  while (prefix < oldLines.length && prefix < newLines.length && oldLines[prefix] === newLines[prefix]) {
-    prefix++
-  }
-  let oldEnd = oldLines.length
-  let newEnd = newLines.length
-  while (
-    oldEnd > prefix &&
-    newEnd > prefix &&
-    oldLines[oldEnd - 1] === newLines[newEnd - 1]
-  ) {
-    oldEnd--
-    newEnd--
-  }
-
-  const out: DiffLine[] = []
-  for (let i = 0; i < prefix; i++) out.push({ kind: 'ctx', text: oldLines[i] ?? '' })
-  for (let i = prefix; i < oldEnd; i++) out.push({ kind: 'del', text: oldLines[i] ?? '' })
-  for (let i = prefix; i < newEnd; i++) out.push({ kind: 'add', text: newLines[i] ?? '' })
-  for (let i = oldEnd; i < oldLines.length; i++) out.push({ kind: 'ctx', text: oldLines[i] ?? '' })
-  return out
-}
+export class WindowedToolBox extends LiveActivityBar {}
 
 const MAX_DIFF_BODY_LINES = 120
 
@@ -347,7 +526,7 @@ export class FileDiffComponent implements Component {
   }
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(width))
+    const w = Math.max(1, safeFloor(width, 1))
     if (this.cachedWidth === w) return this.cached
     this.cachedWidth = w
     this.cached = this.lines.map((l) => truncateToWidth(l, w, ''))
@@ -359,11 +538,6 @@ export function textBlock(text: string): Component {
   return new Text(text)
 }
 
-/**
- * Dynamic vertical spacer between append-only transcript and bottom-docked input band.
- * Keeps the input area pinned to the bottom of the terminal viewport (like Claude Code / Codex)
- * and shrinks to 0 rows once transcript fills the screen, preserving zero full-screen clears.
- */
 export class ViewportSpacer implements Component {
   constructor(
     private readonly getTerminalRows: () => number,
