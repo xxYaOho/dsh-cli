@@ -371,9 +371,9 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
   let accountWatchController: AbortController | null = null
 
   const accountService = (): DshDeepSeekAccount | undefined =>
-    getOptionalService<DshDeepSeekAccount>(ctx, 'deepseekAccount') ?? ctx.deepseekAccount
+    ctx.get !== undefined ? getOptionalService<DshDeepSeekAccount>(ctx, 'deepseekAccount') : ctx.deepseekAccount
   const webServerService = (): DshWebServer | undefined =>
-    getOptionalService<DshWebServer>(ctx, 'webServer') ?? ctx.webServer
+    ctx.get !== undefined ? getOptionalService<DshWebServer>(ctx, 'webServer') : ctx.webServer
   const requireAccountService = (): DshDeepSeekAccount => {
     const account = accountService()
     if (account === undefined) {

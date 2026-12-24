@@ -289,13 +289,14 @@ async function runAuthMode(
   locale: 'zh' | 'en',
 ): Promise<RunCliResult> {
   const command = config.authCommand ?? 'login'
+  const needsWebServer = command === 'login'
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
   const supervisor = new DshSupervisor({
-    config: { ...config, enableWebServer: true },
+    config: { ...config, enableWebServer: needsWebServer },
     mcpServers: compiledMcp.servers,
     env: options.env,
     keepLogsOnExit: options.keepLogsOnExit,
-    enableWebServer: true,
+    enableWebServer: needsWebServer,
   })
   const backend = await supervisor.start()
 
@@ -715,14 +716,7 @@ export async function runCli(
     try {
       accountState = await activeBackend.engine.accountState({ includeDetails: false })
     } catch {
-      // Bridge reads ctx.webServer when mapping account state; restart once with webServer mounted.
-      await activeBackend.shutdown()
-      activeBackend = await startBackend(true)
-      try {
-        accountState = await activeBackend.engine.accountState({ includeDetails: false })
-      } catch {
-        accountState = { status: 'signed-out', attempt: null, webServerReady: false }
-      }
+      accountState = { status: 'signed-out', attempt: null, webServerReady: false }
     }
 
     const providers = activeBackend.initResult.providers
