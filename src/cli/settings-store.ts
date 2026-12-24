@@ -546,13 +546,24 @@ export function removeUserProvider(
   const loaded = loadUserSettings(configDir, options)
   const nextProviders = { ...(loaded.settings.providers ?? {}) }
   delete nextProviders[providerId]
-  const next: DshCliSettings = {
-    version: 1,
-    ...(loaded.settings.defaults && Object.keys(loaded.settings.defaults).length > 0
-      ? { defaults: loaded.settings.defaults }
-      : {}),
-    ...(Object.keys(nextProviders).length > 0 ? { providers: nextProviders } : {}),
-  }
+  const next: DshCliSettings = { ...loaded.settings, version: 1 }
+  if (Object.keys(nextProviders).length > 0) next.providers = nextProviders
+  else delete next.providers
+  saveUserSettings(configDir, next)
+  return next
+}
+
+export function resetUserDefaultKey(
+  configDir: string,
+  key: keyof SettingsDefaults,
+  options: { legacyPrefsPath?: string } = {},
+): DshCliSettings {
+  const loaded = loadUserSettings(configDir, options)
+  const nextDefaults: SettingsDefaults = { ...(loaded.settings.defaults ?? {}) }
+  delete nextDefaults[key]
+  const next: DshCliSettings = { ...loaded.settings, version: 1 }
+  if (Object.keys(nextDefaults).length > 0) next.defaults = nextDefaults
+  else delete next.defaults
   saveUserSettings(configDir, next)
   return next
 }

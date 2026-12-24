@@ -6,6 +6,8 @@ import test from 'node:test'
 import {
   SettingsStoreError,
   loadUserSettings,
+  removeUserProvider,
+  resetUserDefaultKey,
   saveUserDefaults,
   saveUserSettings,
   upsertUserProvider,
@@ -96,5 +98,41 @@ test('settings validation still rejects invalid known fields when preserving unk
       }),
     )
     assert.throws(() => loadUserSettings(dir), SettingsStoreError)
+  })
+})
+
+test('removeUserProvider and resetUserDefaultKey preserve unknown top-level fields and clean empty containers', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    const base = {
+      version: 1,
+      futureTopLevel: { keep: [1, 2, 3] },
+      defaults: { provider: 'gw', model: 'm1', futureDefault: 'keep' },
+      providers: {
+        gw: { baseURL: 'https://gw.example.com/v1', headers: { 'X-K': 'v' } },
+      },
+    }
+    fs.writeFileSync(settingsPath, JSON.stringify(base), 'utf8')
+
+    const removed = removeUserProvider(dir, 'gw')
+    assert.deepEqual(JSON.parse(JSON.stringify(removed)).futureTopLevel, { keep: [1, 2, 3] })
+    const diskAfterRemove = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(diskAfterRemove.futureTopLevel, { keep: [1, 2, 3] })
+    assert.deepEqual(diskAfterRemove.providers, undefined)
+    assert.equal('providers' in removed, false, 'returned settings omits providers when empty')
+    assert.deepEqual(removed.defaults, { provider: 'gw', model: 'm1', futureDefault: 'keep' })
+
+    fs.writeFileSync(settingsPath, JSON.stringify({ ...base, defaults: { model: 'm1', futureDefault: 'keep' } }), 'utf8')
+    const reset1 = resetUserDefaultKey(dir, 'model')
+    const disk1 = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(disk1.futureTopLevel, { keep: [1, 2, 3] })
+    assert.deepEqual(disk1.defaults, { futureDefault: 'keep' })
+    assert.deepEqual(reset1.defaults, { futureDefault: 'keep' })
+    assert.deepEqual(disk1.providers, base.providers)
+
+    resetUserDefaultKey(dir, 'futureDefault' as never)
+    const diskEmptyDefs = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(diskEmptyDefs.futureTopLevel, { keep: [1, 2, 3] })
+    assert.equal('defaults' in diskEmptyDefs, false)
   })
 })

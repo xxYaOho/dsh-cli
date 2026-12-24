@@ -31,6 +31,7 @@ import {
   loadProjectConfig,
   loadUserSettings,
   removeUserProvider,
+  resetUserDefaultKey,
   resolveLegacyPrefsPath,
   saveUserSettings,
   upsertUserProvider,
@@ -535,18 +536,8 @@ async function runSettingMode(
     return next
   }
 
-  const resetDefaultKey = (key: keyof SettingsDefaults): DshCliSettings => {
-    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
-    const nextDefaults: SettingsDefaults = { ...(current.defaults ?? {}) }
-    delete nextDefaults[key]
-    const next: DshCliSettings = {
-      version: 1,
-      ...(Object.keys(nextDefaults).length > 0 ? { defaults: nextDefaults } : {}),
-      ...(current.providers && Object.keys(current.providers).length > 0 ? { providers: current.providers } : {}),
-    }
-    saveUserSettings(config.configDir, next)
-    return next
-  }
+  const resetDefaultKey = (key: keyof SettingsDefaults): DshCliSettings =>
+    resetUserDefaultKey(config.configDir, key, { legacyPrefsPath })
 
   const settingApp = new DshSettingApp({
     version: readCliVersion(),
