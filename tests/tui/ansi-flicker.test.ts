@@ -1759,3 +1759,25 @@ test('AltScreen main <-> Sidebar / ProcessInspector shared handoff has zero 1049
     await h.close()
   }
 })
+
+test('prefs save failure surfaces visible notice instead of silent catch (MINOR)', async () => {
+  const h = await createHarness({
+    cols: 100,
+    rows: 30,
+    appOptions: {
+      onSavePrefs: async () => {
+        throw new Error('disk full simulate')
+      },
+    },
+  })
+  try {
+    await h.app.submitPrompt('/effort low')
+    assert.equal(h.app.status.effort, 'low')
+    await waitFor(() => transcriptPlain(h.app, 200).includes('保存偏好失败'), 1000, 'prefs save failure notice')
+    const plain = transcriptPlain(h.app, 200)
+    assert.ok(plain.includes('disk full simulate'), plain)
+    assert.equal(h.app.isRunning, false)
+  } finally {
+    await h.close()
+  }
+})

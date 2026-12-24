@@ -1364,7 +1364,12 @@ export class DshTuiApp {
 
   private maybeSavePrefs(prefs: SavePrefsPayload): void {
     if (this.options.ephemeral || !this.options.onSavePrefs) return
-    void Promise.resolve(this.options.onSavePrefs(prefs)).catch(() => {})
+    void Promise.resolve(this.options.onSavePrefs(prefs)).catch((err: unknown) => {
+      if (this.disposed) return
+      const message = err instanceof Error ? err.message : String(err)
+      this.transcript.appendNotice(`保存偏好失败: ${message}`)
+      this.scheduleRender()
+    })
   }
 
   get skills(): readonly SkillCatalogEntry[] {
