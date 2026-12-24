@@ -18,8 +18,14 @@ import {
   type AccountStateResult,
   type DshCliSettings,
   type SettingsDefaults,
+  type SettingsProviderConfig,
 } from '../../dist/protocol/types.js'
-import { DshSettingApp, buildSettingPathEntries } from '../../dist/tui/setting-app.js'
+import {
+  CustomProviderWizard,
+  DshSettingApp,
+  buildSettingPathEntries,
+  type WizardViewPort,
+} from '../../dist/tui/setting-app.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
@@ -702,4 +708,124 @@ test('buildSettingPathEntries marks legacy prefs fallback cleanly', () => {
   })
   assert.ok(entries.some((e) => e.label === 'Legacy Prefs' && e.status === 'legacy'))
   assert.ok(entries.some((e) => e.label === 'project-agents' && e.status === 'active'))
+})
+
+test('CustomProviderWizard editing preserves provider and model fields not managed by wizard (T1)', async () => {
+  type MenuOptions = Parameters<WizardViewPort['showMenu']>[0]
+  class StubView implements WizardViewPort {
+    prompt: Parameters<WizardViewPort['showTextPrompt']>[0] | null = null
+    menu: MenuOptions | null = null
+    notices: string[] = []
+    showTextPrompt(p: Parameters<WizardViewPort['showTextPrompt']>[0]): void {
+      this.prompt = p
+      this.menu = null
+    }
+    showMenu(o: MenuOptions): void {
+      this.menu = o
+      this.prompt = null
+    }
+    showStatic(): void {
+      this.prompt = null
+      this.menu = null
+    }
+    setNotice(_kind: 'error' | 'warning' | 'success' | 'info', text: string): void {
+      this.notices.push(text)
+    }
+    clearNotice(): void {}
+  }
+
+  const existing = {
+    displayName: 'My GW',
+    api: 'openai-completions',
+    baseURL: 'https://old.example.com/v1',
+    apiKeyEnv: 'MY_GW_API_KEY',
+    defaultContextWindow: 64000,
+    defaultMaxTokens: 4096,
+    defaultInput: ['text', 'image'],
+    reasoning: 'high',
+    compat: { supportsDeveloperRole: false },
+    'x-extra-provider': { keep: true },
+    models: [
+      { id: 'm1', contextWindow: 32000, compat: { maxTokensField: 'max_tokens' }, reasoningEfforts: ['low'] },
+      { id: 'm2', maxTokens: 2048, reasoningEfforts: ['high'] },
+    ],
+  } as unknown as SettingsProviderConfig
+
+  const runWizard = async (
+    engine: { discoverModels: (args: unknown) => Promise<{ models: Array<Record<string, unknown> & { id: string }> }> },
+    manualCsv: string | null,
+  ): Promise<SettingsProviderConfig> => {
+    const view = new StubView()
+    let persisted: SettingsProviderConfig | undefined
+    const wizard = new CustomProviderWizard({
+      engine: engine as never,
+      view,
+      render: () => {},
+      onCancelWizard: () => {},
+      onCommitted: () => {},
+      persistProvider: (_id, cfg) => {
+        persisted = cfg
+      },
+    })
+    wizard.start('my-gw', existing)
+    assert.ok(view.menu, 'starts at protocol menu when editing')
+    view.menu.onSelect(view.menu.items.find((i) => i.value === 'openai-completions')!)
+    assert.ok(view.prompt, 'prompts baseURL')
+    const baseUrlPrompt = view.prompt
+    await baseUrlPrompt.onSubmit('https://new.example.com/v1')
+    const apiKeyPrompt = view.prompt!
+    await apiKeyPrompt.onSubmit('')
+    await waitFor(() => view.menu !== null || view.prompt?.label === 'Models', 3000, 'models step')
+    if (manualCsv !== null) {
+      assert.ok(view.prompt, 'manual models prompt shown')
+      await view.prompt.onSubmit(manualCsv)
+      await waitFor(() => view.menu !== null, 3000, 'reasoning step after manual')
+    } else {
+      view.menu.onSelect(view.menu.items.find((i) => i.value === '__confirm__')!)
+    }
+    await waitFor(() => view.menu?.title.includes('Reasoning') === true, 3000, 'reasoning menu')
+    view.menu.onSelect(view.menu.items.find((i) => i.value === 'standard')!)
+    await waitFor(() => persisted !== undefined, 3000, 'persistProvider called')
+    return persisted!
+  }
+
+  const discovered = await runWizard(
+    {
+      discoverModels: async () => ({
+        models: [
+          { id: 'm1', name: 'M1 New', contextWindow: 96000 },
+          { id: 'm2', maxTokens: 8192 },
+        ],
+      }),
+    },
+    null,
+  )
+  assert.equal(discovered.baseURL, 'https://new.example.com/v1')
+  assert.equal(discovered.defaultContextWindow, 64000)
+  assert.equal(discovered.defaultMaxTokens, 4096)
+  assert.deepEqual(discovered.defaultInput, ['text', 'image'])
+  assert.equal(discovered.reasoning, 'high')
+  assert.deepEqual(discovered.compat, { supportsDeveloperRole: false })
+  assert.deepEqual((discovered as Record<string, unknown>)['x-extra-provider'], { keep: true })
+  const m1 = (JSON.parse(JSON.stringify(discovered.models)) as Array<Record<string, unknown>>).find((m) => m.id === 'm1')!
+  assert.equal(m1.name, 'M1 New')
+  assert.equal(m1.contextWindow, 96000)
+  assert.deepEqual(m1.compat, { maxTokensField: 'max_tokens' })
+  assert.deepEqual(m1.reasoningEfforts, ['low', 'medium', 'high'])
+  const m2 = (JSON.parse(JSON.stringify(discovered.models)) as Array<Record<string, unknown>>).find((m) => m.id === 'm2')!
+  assert.equal(m2.maxTokens, 8192)
+
+  const manual = await runWizard(
+    {
+      discoverModels: async () => {
+        throw new Error('gateway offline')
+      },
+    },
+    'm1, m3',
+  )
+  assert.equal(manual.defaultMaxTokens, 4096)
+  assert.deepEqual(manual.compat, { supportsDeveloperRole: false })
+  const mm1 = (JSON.parse(JSON.stringify(manual.models)) as Array<Record<string, unknown>>).find((m) => m.id === 'm1')!
+  assert.equal(mm1.contextWindow, 32000, 'manual re-entry of existing model keeps prior contextWindow')
+  assert.deepEqual(mm1.compat, { maxTokensField: 'max_tokens' })
 })

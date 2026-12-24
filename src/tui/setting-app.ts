@@ -607,6 +607,7 @@ export class CustomProviderWizard {
   private generation = 0
   private disposed = false
   private committing = false
+  private baseProvider: SettingsProviderConfig | undefined
   private discovered: DiscoveredModelEntry[] = []
   private selectedIds = new Set<string>()
 
@@ -626,6 +627,7 @@ export class CustomProviderWizard {
   }
 
   start(existingId?: string, existing?: SettingsProviderConfig): void {
+    this.baseProvider = existing ? { ...existing } : undefined
     if (existingId !== undefined && existing) {
       this.draft = {
         editing: true,
@@ -968,12 +970,19 @@ export class CustomProviderWizard {
       }
     }
 
+    const prevModels = new Map<string, SettingsModelEntry>()
+    for (const m of this.baseProvider?.models ?? []) {
+      const entry = typeof m === 'string' ? { id: m } : m
+      prevModels.set(entry.id, entry)
+    }
     const providerConfig: SettingsProviderConfig = {
+      ...this.baseProvider,
       displayName: this.draft.displayName || this.draft.id,
       api: this.draft.api,
       baseURL: this.draft.baseURL,
       apiKeyEnv,
       models: this.draft.models.map((m) => ({
+        ...prevModels.get(m.id),
         ...m,
         reasoningEfforts: this.draft.reasoningEfforts,
       })),
