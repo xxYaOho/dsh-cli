@@ -32,3 +32,45 @@ test('normalizeLocalizedText follows the system locale when no explicit locale i
     else process.env.LANG = previousLang
   }
 })
+
+test('collectRuntimeCatalog filters broken presets and uses upstream custom preset labels (T8)', async () => {
+  const { createControlAdapter } = await import('../../dist/bridge/control-adapter.js')
+  const presetsService = {
+    list: async () => [
+      { id: 'standard', name: 'Standard', description: 'Builtin standard' },
+      { id: 'cordis', name: 'Cordis' },
+      { id: 'broken-preset', broken: 'composition failed to load' },
+      { id: 'my-custom', name: 'My Custom Mode', description: 'Custom preset summary' },
+      { id: 'plain-custom' },
+    ],
+  }
+  const ctx = {
+    on: () => () => {},
+    get: (name: string) => (name === 'agentPresets' ? presetsService : undefined),
+    llm: {
+      listProviders: () => [],
+      listModels: async () => [],
+      resolveModelInfo: async () => {
+        throw new Error('not found')
+      },
+    },
+    skills: { list: async () => [] },
+  } as never
+  const control = createControlAdapter(ctx, {
+    sessions: { active: () => undefined } as never,
+    emit: () => {},
+    routeSource: 'test',
+    dshVersion: '0.4.0-alpha.1',
+  })
+  try {
+    const catalog = await control.collectRuntimeCatalog()
+    const ids = (catalog.modes ?? []).map((m) => m.id)
+    assert.deepEqual(ids, ['standard', 'my-custom', 'plain-custom'])
+    assert.equal(catalog.modes?.[0]?.name, '标准模式')
+    assert.equal(catalog.modes?.[1]?.name, 'My Custom Mode')
+    assert.equal(catalog.modes?.[1]?.description, 'Custom preset summary')
+    assert.equal(catalog.modes?.[2]?.name, 'plain-custom')
+  } finally {
+    control.dispose()
+  }
+})

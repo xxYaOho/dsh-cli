@@ -410,12 +410,13 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       const listed = await presets.list()
       const items: AgentModeEntry[] = []
       for (const preset of listed) {
-        if (preset.id === 'cordis' || preset.error !== undefined) continue
+        if (preset.id === 'cordis' || preset.broken !== undefined) continue
         const meta = MODE_METADATA[preset.id]
+        const description = meta?.description ?? preset.description
         items.push({
           id: preset.id,
-          name: meta?.name ?? preset.id,
-          ...(meta?.description ? { description: meta.description } : {}),
+          name: meta?.name ?? preset.name ?? preset.id,
+          ...(description ? { description } : {}),
           supportsPlan: meta?.supportsPlan ?? false,
         })
       }

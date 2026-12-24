@@ -95,7 +95,9 @@ export interface DshAgents {
 
 export interface DshAgentPresetInfo {
   readonly id: string
-  readonly error?: unknown
+  readonly name?: string
+  readonly description?: string
+  readonly broken?: string
 }
 
 export interface DshAgentPresets {
