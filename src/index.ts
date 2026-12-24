@@ -11,7 +11,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import type { Terminal } from '@earendil-works/pi-tui'
+import { ProcessTerminal, type Terminal } from '@earendil-works/pi-tui'
 import {
   formatHelpText,
   formatUpdateHelpText,
@@ -49,6 +49,12 @@ import {
   type SettingsProviderConfig,
 } from './protocol/types.js'
 import { DshTuiApp } from './tui/app.js'
+import {
+  AboutScreenController,
+  detectAppearanceFromEnv,
+  formatStaticAboutText,
+  probeCoreVersion,
+} from './tui/about-screen.js'
 import { DshOnboardingApp } from './tui/onboarding.js'
 import {
   DshSettingApp,
@@ -576,6 +582,97 @@ async function runSettingMode(
   }
 }
 
+async function runAboutMode(
+  config: LaunchConfig,
+  options: RunCliOptions,
+  writeOut: (text: string) => void,
+  attachHandlers: boolean,
+): Promise<RunCliResult> {
+  const version = readCliVersion()
+  const isTty =
+    options.isTty ??
+    (options.terminal !== undefined || Boolean(process.stdin.isTTY && process.stdout.isTTY))
+
+  if (!isTty) {
+    const coreVersion = await probeCoreVersion(config.dshBin, { env: options.env })
+    const appearance = detectAppearanceFromEnv(options.env) ?? 'dark'
+    writeOut(`${formatStaticAboutText({ version, coreVersion, appearance })}\n`)
+    return {
+      exitCode: 0,
+      earlyExit: true,
+      config,
+      done: Promise.resolve(),
+      close: async () => {},
+    }
+  }
+
+  let resolveDone!: () => void
+  const done = new Promise<void>((resolve) => {
+    resolveDone = resolve
+  })
+
+  let closed = false
+  let controllerRef: AboutScreenController | null = null
+
+  const removeSignalHandlers = (): void => {
+    if (!attachHandlers) return
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+    process.off('SIGHUP', onSignal)
+  }
+
+  const closeAll = async (): Promise<void> => {
+    if (closed) return
+    closed = true
+    removeSignalHandlers()
+    controllerRef?.dispose()
+    controllerRef = null
+    resolveDone()
+  }
+
+  const onSignal = (): void => {
+    void closeAll().finally(() => {
+      process.exitCode = 0
+    })
+  }
+
+  if (attachHandlers) {
+    process.once('SIGINT', onSignal)
+    process.once('SIGTERM', onSignal)
+    process.once('SIGHUP', onSignal)
+  }
+
+  const terminal = options.terminal ?? new ProcessTerminal()
+  const controller = new AboutScreenController(terminal, {
+    version,
+    manageAltScreen: true,
+    env: options.env,
+    onClose: () => {
+      if (closed) return
+      closed = true
+      removeSignalHandlers()
+      controllerRef = null
+      resolveDone()
+    },
+  })
+  controllerRef = controller
+  controller.open()
+
+  void probeCoreVersion(config.dshBin, { env: options.env }).then((coreVersion) => {
+    if (!closed && coreVersion) {
+      controller.setCoreVersion(coreVersion)
+    }
+  })
+
+  return {
+    exitCode: 0,
+    earlyExit: false,
+    config,
+    done,
+    close: closeAll,
+  }
+}
+
 export async function runCli(
   argv: readonly string[],
   options: RunCliOptions = {},
@@ -605,6 +702,10 @@ export async function runCli(
   if (config.showVersion) {
     writeOut(`${readCliVersion()}\n`)
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
+  }
+
+  if (config.aboutCommand) {
+    return runAboutMode(config, options, writeOut, attachHandlers)
   }
 
   if (config.completionCommand) {

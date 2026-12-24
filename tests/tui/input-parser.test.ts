@@ -36,10 +36,10 @@ const baseInit: Pick<RuntimeInitResult, 'dshVersion' | 'routeSource'> = {
   routeSource: 'teatin-env',
 }
 
-test('BUILTINS contains the exact 13 builtin commands once', () => {
-  assert.equal(BUILTINS.length, 13)
-  assert.equal(new Set(BUILTINS).size, 13)
-  for (const name of ['models', 'effort', 'mode', 'worktree', 'permission', 'new', 'clear', 'resume', 'compact', 'status', 'context', 'mcp', 'plan']) {
+test('BUILTINS contains the exact 14 builtin commands once', () => {
+  assert.equal(BUILTINS.length, 14)
+  assert.equal(new Set(BUILTINS).size, 14)
+  for (const name of ['models', 'effort', 'mode', 'worktree', 'permission', 'new', 'clear', 'resume', 'compact', 'status', 'context', 'mcp', 'plan', 'about']) {
     assert.ok(BUILTINS.includes(name as (typeof BUILTINS)[number]), `missing ${name}`)
   }
 })

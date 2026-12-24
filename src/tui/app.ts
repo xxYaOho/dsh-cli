@@ -37,6 +37,7 @@ import {
 } from './clipboard.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
+import { AboutScreenController } from './about-screen.js'
 import {
   foldProcessStepsForDisplay,
   TurnProcessStore,
@@ -174,6 +175,8 @@ export class DshTuiApp {
   private suppressNormalSubmitUntil = 0
   private inspector: ProcessInspectorController | null = null
   private inspectorActive = false
+  private aboutView: AboutScreenController | null = null
+  private aboutActive = false
   private readonly deferredMainOps: DeferredMainOp[] = []
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
@@ -320,6 +323,10 @@ export class DshTuiApp {
     return this.inspectorActive
   }
 
+  get isAboutOpen(): boolean {
+    return this.aboutActive
+  }
+
   getBudget(): MutableBandBudget {
     return this.lastBudget
   }
@@ -351,7 +358,7 @@ export class DshTuiApp {
     this.tui.startWithoutClear()
     this.tui.setFocus(this.editor)
     this.spinnerTimer = setInterval(() => {
-      if (!this.runningState || this.splitActive || this.inspectorActive) return
+      if (!this.runningState || this.splitActive || this.inspectorActive || this.aboutActive) return
       this.statusBar.advanceSpinner()
       this.advanceActivityTick()
       this.tui.requestRender()
@@ -370,15 +377,25 @@ export class DshTuiApp {
     this.unsubscribeEvent()
     this.unsubscribeDisconnect()
     this.activeOverlay?.close()
-    const hadSubscreen = this.splitActive || this.inspectorActive || this.sidebar !== null || this.inspector !== null
+    const hadSubscreen =
+      this.splitActive ||
+      this.inspectorActive ||
+      this.aboutActive ||
+      this.sidebar !== null ||
+      this.inspector !== null ||
+      this.aboutView !== null
     const inspector = this.inspector
     const sidebar = this.sidebar
+    const aboutView = this.aboutView
     this.inspector = null
     this.sidebar = null
+    this.aboutView = null
     this.inspectorActive = false
     this.splitActive = false
+    this.aboutActive = false
     inspector?.dispose()
     sidebar?.dispose()
+    aboutView?.dispose()
     if (hadSubscreen) {
       this.tui.forceExitAltScreen()
     } else {
@@ -849,7 +866,7 @@ export class DshTuiApp {
   }
 
   openSidebar(tab?: SidebarTab): void {
-    if (this.disposed || this.splitActive || this.inspectorActive) return
+    if (this.disposed || this.splitActive || this.inspectorActive || this.aboutActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -904,7 +921,7 @@ export class DshTuiApp {
   }
 
   openProcessInspector(): void {
-    if (this.disposed || this.inspectorActive || this.splitActive) return
+    if (this.disposed || this.inspectorActive || this.splitActive || this.aboutActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -950,6 +967,40 @@ export class DshTuiApp {
   private resumeFromProcessInspector(): void {
     this.inspector = null
     this.inspectorActive = false
+    this.replayDeferredMainOps()
+    this.applyBudget()
+    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
+    this.tui.resumeFromSubscreen()
+  }
+
+  openAboutScreen(): void {
+    if (this.disposed || this.inspectorActive || this.splitActive || this.aboutActive) return
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    this.editor.closeAutocomplete()
+    this.flushPendingAssistantStream()
+    this.freezeActiveAssistantForOverlay()
+    this.aboutActive = true
+    this.tui.suspendForSubscreen()
+    const aboutView = new AboutScreenController(this.tui.terminal, {
+      version: this.options.version,
+      coreVersion: this.initResult.dshVersion,
+      manageAltScreen: false,
+      onClose: () => {
+        this.resumeFromAboutScreen()
+      },
+    })
+    this.aboutView = aboutView
+    aboutView.open()
+  }
+
+  private resumeFromAboutScreen(): void {
+    this.aboutView = null
+    this.aboutActive = false
     this.replayDeferredMainOps()
     this.applyBudget()
     this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
@@ -1248,6 +1299,9 @@ export class DshTuiApp {
         return
       case 'plan':
         await this.togglePlanMode()
+        return
+      case 'about':
+        this.openAboutScreen()
         return
     }
   }
@@ -1694,7 +1748,7 @@ export class DshTuiApp {
 
   private dispatchMainOp(op: DeferredMainOp): void {
     if (op.kind === 'assistant-delta') {
-      if (this.splitActive || this.inspectorActive) {
+      if (this.splitActive || this.inspectorActive || this.aboutActive) {
         this.deferredMainOps.push(op)
         return
       }
@@ -1702,7 +1756,7 @@ export class DshTuiApp {
       return
     }
     this.flushPendingAssistantStream()
-    if (this.splitActive || this.inspectorActive) {
+    if (this.splitActive || this.inspectorActive || this.aboutActive) {
       this.deferredMainOps.push(op)
       return
     }
@@ -1787,7 +1841,7 @@ export class DshTuiApp {
   }
 
   private scheduleRender(): void {
-    if (this.disposed || this.splitActive || this.inspectorActive) return
+    if (this.disposed || this.splitActive || this.inspectorActive || this.aboutActive) return
     this.applyBudget()
     this.tui.requestRender()
   }

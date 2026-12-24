@@ -15,6 +15,7 @@ export const BUILTINS = [
   'context',
   'mcp',
   'plan',
+  'about',
 ] as const
 
 export type BuiltinName = (typeof BUILTINS)[number]
@@ -33,6 +34,7 @@ export const BUILTIN_DESCRIPTIONS_EN: Record<BuiltinName, string> = {
   context: 'Show context details (alias of /status)',
   mcp: 'Show or restart MCP servers',
   plan: 'Toggle plan mode',
+  about: 'Show about screen and version info',
 }
 
 export const BUILTIN_DESCRIPTIONS_ZH: Record<BuiltinName, string> = {
@@ -49,6 +51,7 @@ export const BUILTIN_DESCRIPTIONS_ZH: Record<BuiltinName, string> = {
   context: '查看上下文状态（status 别名）',
   mcp: 'MCP 连接状态',
   plan: '切换 Plan 规划模式',
+  about: '查看关于页面与版本信息',
 }
 
 export function getBuiltinDescriptions(locale: UiLocale = detectTerminalLocale()): Record<BuiltinName, string> {

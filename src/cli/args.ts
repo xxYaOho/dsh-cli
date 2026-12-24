@@ -83,6 +83,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
       '  dsc setting [section] [options] 打开独立 Inline TUI 设置面板',
       '  dsc update [options]            拉取在线最新 install.sh 并更新 dsh-cli',
       '  dsc completion [zsh|bash|fish]  生成 Shell Tab 补全脚本',
+      '  dsc about                       显示关于页面与版本信息',
       '',
       '设置分区:',
       '  provider                        管理模型提供商与 DSH 凭据 (~/.dsh/.credentials.yaml)',
@@ -125,6 +126,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  dsc setting [section] [options] Open inline TUI settings manager',
     '  dsc update [options]            Fetch latest online install.sh and update dsh-cli',
     '  dsc completion [zsh|bash|fish]  Generate shell Tab completion script',
+    '  dsc about                       Show about screen and version info',
     '',
     'Setting Sections:',
     '  provider                        Manage providers & DSH credentials (~/.dsh/.credentials.yaml)',
@@ -304,6 +306,46 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
 
   let startIdx = 0
   const firstArg = argv[0]
+  if (firstArg === 'about') {
+    let aboutHelp = false
+    let aboutDshBin: string | undefined
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i]!
+      if (arg === '-h' || arg === '--help') {
+        aboutHelp = true
+      } else if (arg === '--dsh-bin') {
+        aboutDshBin = takeValue(i, arg)
+        i += 1
+      } else {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for about: ${arg}`)
+      }
+    }
+    const resolvedCwd = path.resolve(baseCwd, '.')
+    const dshHome = resolveDshHome(env, home)
+    const agentsHome = resolveAgentsHome(env, home)
+    const { configDir } = resolveCliConfigDir(dshHome, env, home)
+    const settingsPath = path.join(configDir, 'settings.json')
+    const dshBin = aboutDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+    return {
+      resolvedCwd,
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      providers: {},
+      providerSources: {},
+      continueLatest: false,
+      aboutCommand: true,
+      showHelp: aboutHelp,
+      showVersion: false,
+    }
+  }
   if (firstArg === 'completion') {
     let completionHelp = false
     let shell: 'zsh' | 'bash' | 'fish' | undefined

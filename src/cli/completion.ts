@@ -77,6 +77,7 @@ _dsc() {
     'setting:Open inline TUI settings manager'
     'update:Fetch latest online install.sh and update dsh-cli'
     'completion:Generate shell Tab completion script'
+    'about:Show about screen and version info'
   )
 
   setting_sections=(
@@ -163,6 +164,12 @@ _dsc() {
         '(-h --help)'{-h,--help}'[Print help and exit]'
       return
       ;;
+    about)
+      _arguments \\
+        '--dsh-bin[Path to dsh binary]:file:_files' \\
+        '(-h --help)'{-h,--help}'[Print help and exit]'
+      return
+      ;;
   esac
 
   _arguments -C \\
@@ -206,7 +213,7 @@ _dsc_completions() {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
-  local subcommands="login logout setting update completion"
+  local subcommands="login logout setting update completion about"
   local setting_sections="provider default mcp path"
   local completion_shells="zsh bash fish"
   local permissions="read-only workspace-write auto danger-full-access"
@@ -268,6 +275,10 @@ _dsc_completions() {
       COMPREPLY=( $(compgen -W "--dsh-bin --startup-timeout-ms -h --help" -- "\${cur}") )
       return 0
       ;;
+    about)
+      COMPREPLY=( $(compgen -W "--dsh-bin -h --help" -- "\${cur}") )
+      return 0
+      ;;
   esac
 
   COMPREPLY=( $(compgen -W "\${root_opts}" -- "\${cur}") )
@@ -289,6 +300,7 @@ complete -c dsc -n "__fish_use_subcommand" -a "logout" -d "Sign out of DeepSeek 
 complete -c dsc -n "__fish_use_subcommand" -a "setting" -d "Open inline TUI settings manager"
 complete -c dsc -n "__fish_use_subcommand" -a "update" -d "Fetch latest online install.sh and update dsh-cli"
 complete -c dsc -n "__fish_use_subcommand" -a "completion" -d "Generate shell Tab completion script"
+complete -c dsc -n "__fish_use_subcommand" -a "about" -d "Show about screen and version info"
 
 # setting sections
 complete -c dsc -n "__fish_seen_subcommand_from setting settings" -a "provider" -d "Manage providers and DSH credentials"

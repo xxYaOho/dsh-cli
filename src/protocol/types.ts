@@ -743,6 +743,7 @@ export interface LaunchConfig {
   worktreeName?: string | true
   settingCommand?: { section: SettingSection }
   authCommand?: 'login' | 'logout'
+  aboutCommand?: true
   enableWebServer?: boolean
   updateCommand?: UpdateCommandOptions
   completionCommand?: CompletionCommandOptions
