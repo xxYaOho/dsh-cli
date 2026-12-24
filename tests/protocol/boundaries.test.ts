@@ -68,15 +68,20 @@ test('check-changelog passes on valid Unreleased changelog and rejects missing/e
     'missing.md': '# Changelog\n\n## [0.1.0]\n\n- 初始版本\n',
     'empty.md': '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- 初始版本\n',
     'emoji.md': '# Changelog\n\n## [Unreleased]\n\n- 新增功能 🚀\n',
+    'empty-v.md': '# Changelog\n\n## [Unreleased]\n\n## v0.1.1 (2026-12-24)\n\n- 历史条目\n',
+    'ok-v.md': '# Changelog\n\n## [Unreleased]\n\n- 本次新条目\n\n## v0.1.1 (2026-12-24)\n\n- 历史条目\n',
   })
   try {
     const okOut = execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, 'ok.md')], { encoding: 'utf8' })
     assert.match(okOut, /check-changelog: OK/)
+    const okVOut = execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, 'ok-v.md')], { encoding: 'utf8' })
+    assert.match(okVOut, /check-changelog: OK/)
 
     for (const [name, pattern] of [
       ['missing.md', /Missing required "## \[Unreleased\]"/],
       ['empty.md', /must contain at least one "- " entry/],
       ['emoji.md', /contains Emoji/],
+      ['empty-v.md', /must contain at least one "- " entry/],
     ] as const) {
       let failed = false
       let stderr = ''

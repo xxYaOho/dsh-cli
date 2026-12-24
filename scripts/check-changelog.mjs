@@ -27,7 +27,7 @@ export function checkChangelog(changelogPath) {
   } else {
     let nextReleaseIdx = lines.length
     for (let i = unreleasedIdx + 1; i < lines.length; i += 1) {
-      if (/^##\s+\[/.test(lines[i] ?? '')) {
+      if (/^##\s+(?:\[|v?\d)/.test(lines[i] ?? '')) {
         nextReleaseIdx = i
         break
       }
