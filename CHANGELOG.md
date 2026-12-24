@@ -7,6 +7,7 @@
 ### 新增功能
 
 - 新增 `dsc completion` 命令，支持生成 `zsh`、`bash` 与 `fish` 的 Tab 菜单补全脚本。
+- 新增 `dsc about` 与 `/about` 关于页，展示昼夜自适应海浪动画与版本信息。
 
 ### 体验优化
 
