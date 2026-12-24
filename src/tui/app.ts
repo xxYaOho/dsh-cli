@@ -37,7 +37,7 @@ import {
   readSystemClipboard,
   writeSystemClipboard,
 } from './clipboard.js'
-import { parseUserInput, type BuiltinName } from './input-parser.js'
+import { isQuoteTriggerKey, parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
 import { AboutScreenController } from './about-screen.js'
 import {
@@ -46,7 +46,6 @@ import {
   type ProcessBlock,
   type ProcessTurnEndReason,
 } from './process-store.js'
-import { isQuoteTriggerKey } from './quote-review.js'
 import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './quote-store.js'
 import { isSidebarOpenKey, SidebarController, type SidebarTab } from './sidebar.js'
 import {

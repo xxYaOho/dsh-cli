@@ -119,3 +119,12 @@ export function parseUserInput(
 
   return { kind: 'prompt', text, skills, files }
 }
+
+export function isQuoteTriggerKey(data: string): boolean {
+  if (data === '\x0c') return true
+  const match = /^\x1b\[108;(\d+)(?::\d+)?u$/.exec(data)
+  if (!match) return false
+  const modifier = Number.parseInt(match[1] ?? '', 10) - 1
+  if (!Number.isFinite(modifier) || modifier < 0) return false
+  return (modifier & 4) !== 0 || (modifier & 8) !== 0
+}

@@ -3,6 +3,7 @@ import test from 'node:test'
 import { visibleWidth } from '@earendil-works/pi-tui'
 import {
   BUILTINS,
+  isQuoteTriggerKey,
   normalizeFileToken,
   parseUserInput,
 } from '../../dist/tui/input-parser.js'
@@ -149,3 +150,16 @@ test('theme helpers produce valid ANSI strings and never [object Object]', () =>
 function stripAnsi(s: string): string {
   return s.replace(/\x1b\[[0-9;]*m/g, '')
 }
+
+test('isQuoteTriggerKey matches Ctrl+L and Kitty Super/Ctrl+L with valid modifiers only', () => {
+  assert.equal(isQuoteTriggerKey('\x0c'), true)
+  assert.equal(isQuoteTriggerKey('\x1b[108;5u'), true)
+  assert.equal(isQuoteTriggerKey('\x1b[108;9u'), true)
+  assert.equal(isQuoteTriggerKey('\x1b[108;13u'), true)
+  assert.equal(isQuoteTriggerKey('\x1b[108;1u'), false)
+  assert.equal(isQuoteTriggerKey('\x1b[108;0u'), false)
+  assert.equal(isQuoteTriggerKey('\x1b[109;5u'), false)
+  assert.equal(isQuoteTriggerKey('\x1b[108;5m'), false)
+  assert.equal(isQuoteTriggerKey('l'), false)
+  assert.equal(isQuoteTriggerKey(''), false)
+})
