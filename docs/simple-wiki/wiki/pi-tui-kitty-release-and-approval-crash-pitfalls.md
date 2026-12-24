@@ -2,7 +2,7 @@
 title: pi-tui Kitty Key Release 穿透与 DSH 审批静默崩溃避坑
 type: pitfall
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-25
 sources: [raw/2026-12-23-pi-tui-kitty-release-and-approval-pitfalls.md]
 topic: TUI 架构
 tags: [tui, pi-tui, kitty, key-release, approval, dsh, onfatal, pitfall]
@@ -21,7 +21,7 @@ context: 1
 ### 症状与根因
 - `@earendil-works/pi-tui` 的 `ProcessTerminal` 默认协商 Kitty Keyboard Protocol Flag 7（含 Flag 2：上报 press/repeat/release）。
 - 实测 `matchesKey('\x1b[116;5:3u', 'ctrl+t')` 与 `matchesKey('\x1b[99;5:3u', 'ctrl+c')` 对 Key Release 序列（`:3u`）同样返回 `true`。
-- `TuiBase` 仅在向 `focusedComponent.handleInput` 转发前过滤 `isKeyRelease(data)`，但 **`addInputListener` 在过滤之前执行**；直接挂载 `terminal.start()` 的 Alternate Screen 控制器（`ProcessInspectorController`、`QuoteReviewController`）同样绕过了组件级过滤。
+- `TuiBase` 仅在向 `focusedComponent.handleInput` 转发前过滤 `isKeyRelease(data)`，但 **`addInputListener` 在过滤之前执行**；直接挂载 `terminal.start()` 的 Alternate Screen 控制器（如 `ProcessInspectorController`；旧 `QuoteReviewController` 已删除）同样绕过了组件级过滤。
 - 后果：按下 `Ctrl+T` 打开副屏后松手触发的 `:3u` 立刻将副屏关闭；按 `Space` 展开节点松手立刻折回；空闲态按 1 次 `Ctrl+C` 松手即被判定为 1.5s 内第二次 `Ctrl+C` 而直接退出。
 
 ### 铁律与解法

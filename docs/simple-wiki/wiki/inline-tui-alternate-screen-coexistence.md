@@ -2,7 +2,7 @@
 title: 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 type: decision
 created: 2026-12-23
-updated: 2026-12-24
+updated: 2026-12-25
 sources: [raw/2026-12-23-tui-quote-review-plan.md]
 topic: TUI 架构
 tags: [tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer]
@@ -16,7 +16,7 @@ context: 3
 
 ## 为什么放弃 Inline 主屏前提
 
-1. **Inline 下底栏无法物理固定**：`TuiMainScreen` 与终端共享 Normal Buffer 及 scrollback，对话正文与底部交互区（活动浪花、卡片、输入框、状态栏）在同一条终端文本流中。内容超过一屏后向上滚动查看历史时，底栏必然随文本流移出视口；`ViewportSpacer` 高水位或 DECSTBM 硬件滚动区都无法改变这一物理约束。
+1. **Inline 下底栏无法物理固定**：`TuiMainScreen` 与终端共享 Normal Buffer 及 scrollback，对话正文与底部交互区（活动浪花、卡片、输入框、状态栏）在同一条终端文本流中。内容超过一屏后向上滚动查看历史时，底栏必然随文本流移出视口；`ViewportSpacer`（已移除）高水位或 DECSTBM 硬件滚动区都无法改变这一物理约束。
 2. **Inline 下终端原生拖选 CLI 读不到选区**：终端模拟器的鼠标拖选属于模拟器内部行为，CLI 拿不到选区文本，导致主屏划词 Quote 必须先切副屏重新找位置拖选。
 
 ## 当前已采纳架构
@@ -26,7 +26,7 @@ context: 3
 - 主屏实例为 `DshAltScreenTui`（继承 `@earendil-works/pi-tui` `TuiAltScreen`，定义于 `src/tui/alt-screen-tui.ts`），配置 `mouse: true`、`copyOnSelect: true`、`wheelScrollLines: 'auto'` 与 `scrollToEndIndicator`。
 - 布局根为 `VStack`（`src/tui/app.ts`）：
   - 上方 `ScrollView(transcript, { follow: 'end', primary: true, scrollbar: 'auto' })`，`grow: 1, shrink: 1, minSize: 1`，占据剩余全部高度；用户向上滚动即自动暂停跟底，底部显示轻量回底提示（`renderScrollToEndIndicator()`），后台流式输出不改动当前 `scrollTop`。
-  - 下方 `bottomDock`（`WindowedToolBox` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `DshEditor` 输入框/Quote Mode + `StatusBar` 自适应 2 行状态栏），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置。
+  - 下方 `bottomDock`（`LiveActivityBar` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `DshEditor` 输入框/Quote Mode + `StatusBar` 自适应 2 行状态栏），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置。
 - 退出 `dsc` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
 
 ### 2. 40ms 流式合帧节流与统一顺序屏障
@@ -38,7 +38,7 @@ context: 3
 
 - 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
 - 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
-- Quote 列表查看与批量发送经 `Shift+→` 打开通用 `SidebarController`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`）；`quote-review.ts` 中的旧 `QuoteReviewController` 分栏类已不再由主应用实例化，仅复用其 `isQuoteTriggerKey()`。
+- Quote 列表查看与批量发送经 `Shift+→` 打开通用 `SidebarController`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`）；触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts` 与 `QuoteReviewController` 已删除）。
 
 ### 4. 主屏与副屏共享同一 Alternate Screen
 

@@ -7,6 +7,10 @@
 > - <ingest|lint|code> | <主题或页面> | <一句话说明>
 > ~~~
 
+## 2026-12-25
+- ingest | 配置无损回环与上游默认值透传规范 / TUI 行宽差分假绿 | 收录配置写者全集无损回环、上游默认值省略透传与 TuiMainScreen 窄屏测试假绿三条长期踩坑（1 raw 编译进 1 新页并更新 1 已有页）
+- lint | release-workflow-and-conventions 等 4 页与 code/INDEX.md | 同步 check-changelog ASD-STE100 硬检查与 check-boundaries dst 扫描现状、LiveActivityBar 替代已删兼容类、清理 QuoteReviewController/ViewportSpacer 过时指针并校准 INDEX context
+
 ## 2026-12-24
 - code | code/INDEX.md | 同步代码地图至 27ceb3b（覆盖 dshCompat 单源、--dsh-home、流式 attempt 重置、辅助模型覆盖与上游跟进脚本）
 - ingest | DSH 0.4.0-alpha.1 跟进、兼容门禁与流式重置 | 收录 dshCompat 单源、存储备份、辅助模型 primary 覆盖与 attempt 重置长期决策及未验证边界
