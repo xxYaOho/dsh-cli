@@ -7,6 +7,10 @@
 > - <ingest|lint|code> | <主题或页面> | <一句话说明>
 > ~~~
 
+## 2026-12-24
+- ingest | dsh-cordis-optional-service-and-deepseek-oauth-pitfalls | 收录 Cordis 可选服务 Proxy 抛错根因与 DSH DeepSeek OAuth 集成避坑及对应 raw 源材料
+- code | code/INDEX.md | 同步代码地图至 2dfa8d0（覆盖 dst login/logout、DeepSeek OAuth Bridge、4 协议自定义向导与首次启动引导）
+
 ## 2026-12-23
 - code | code/INDEX.md | 同步代码地图至 1784a1d（覆盖 bridge control-adapter 测试、阶段折叠、连续相位浪花与动态 2 行底栏）
 - ingest | TUI 架构 | 收录 Codex 过程折叠与连续相位浪花架构、Kitty Key Release 与 DSH 审批静默崩溃避坑两篇知识页及对应 raw 源材料

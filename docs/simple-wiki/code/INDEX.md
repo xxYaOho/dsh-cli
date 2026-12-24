@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `feature/provider`（working-tree: clean）
+- 验证快照：revision `2dfa8d0`（working-tree: clean）
 - 更新日期：2026-12-24
 - 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
