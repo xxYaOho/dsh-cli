@@ -4,6 +4,13 @@
 
 ## [Unreleased]
 
+### Changed
+
+- 主对话屏从 Inline Normal Buffer（`TuiMainScreen`）切换为 `@earendil-works/pi-tui` `TuiAltScreen`（`DshAltScreenTui`）：通过 `VStack` 将视口划分为上方 `ScrollView` 独立滚动区（`follow: 'end'`，上滚自动暂停跟底并显示回底提示）与下方物理固定底栏（活动浪花、审批/问卷卡片、输入框与自适应状态栏），长文上滚阅读时底栏始终固定在视口末行；启动期与运行期均保持零 `2J`/`3J` 清屏、DEC 2026 同步帧严格成对闭合，退出 `dst` 离开 Alternate Screen 且不向原 shell 倾倒对话文本（独立子命令 `dst setting` 与首次启动引导继续保持 Inline Normal Buffer）。
+- 主屏流式输出引入 `StreamCoalescer` 40ms（约 25fps）合帧节流与统一顺序屏障：所有非流式正文写入（过程/工具块、卡片、回合结束、断连、本地取消或发送失败回退、运行中命令输出、进入副屏）及 `renderNow()` 执行前统一同步 `flushNow()` 保序，消除高频 token 逐字抖动并确保零丢字、零乱序。
+- 主屏支持应用级鼠标拖选复制与划词直达 Quote Mode：拖选松手写入系统剪贴板（macOS `pbcopy`、Linux `wl-copy`/`xclip`/`xsel`，失败回退 OSC 52）；保留活跃选区时按 `Ctrl+L` 直接以选中文本进入底部 Quote Mode（取词优先级：主屏活跃选区、系统剪贴板、`Ctrl+P`/`Ctrl+N` 历史段落），无选区沿用既有回退链路。
+- 副屏（`Shift+→` 通用 Sidebar 与 `Ctrl+T` Process Inspector）改为共享主屏 Alternate Screen（`manageAltScreen: false`）：主屏与副屏往返切换零 `1049h`/`1049l` 闪回、零 `2J` 清屏；副屏交接期间通过同步 `process.on('exit')` 钩子与 `forceExitAltScreen()` 执行完整退屏恢复序列，`process.exit()` 或异常退出时可同步恢复鼠标追踪、autowrap、光标显隐与键盘协议并退出 Alternate Screen。
+
 ### Added
 
 - 独立 `dst login` / `dst logout` 账号命令：`dst login` 以 `enableWebServer: true` 启动后端，先订阅 `account.updated` 缓冲再发起 `accountSignIn` 并按 `attemptId` 对账，自动打印授权链接并通过可注入 `openUrl` 拉起浏览器；已登录直接提示账号状态退出 0，成功、失败、取消或过期均输出清晰中文原因并干净回收进程组。`dst logout` 立即清除本机账号凭据、经 Bridge 内置宽限窗口尽力通知平台撤销后干净退出。

@@ -1,41 +1,63 @@
 ---
-title: Inline TUI 交互边界与 Alternate Screen 双态协同
+title: 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 type: decision
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-24
 sources: [raw/2026-12-23-tui-quote-review-plan.md]
 topic: TUI 架构
-tags: [tui, inline, alternate-screen, quote-review, pi-tui]
+tags: [tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer]
 status: current
-context: 1
+context: 2
 ---
 
-# Inline TUI 交互边界与 Alternate Screen 双态协同
+# 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 
-## 背景与约束
+> 2026-12-24 架构更新：本页原决策前提（主屏保持 `TuiMainScreen` Inline Normal Buffer、长文批注必须切入独立 Alternate Screen 分栏）已被取代。当前 `dst` 主对话屏运行于 `TuiAltScreen` 之上，副屏与主屏共享同一 Alternate Screen；仅独立子命令 `dst setting` 与首次启动引导继续使用 Inline Normal Buffer。`raw/` 原始材料保持原样不改。
 
-`dsh-cli`（`dst`）采用 `@earendil-works/pi-tui` 的 `TuiMainScreen` Inline Normal Buffer 模式，并将 `clear2J=0, clear3J=0`（零全屏清屏闪烁）与保留终端原生滚动复制作为硬红线。当需要在终端中对长回复进行多点选区批注（Quote Review）时，必须明确 Inline 主屏的物理边界，再选择交互形态。
+## 为什么放弃 Inline 主屏前提
 
-## 被否决的方案与物理原因
+1. **Inline 下底栏无法物理固定**：`TuiMainScreen` 与终端共享 Normal Buffer 及 scrollback，对话正文与底部交互区（活动浪花、卡片、输入框、状态栏）在同一条终端文本流中。内容超过一屏后向上滚动查看历史时，底栏必然随文本流移出视口；`ViewportSpacer` 高水位或 DECSTBM 硬件滚动区都无法改变这一物理约束。
+2. **Inline 下终端原生拖选 CLI 读不到选区**：终端模拟器的鼠标拖选属于模拟器内部行为，CLI 拿不到选区文本，导致主屏划词 Quote 必须先切副屏重新找位置拖选。
 
-1. **主屏历史流中原位插框**：
-   - 终端原生鼠标拖选属于终端模拟器内部行为，CLI 进程收不到选区坐标或文本。
-   - 已滚入终端 scrollback 的历史行无法通过 ANSI 协议回头插入新行；强行重绘历史会触发 `2J`/`3J` 清屏并破坏 scrollback。
-2. **主屏常驻左右分栏**：
-   - 终端 scrollback 按整行向上推进，主屏左右分栏会导致原生鼠标拖选跨栏选入竖线与右侧栏文本，且流式输出会把右侧栏内容顶出视口。
+## 当前已采纳架构
 
-## 已采纳的双态协同模式
+### 1. 独立滚动区 + 物理固定底栏（`DshAltScreenTui` + `VStack` + `ScrollView`）
 
-在 [TUI 引用评论（Quote Split Review）Plan](../raw/2026-12-23-tui-quote-review-plan.md) 中确立了以下可复用模式（适用于长文批注、Diff 审阅、批量多选等复杂交互）：
+- 主屏实例为 `DshAltScreenTui`（继承 `@earendil-works/pi-tui` `TuiAltScreen`，定义于 `src/tui/alt-screen-tui.ts`），配置 `mouse: true`、`copyOnSelect: true`、`wheelScrollLines: 'auto'` 与 `scrollToEndIndicator`。
+- 布局根为 `VStack`（`src/tui/app.ts`）：
+  - 上方 `ScrollView(transcript, { follow: 'end', primary: true, scrollbar: 'auto' })`，`grow: 1, shrink: 1, minSize: 1`，占据剩余全部高度；用户向上滚动即自动暂停跟底，底部显示轻量回底提示（`renderScrollToEndIndicator()`），后台流式输出不改动当前 `scrollTop`。
+  - 下方 `bottomDock`（`WindowedToolBox` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `DshEditor` 输入框/Quote Mode + `StatusBar` 自适应 2 行状态栏），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置。
+- 退出 `dst` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
 
-1. **主屏保持纯正 Inline**：日常对话零分栏、零侵入，保留终端原生滚轮与复制习惯；仅在存在草稿时，于输入框顶边右侧渲染轻量 `Quote +N` / `Quote sel/total` 徽标，无草稿时不占位。
-2. **显式快捷键切入独立 Alternate Screen**：
-   - 按 `Ctrl+L`（同时兼容 Kitty `Cmd+L`/`Super+L`）时，主屏先调用 `tui.stop({ preserveScreen: true })` 暂停，再由独立控制器切入 Alternate Screen。
-   - 退出时恢复终端状态并执行 `tui.start()` + `tui.renderNow()`，主屏历史与滚动状态无损还原（零 `2J`/`3J`）。切换过程中的控制序列与后台渲染静音要求见 [Alternate Screen 切换与终端协议避坑](alternate-screen-terminal-pitfalls.md)。
-3. **响应式分栏布局**：
-   - 宽终端（`cols >= 100`）：左右分栏（左 62% 完整会话历史 / 1 列分隔线 / 右 38% 引用卡工作台），左栏排版零抖动，右栏集中完成勾选、编辑、清理与发送。
-   - 窄终端（`cols < 100`）：自动退化为上下分栏（上 58% / 下 42%），响应 `resize` 实时重排。
-4. **克制的交互原则**：
-   - **选区不打断阅读**：左栏鼠标拖选或键盘 `v` 行选仅做柔和背景高亮，只有显式按 `Ctrl+L` 才生成引用卡并聚焦编辑。
-   - **未勾选保留与防误碰清理**：选择性发送（`s`）仅提交勾选卡片并保留未勾选草稿；批量清理（`x`）强制二次确认，区分清空全部与仅清未勾选。
-   - **标准 Markdown 零协议侵入**：将引用与评论组装为标准 `> ` blockquote Markdown 复用既有 `sendTurn()`，不修改 `src/protocol/` 或 `src/bridge/`。
+### 2. 40ms 流式合帧节流与统一顺序屏障
+
+- `StreamCoalescer`（`src/tui/stream-coalescer.ts`）默认窗口 `40ms`（约 25fps），合并窗口内 `assistant-delta` 为单次写入，定时器 `unref()` 不阻塞进程退出。
+- **统一顺序屏障优于事件黑名单**：在 `DshTuiApp` 中，所有非 `assistant-delta` 的主屏/transcript 写入（`dispatchMainOp` 过程/卡片/通知、`transcript.append*`、回合结束 `finishAssistantSegment`、本地取消或发送失败回退、断连、运行中斜杠命令、进入副屏）以及 `DshAltScreenTui.onBeforeRender`（挂在 `renderNow()` 前，不在 16ms `doRender` 循环内）一律先同步 `streamCoalescer.flushNow()`，保证先后顺序与零丢字。
+
+### 3. 主屏划词复制与 `Ctrl+L` Quote Mode 直达
+
+- 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
+- 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
+- Quote 列表查看与批量发送经 `Shift+→` 打开通用 `SidebarController`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`）；`quote-review.ts` 中的旧 `QuoteReviewController` 分栏类已不再由主应用实例化，仅复用其 `isQuoteTriggerKey()`。
+
+### 4. 主屏与副屏共享同一 Alternate Screen
+
+- `SidebarController` 与 `ProcessInspectorController` 均支持 `manageAltScreen?: boolean`（默认 `true` 保持独立运行兼容）；由 `DshTuiApp` 打开时传 `manageAltScreen: false`，副屏 `open()` 不发 `\x1b[?1049h` 与 `\x1b[2J`，而是靠自身 DEC 2026 同步帧逐行 `\x1b[r;1H\x1b[2K` 覆写；`close()` 不发 `\x1b[?1049l`。
+- 主屏交接由 `DshAltScreenTui` 收口：
+  - `suspendForSubscreen()`：在 `terminal.write` 临时过滤器下执行父类 `stop({ preserveScreen: true })`（剥离 `1049l`/`1049h` 但保留父类内部状态机完整执行），随后注册同步 `process.on('exit', subscreenExitHandler)`。
+  - `resumeFromSubscreen()`：先摘除 `exit` 兜底，再在过滤器下执行 `super.start()` + `renderNow()`（连同恢复首帧的 `\x1b[2J` 一并剥离，因为 `TuiAltScreen.doRender()` 已在 DEC 2026 帧内逐行覆写全部 `height` 行）。
+  - `process.on('exit')` 兜底与 `forceExitAltScreen()`：触发时优先调用 `terminal.restoreOnExit(before, after)`（内部经 `fs.writeSync` 同步落盘），无该方法时回退写完整重置序列，覆盖 `2026l`、鼠标追踪 `1000/1002/1003/1006l`、`1004l`、`7h`、`25h`、`2004l`、Kitty `<u`、modifyOtherKeys `>4;0m` 与 `1049l`。防止副屏打开期间 `process.exit()` 或异常退出残留终端模式。
+- 副屏期间后台流式仍沿用「冻结活跃 `Markdown` 块 + `deferredMainOps` 延迟重放」机制；退出副屏先重放队列、应用预算并恢复焦点，再 `resumeFromSubscreen()`。
+
+## 机械门禁不变量（由 `tests/tui/ansi-flicker.test.ts` 等锁定）
+
+- 启动期（含首次进入 AltScreen 与首帧建立，采用 EL2 逐行擦写）与运行期全程 `clear2J = 0`、`clear3J = 0`。
+- 所有渲染帧 `\x1b[?2026h` / `\x1b[?2026l` 严格成对闭合；无新信息或仅浪花 80ms 跳帧时上方 `ScrollView` 可见行零重写。
+- 长文上滚后 `bottomDock` 仍在视口末行，后台流式输出不改变用户 `scrollTop`。
+- 主屏 <-> Sidebar / Process Inspector 往返输出 `1049h = 0`、`1049l = 0`、`2J = 0`；副屏打开中直接 `dispose()` 退出也包含 `1049l` 且不向主屏倾倒对话。
+- 边界门禁 `scripts/check-boundaries.mjs` 不变：`src/tui/` 严禁引用 `@deepseek-ai/*`。
+- `dst setting`（`src/tui/setting-app.ts`）与首次启动引导（`src/tui/onboarding.ts`）仍是 `TuiMainScreen` Inline，适用各自的轻量配置页约束。
+
+## 历史背景（2026-12-23 原决策存档）
+
+早期基于 [TUI 引用评论（Quote Split Review）Plan](../raw/2026-12-23-tui-quote-review-plan.md) 的双态协同决策为「主屏纯正 Inline + `Ctrl+L` 切入独立 Alternate Screen 响应式分栏批注工作台（左右 62%/38% 或上下 58%/42%），输入框顶边渲染 `Quote +N` 徽标」。该方案解决了「在 Inline scrollback 中无法原位插框与跨栏拖选」的问题，但主屏 Inline 前提与独立副屏 `1049h`/`1049l` 切换在固定底栏、主屏划词与零闪回目标下不再成立，已由上文架构取代。DEC 2026 序列、Kitty 按键拦截与异常 `dispose()` 清理顺序等终端协议细节仍可参考 [Alternate Screen 切换与终端协议避坑](alternate-screen-terminal-pitfalls.md)（其中涉及 `TuiMainScreen` 主屏与独立副屏切换的描述属旧 Inline 时期背景）。

@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `2dfa8d0`（working-tree: clean）
+- 验证快照：revision `90ca4e8`（Milestone-5 文档同步基线）
 - 更新日期：2026-12-24
 - 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
@@ -44,21 +44,29 @@
 
 ## tui
 
-### tui-inline-app-and-chrome
+### tui-alt-screen-app-and-chrome
 
-- **覆盖路径**：`src/tui/app.ts`, `src/tui/renderers.ts`, `src/tui/diff-lines.ts`, `src/tui/activity-wave.ts`, `src/tui/process-store.ts`, `src/tui/process-inspector.ts`, `src/tui/autocomplete.ts`, `src/tui/overlays.ts`, `src/tui/status-bar.ts`, `src/tui/banner.ts`, `src/tui/input-parser.ts`, `src/tui/theme.ts`, `tests/tui/ansi-flicker.test.ts`, `tests/tui/activity-wave.test.ts`, `tests/tui/process-store.test.ts`, `tests/tui/process-inspector.test.ts`, `tests/tui/autocomplete.test.ts`, `tests/tui/input-parser.test.ts`, `tests/tui/renderers.test.ts`
-- **F（职责）**：基于 `@earendil-works/pi-tui` `TuiMainScreen` 的 Inline 对话前端，负责 Codex 风格排版（1 行阶段汇总、过程区零空行、用户底色带、助手 `• ` 挂缩进）、`B1 Gentle Surf` 连续相位 3 色 4 韵律拍岸浪花与 3s 滞回单行活动栏、2 行自适应底栏（动态 `ctrl+t 展开过程` 与 `context`/`ctx` 10 格进度条）、`Ctrl+T` Alternate Screen 过程详单工作台（`ProcessInspectorController`）、Kitty Key Release 全入口拦截、可变带预算、补全、浮层与不可变 Banner。
-- **R（关系）**：通过 `ClientEngine` 消费后端事件，集成 `TurnProcessStore`、`ProcessInspectorController`（`Ctrl+T`）与 `quote-store` / `quote-review`（`Ctrl+L`，互斥双副屏）。
-- **A（动作与入口）**：`DshTuiApp`、`DshEditor`、`TranscriptContainer`、`LiveActivityBar`、`TurnProcessStore`、`ProcessInspectorController`、`renderBeachSurfWave()`、`computeMutableBandBudget()`、`StatusBar`。
-- **S（约束与状态）**：固定尺寸主屏严格维持 `clear2J=0, clear3J=0`（由 `ansi-flicker.test.ts` 回归锁定，含副屏期间冻结活动块与 `deferredMainOps` 队列防清屏）；底部 2 行状态栏在 `rows <= 9` 或卡片态自动降级为 1 行守住 `rows - 1` 预算。
+- **覆盖路径**：`src/tui/app.ts`, `src/tui/renderers.ts`, `src/tui/diff-lines.ts`, `src/tui/activity-wave.ts`, `src/tui/process-store.ts`, `src/tui/sidebar.ts`, `src/tui/process-inspector.ts`, `src/tui/autocomplete.ts`, `src/tui/overlays.ts`, `src/tui/status-bar.ts`, `src/tui/banner.ts`, `src/tui/input-parser.ts`, `src/tui/theme.ts`, `tests/tui/ansi-flicker.test.ts`, `tests/tui/activity-wave.test.ts`, `tests/tui/process-store.test.ts`, `tests/tui/process-inspector.test.ts`, `tests/tui/autocomplete.test.ts`, `tests/tui/input-parser.test.ts`, `tests/tui/renderers.test.ts`
+- **F（职责）**：主对话屏基于 `DshAltScreenTui`（`TuiAltScreen`）+ `VStack` 布局：上方 `ScrollView(transcript, { follow: 'end', primary: true })` 独立滚动区（上滚暂停跟底并渲染 `renderScrollToEndIndicator()` 回底提示），下方 `bottomDock`（`WindowedToolBox` 浪花 + `InlineCardSlot` 卡片 + `DshEditor` + `StatusBar`）物理固定在视口底部；负责 Codex 风格过程折叠、`B1 Gentle Surf` 拍岸浪花与 3s 滞回、2 行自适应底栏、`Ctrl+L` 底部 Quote Mode（优先消费主屏活跃选区）、`Shift+→` 通用 `SidebarController`（`Quotes`/`Process` Tab）与 `Ctrl+T` `ProcessInspectorController`、Kitty Key Release 拦截、补全与浮层。
+- **R（关系）**：通过 `ClientEngine` 消费后端事件；`assistant-delta` 经 `StreamCoalescer`（40ms）合帧，非流式主屏写入经统一顺序屏障先 `flushNow()`；打开 Sidebar/Inspector 前调用 `tui.suspendForSubscreen()` 并以 `manageAltScreen: false` 共享同一 AltScreen，关闭后 `tui.resumeFromSubscreen()` 恢复；退出时 `tui.stop({ preserveScreen: true })`（副屏打开中退出走 `forceExitAltScreen()`）。
+- **A（动作与入口）**：`DshTuiApp`、`DshAltScreenTui`、`DshEditor`、`TranscriptContainer`、`WindowedToolBox`、`renderScrollToEndIndicator()`、`computeMutableBandBudget()`、`StatusBar`、`SidebarController`、`ProcessInspectorController`。
+- **S（约束与状态）**：启动期与运行期严格 `clear2J=0, clear3J=0`（含副屏共享 AltScreen 交接往返零 `1049h`/`1049l`/`2J`），DEC 2026 `\x1b[?2026h`/`\x1b[?2026l` 成对闭合，浪花 80ms 跳帧不改写上方 `ScrollView` 行，上滚后后台流式不抢 `scrollTop`；退出含 `\x1b[?1049l` 且不向主屏倾倒对话；副屏期间仍冻结 `activeAssistantMd` 并以 `deferredMainOps` 延迟重放；底部状态栏在 `rows <= 9` 或卡片态降级为 1 行。独立 `dst setting`（`setting-app.ts`）与 `onboarding.ts` 仍使用 `TuiMainScreen` Inline。
+
+### tui-alt-screen-primitives
+
+- **覆盖路径**：`src/tui/alt-screen-tui.ts`, `src/tui/stream-coalescer.ts`, `src/tui/clipboard.ts`, `tests/tui/alt-screen-primitives.test.ts`
+- **F（职责）**：提供 `DshAltScreenTui` 子类（副屏共享 AltScreen 交接、`onBeforeRender` 钩子、`readActiveSelectionText()` 受控读取选区、`forceExitAltScreen()` 与交接期 `process.on('exit')` 同步退屏兜底）、`StreamCoalescer` 流式合帧器与 `writeSystemClipboard()` 原生剪贴板写入（macOS `pbcopy` / Linux `wl-copy`/`xclip`/`xsel`，供调用方回退 OSC 52）。
+- **R（关系）**：`DshAltScreenTui` 继承 `@earendil-works/pi-tui` `TuiAltScreen`，通过临时包装 `terminal.write` 在交接期剥离 `1049h`/`1049l`（恢复时连同 `2J`）但完整执行父类 `stop`/`start` 状态机；同步退屏优先调用 `terminal.restoreOnExit(prefix, suffix)`，无该方法时回退同步写完整重置序列。
+- **A（动作与入口）**：`DshAltScreenTui`（`suspendForSubscreen` / `resumeFromSubscreen` / `forceExitAltScreen` / `readActiveSelectionText` / `renderNow`）、`StreamCoalescer`（`push` / `flushNow` / `clear` / `dispose`）、`writeSystemClipboard()`。
+- **S（约束与状态）**：`onBeforeRender` 只在 `renderNow()` 触发（不在 16ms `doRender` 循环内透支合帧窗口）；`StreamCoalescer` 默认 `intervalMs = 40` 且定时器 `unref()`；退屏恢复序列覆盖 `2026l`、鼠标追踪 `1000/1002/1003/1006l`、`1004l`、`7h`、`25h`、`2004l`、Kitty `<u` / modifyOtherKeys `>4;0m` 与 `1049l`。
 
 ### tui-quote-review
 
-- **覆盖路径**：`src/tui/quote-store.ts`, `src/tui/quote-review.ts`, `tests/tui/quote.test.ts`
-- **F（职责）**：引用草稿篮状态管理、标准 Markdown blockquote 组装，以及 Alternate Screen 响应式分栏批注工作台（左右/上下自适应、SGR 鼠标拖选与滚轮、键盘行选、双向锚点联动、防误碰二次确认清理）。
-- **R（关系）**：挂载于 `DshTuiApp`（`Ctrl+L` / Kitty `Cmd+L` 进出）与 `DshEditor` 顶边 `Quote` 徽标；依赖 `Terminal` 接口以支持 `MemoryTerminal` 无头测试。
-- **A（动作与入口）**：`QuoteStore`、`assembleQuotesMarkdown()`、`QuoteReviewController`、`isQuoteTriggerKey()`。
-- **S（约束与状态）**：DEC 2026 同步更新必须成对闭合 `\x1b[?2026h`/`\x1b[?2026l`；激活期间主屏后台渲染必须静音；退出/dispose 必须完整关闭鼠标追踪、显示光标并退回主屏。
+- **覆盖路径**：`src/tui/quote-store.ts`, `src/tui/quote-review.ts`, `src/tui/sidebar.ts`, `tests/tui/quote.test.ts`
+- **F（职责）**：引用草稿篮状态管理与标准 Markdown blockquote 组装；当前 `DshTuiApp` 的 Quote 交互为「主屏底部输入框 Quote Mode（`Ctrl+L` 进入）+ `Shift+→` 通用 `SidebarController`（`Quotes`/`Process` Tab）」；`quote-review.ts` 现仅复用 `isQuoteTriggerKey()`，旧 `QuoteReviewController` 分栏类保留但不再由主应用实例化。
+- **R（关系）**：`QuoteStore` 挂载于 `DshTuiApp` 与 `SidebarController`；Quote Mode 取词优先级为主屏 `readActiveSelectionText()` > `readSystemClipboard()` > `extractHistorySnippets()`（`Ctrl+P`/`Ctrl+N`），发送时 Quotes 与编辑器草稿以 `---` 拼接。
+- **A（动作与入口）**：`QuoteStore`、`assembleQuotesMarkdown()`、`isQuoteTriggerKey()`、`SidebarController`、`DshTuiApp.enterOrRefreshQuoteMode()`。
+- **S（约束与状态）**：Quote Mode 空输入或 `Esc` 退出并恢复主屏草稿（350ms 防连击冷却），评论 `Enter` 仅存 Quote 列表；发送后或从主屏/Sidebar 发出时清空对应草稿并清理选区防复用。
 
 ### tui-setting-app
 

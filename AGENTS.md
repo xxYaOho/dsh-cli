@@ -1,6 +1,6 @@
 # dsh-cli (`dst`)
 
-面向 DeepSeek Harness（`dsh`）的极简终端交互客户端（`@earendil-works/pi-tui` Inline 前端 + Unix Domain Socket 轻量 Cordis Bridge）。
+面向 DeepSeek Harness（`dsh`）的极简终端交互客户端（`@earendil-works/pi-tui` `TuiAltScreen` 独立滚动区前端 + Unix Domain Socket 轻量 Cordis Bridge）。
 
 ## 唯一验证入口
 
@@ -12,7 +12,7 @@
 - `src/protocol/`：共享强类型契约与 NDJSON Unix Socket 传输（零 `@deepseek-ai/*` 依赖）
 - `src/cli/`：参数裁决、项目 MCP 零明文编译、profile/patch 生成与 POSIX 进程组托管
 - `src/bridge/`：唯一允许引用 `@deepseek-ai/*` 的防腐层，隔离全部 DSH 内部契约
-- `src/tui/`：`@earendil-works/pi-tui` Inline 渲染层、补全、底栏与浮层（`clear2J=0, clear3J=0`）
+- `src/tui/`：主屏基于 `DshAltScreenTui`（继承 `TuiAltScreen`）+ `VStack`/`ScrollView` 上方独立滚动区与物理固定底栏渲染层、补全、底栏与浮层，启动期与运行期零清屏（`clear2J=0, clear3J=0`）；独立子命令 `dst setting` 与首次启动引导仍保持 `TuiMainScreen` Inline Normal Buffer
 
 ## 不可妥协红线
 
