@@ -27,30 +27,9 @@ If you live in your terminal and want direct access to DeepSeek Harness with a c
 
 ## Signature Design
 
-### Quote Mode & Unified Sidebar (Multi-Point Review Workflow)
+### Quote & Annotate
 
-Long engineering conversations often require commenting on multiple excerpts from a response without manually copy-pasting quotes into a wall of text. `dsh-cli` provides a non-disruptive annotation flow:
-
-- **Inline Quote Mode (`Ctrl+L` / Kitty `Cmd+L`)**: Drag-select any text directly in the main scrollable viewport and press `Ctrl+L` to open the bottom brand-accent Quote Mode box with the selection prefilled (falling back to clipboard or `Ctrl+P` / `Ctrl+N` recent assistant paragraphs when nothing is selected). Pressing `Enter` stashes the annotated quote without interrupting the thread; empty submit or `Esc` exits and restores your main draft.
-- **Unified Sidebar (`Shift+→` to open, `Shift+←` or `Esc` to close)**: Hosts tabbed `Quotes` and `Process` views (automatically expanding to full-width overlay below 100 columns), supporting selective checkboxes, inline editing with `Esc` revert, single-step `u` undo for deletions, and explicit send actions (`[send select]` / `[send all]`).
-- **Automatic Draft Merging**: Whenever quotes are dispatched, any pending draft in the main input box is cleanly appended below a `---` separator and sent together.
-
-### Phase Folding, `Ctrl+T` Process Inspector & Continuous Surf Wave
-
-- **High-Signal Transcript**: Thinking steps and read-only exploration collapse into a single muted summary line (for example, `Worked for 6s · 2 reads · 1 command`), surfacing only file-edit diff summaries and tool failures on the main screen.
-- **On-Demand Process Inspector (`Ctrl+T`)**: Inspect full thinking text, tool arguments, untruncated line-level diffs, and failed/pending calls—with identical fidelity for live turns and `/resume` history.
-- **Continuous-Phase Activity Bar**: A 6-cell Braille surf animation with a 3-second hysteresis hold distinguishes thinking, reading, acting, and waiting smoothly without jarring flicker between tool calls.
-
-### DeepSeek OAuth, 4-Protocol Custom Wizard & First-Run Onboarding
-
-- **Binary Provider Model**: Sign in directly with a DeepSeek account via `dst login` (browser OAuth), or configure any custom endpoint via `dst setting provider` across four protocols (`openai-completions`, `openai-responses`, `anthropic-messages`, `google-generative-ai`) with automatic model discovery and masked credential storage.
-- **Zero-Friction First Run**: Launching `dst` with no configured provider opens an inline onboarding flow right in place—no manual JSON editing required to get started.
-
-### Zero-Pollution Isolation & Bundled Operations Manual
-
-- **Strict `~/.dsh` Boundary**: Never modifies `~/.dsh/cordis.patch.yml` or writes plaintext secrets; manages `$DSH_HOME/config/dsh-cli/settings.json` and a private `dsh-cli` profile independently.
-- **Zero-Plaintext MCP & Process-Group Cleanup**: Merges project and shared `.agents/` MCP configs, compiling `${VAR}` placeholders into `${credential:VAR}` on the fly, and reaps the entire `-pgid` process group on exit or crash.
-- **Bundled `dst-manual` Skill**: Ask the agent directly (or invoke `/dst-manual`) whenever you need help configuring providers, OAuth login, MCP servers, or troubleshooting `dst`.
+When a response is long and you want to comment on multiple excerpts without copying and stitching everything into one message, Quote lets you review the thread like inline code comments. Drag-select any text and press `Ctrl+L` (or `Cmd+L`) to stash a comment in the bottom quote box, then press `Shift+→` to review, edit, and dispatch selected quotes together with your main draft.
 
 ---
 
