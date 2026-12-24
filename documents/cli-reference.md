@@ -46,8 +46,8 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `--models <csv>` | 为自定义路由追加额外可选模型 ID（逗号分隔） | 主 `--model` 自动置于首位并去重 |
 | `--reasoning-efforts <csv>` | 允许的 `pi-ai` 推理强度列表（逗号分隔） | 可选：`off,minimal,low,medium,high,xhigh,max` |
 | `--no-reasoning` | 禁用自定义路由的推理能力 | 与 `-e` 及 `--reasoning-efforts` 互斥 |
-| `--context-window <n>` | 自定义路由的模型上下文窗口大小（正整数） | 未指定时后端默认 `128000` |
-| `--max-tokens <n>` | 自定义路由的最大输出 Token 数（正整数） | 未指定时后端默认 `8192` |
+| `--context-window <n>` | 自定义路由的模型上下文窗口大小（正整数） | 未指定时由后端模型目录或默认值解析 |
+| `--max-tokens <n>` | 自定义路由的最大输出 Token 数（正整数） | 未指定时由后端模型目录或默认值解析 |
 | `--env-credentials` | 强制从进程环境变量读取凭据 | 忽略 `~/.dsh/.credentials.yaml` |
 | `--permission <preset>` | 设置初始权限预设 | `read-only` / `workspace-write` / `auto` / `danger-full-access` |
 | `--auto` | `--permission auto` 的简写 | 与 `--permission` 同属临时覆盖 |
@@ -199,7 +199,7 @@ dsc \
   --api openai-completions \
   --reasoning-efforts low,medium,high \
   --context-window 128000 \
-  --max-tokens 8192
+  --max-tokens 128000
 ```
 
 若目标模型不支持推理（纯非推理模型），改用 `--no-reasoning` 即可关闭推理强度选项：

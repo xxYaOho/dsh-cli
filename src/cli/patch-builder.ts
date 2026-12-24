@@ -204,10 +204,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     const route = config.customRoute
     const reasoningEfforts = buildReasoningEffortsMap(route.reasoningEfforts)
     const models = route.models.map((id) => ({
-      id,
-      name: id,
-      contextWindow: route.contextWindow ?? 128_000,
-      maxTokens: route.maxTokens ?? 8_192,
+      ...compileSettingsModel(id, route.contextWindow, route.maxTokens),
       reasoningEfforts,
     }))
     inserts.push({

@@ -257,3 +257,70 @@ test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default mod
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('buildRuntimePatch custom route omits contextWindow/maxTokens unless specified and honors explicit flags', () => {
+  const tmp = makeTempDir('dsh-patch-maxtokens-')
+  try {
+    const baseArgs = [
+      '--provider',
+      'gw',
+      '-m',
+      'm1',
+      '--models',
+      'm2',
+      '--api-key-env',
+      'GW_KEY',
+      '--base-url',
+      'http://127.0.0.1:18080/v1',
+    ]
+    const readModels = (runDir: string, cfg: ReturnType<typeof parseCliArgs>) => {
+      const built = buildRuntimePatch({
+        runDir,
+        socketPath: path.join(runDir, 'b.sock'),
+        bridgeModulePath: '/abs/dist/bridge/index.js',
+        config: cfg,
+        mcpServers: {},
+      })
+      const last = built.patchDocument.at(-1) as { insert: Array<Record<string, unknown>> }
+      const provider = last.insert.find((r) => r.id === 'dsh-cli-provider-gw') as {
+        config: { models: Array<Record<string, unknown>> }
+      }
+      return provider.config.models
+    }
+
+    const defaultCfg = parseCliArgs(baseArgs, {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp },
+      homedir: tmp,
+    })
+    const defaultModels = readModels(path.join(tmp, 'run-default'), defaultCfg)
+    assert.equal(defaultModels.length, 2)
+    for (const m of defaultModels) {
+      assert.equal('contextWindow' in m, false)
+      assert.equal('maxTokens' in m, false)
+    }
+
+    const ctxOnlyCfg = parseCliArgs([...baseArgs, '--context-window', '1048576'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp },
+      homedir: tmp,
+    })
+    const ctxOnlyModels = readModels(path.join(tmp, 'run-ctx-only'), ctxOnlyCfg)
+    for (const m of ctxOnlyModels) {
+      assert.equal(m.contextWindow, 1_048_576)
+      assert.equal('maxTokens' in m, false)
+    }
+
+    const explicitCfg = parseCliArgs(
+      [...baseArgs, '--context-window', '1048576', '--max-tokens', '65536'],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp },
+    )
+    const explicitModels = readModels(path.join(tmp, 'run-explicit'), explicitCfg)
+    for (const m of explicitModels) {
+      assert.equal(m.contextWindow, 1_048_576)
+      assert.equal(m.maxTokens, 65_536)
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

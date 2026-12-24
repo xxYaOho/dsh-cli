@@ -143,6 +143,29 @@ function mapAgentError(error: unknown): never {
   throw new ProtocolError('DSH_ERROR', error instanceof Error ? error.message : String(error), { cause: error })
 }
 
+export function mapTurnEndReason(
+  reasonInput: unknown,
+): { reason: 'completed' | 'cancelled' | 'error'; error?: string } {
+  const reason = record(reasonInput)
+  const kind = textOf(reason?.kind)
+  if (kind === 'aborted') return { reason: 'cancelled' }
+  if (kind === 'error') {
+    const detail = record(reason?.error)
+    return { reason: 'error', error: textOf(detail?.message) ?? 'Turn failed' }
+  }
+  if (kind === 'max-tokens') {
+    return {
+      reason: 'error',
+      error:
+        'Output reached the maxTokens limit and was truncated; incomplete tool calls were discarded. Increase --max-tokens or split large writes into smaller chunks.',
+    }
+  }
+  if (kind !== 'completed') {
+    return { reason: 'error', error: `Turn ended: ${kind ?? 'unknown'}` }
+  }
+  return { reason: 'completed' }
+}
+
 function hasSelection(value: ModelSelectionOverride | DshModelSelection | undefined): boolean {
   if (value === undefined) return false
   const effort = 'effort' in value
@@ -390,24 +413,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     }
     if (event.type === 'turn/end') {
       const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
-      const reason = record(data?.reason)
-      const kind = textOf(reason?.kind)
-      let mapped: 'completed' | 'cancelled' | 'error' = 'completed'
-      let error: string | undefined
-      if (kind === 'aborted') mapped = 'cancelled'
-      else if (kind === 'error') {
-        mapped = 'error'
-        const detail = record(reason?.error)
-        error = textOf(detail?.message) ?? 'Turn failed'
-      } else if (kind !== 'completed' && kind !== 'max-tokens') {
-        mapped = 'error'
-        error = `Turn ended: ${kind ?? 'unknown'}`
-      }
+      const mapped = mapTurnEndReason(data?.reason)
       deps.emit({
         kind: 'turn.finished',
         turnId,
-        reason: mapped,
-        ...(error === undefined ? {} : { error }),
+        reason: mapped.reason,
+        ...(mapped.error === undefined ? {} : { error: mapped.error }),
       })
       if (liveTurn === turnId) liveTurn = undefined
     }
