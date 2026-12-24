@@ -148,7 +148,8 @@ function defaultEnvForProvider(providerId: string): string {
 }
 
 export function formatAccountStatusLabel(state: AccountStateResult | null | undefined): string {
-  if (!state || state.status !== 'credential-stored') return '未登录'
+  if (!state) return '状态未知'
+  if (state.status !== 'credential-stored') return '未登录'
   const name = state.profile?.name ?? ''
   const contact = state.profile?.contact ?? ''
   const detail = [name, contact].filter(Boolean).join(' · ')

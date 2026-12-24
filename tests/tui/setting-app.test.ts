@@ -23,6 +23,7 @@ import {
 import {
   CustomProviderWizard,
   DshSettingApp,
+  formatAccountStatusLabel,
   buildSettingPathEntries,
   type WizardViewPort,
 } from '../../dist/tui/setting-app.js'
@@ -828,4 +829,14 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
   const mm1 = (JSON.parse(JSON.stringify(manual.models)) as Array<Record<string, unknown>>).find((m) => m.id === 'm1')!
   assert.equal(mm1.contextWindow, 32000, 'manual re-entry of existing model keeps prior contextWindow')
   assert.deepEqual(mm1.compat, { maxTokensField: 'max_tokens' })
+})
+
+test('formatAccountStatusLabel distinguishes unknown/unread state from signed-out (MINOR)', () => {
+  assert.equal(formatAccountStatusLabel(null), '状态未知')
+  assert.equal(formatAccountStatusLabel(undefined), '状态未知')
+  assert.equal(formatAccountStatusLabel({ status: 'signed-out', attempt: null, webServerReady: false }), '未登录')
+  assert.equal(
+    formatAccountStatusLabel({ status: 'credential-stored', attempt: null, webServerReady: true }),
+    '已登录',
+  )
 })
