@@ -209,3 +209,51 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default model, and conditionally inserts web-server', () => {
+  const tmp = makeTempDir('dsh-patch-account-')
+  try {
+    const cfg = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+
+    const defaultBuilt = buildRuntimePatch({
+      runDir: path.join(tmp, 'run-default'),
+      socketPath: path.join(tmp, 'run-default', 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: cfg,
+      mcpServers: { demo: { transport: 'stdio', command: 'node', args: ['mcp.mjs'] } },
+    })
+    assert.deepEqual(defaultBuilt.patchDocument[2], { id: 'llm-deepseek', disabled: true })
+    assert.deepEqual(defaultBuilt.patchDocument[3], {
+      id: 'agent-default-model',
+      config: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    })
+    const defaultInsert = (defaultBuilt.patchDocument[4] as { insert: Array<Record<string, unknown>> }).insert
+    assert.equal(defaultInsert.some((r) => r.id === 'web-server'), false)
+    assert.ok(defaultInsert.some((r) => r.id === 'auto-review'))
+    assert.ok(defaultInsert.some((r) => r.id === 'worktree'))
+    assert.ok(defaultInsert.some((r) => r.id === 'tool-worktree'))
+    assert.ok(defaultInsert.some((r) => r.id === 'dsh-cli-bridge'))
+    assert.ok(defaultInsert.some((r) => r.id === 'dsh-cli-mcp-demo-0'))
+
+    const webRunDir = path.join(tmp, 'run-web')
+    const webBuilt = buildRuntimePatch({
+      runDir: webRunDir,
+      socketPath: path.join(webRunDir, 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: cfg,
+      mcpServers: {},
+      enableWebServer: true,
+    })
+    const webInsert = (webBuilt.patchDocument[4] as { insert: Array<Record<string, unknown>> }).insert
+    assert.deepEqual(
+      webInsert.find((r) => r.id === 'web-server'),
+      {
+        id: 'web-server',
+        name: '@deepseek-ai/dsh-host-webserver',
+        config: { host: '127.0.0.1', port: 0 },
+      },
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

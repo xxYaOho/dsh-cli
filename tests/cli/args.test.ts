@@ -3,6 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
+import { deriveProviderApiKeyEnv } from '../../dist/cli/settings-store.js'
 import {
   CliArgError,
   DEFAULT_STARTUP_TIMEOUT_MS,
@@ -318,6 +319,44 @@ test('follows DSH > .agents > self precedence for user settings, legacy prefs fa
       () => parseCliArgs(['setting', 'unknown-tab'], { cwd: repo, env: {}, homedir: fakeHome }),
       (e: unknown) => e instanceof CliArgError && e.code === 'UNKNOWN_SETTING_SECTION',
     )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('parses dst login / dst logout subcommands, documents them in help, and derives provider env names', () => {
+  const tmp = makeTempDir('dsh-args-auth-')
+  try {
+    const login = parseCliArgs(['login'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.equal(login.authCommand, 'login')
+    assert.equal(login.settingCommand, undefined)
+
+    const logout = parseCliArgs(['logout', '--cwd', tmp], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.equal(logout.authCommand, 'logout')
+    assert.equal(logout.resolvedCwd, tmp)
+
+    const bare = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.equal(bare.authCommand, undefined)
+
+    const helpLogin = parseCliArgs(['login', '--help'], { cwd: tmp, env: {}, homedir: tmp })
+    assert.equal(helpLogin.showHelp, true)
+    assert.equal(helpLogin.authCommand, 'login')
+
+    assert.throws(
+      () => parseCliArgs(['login', 'extra-positional'], { cwd: tmp, env: {}, homedir: tmp }),
+      (e: unknown) => e instanceof CliArgError && e.code === 'UNKNOWN_ARG',
+    )
+
+    const zhHelp = formatHelpText('zh')
+    const enHelp = formatHelpText('en')
+    for (const help of [zhHelp, enHelp]) {
+      assert.match(help, /dst login\b/)
+      assert.match(help, /dst logout\b/)
+    }
+
+    assert.equal(deriveProviderApiKeyEnv('my-gw'), 'MY_GW_API_KEY')
+    assert.equal(deriveProviderApiKeyEnv('anthropic'), 'ANTHROPIC_API_KEY')
+    assert.equal(deriveProviderApiKeyEnv('my.custom--gw'), 'MY_CUSTOM_GW_API_KEY')
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

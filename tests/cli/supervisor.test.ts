@@ -336,3 +336,78 @@ setInterval(() => {}, 10_000)
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('DshSupervisor forwards enableWebServer from options or config into runtime patch', async () => {
+  const tmp = makeTempDir('dsh-sup-web-')
+  const okScript = path.join(tmp, 'ok.mjs')
+  fs.writeFileSync(
+    okScript,
+    `
+import { NdjsonSocketServer } from ${JSON.stringify(NDJSON_MODULE)}
+const server = new NdjsonSocketServer(process.argv[2])
+server.onRequest(async (method) => {
+  if (method === 'runtime.init') {
+    return {
+      dshVersion: '0.3.0-rc.2',
+      routeSource: 'test',
+      providers: [],
+      permissions: [],
+      skills: [],
+      mcpServers: [],
+      capabilities: { autoReview: true, worktree: true, mcp: true, planMode: true, compaction: true },
+    }
+  }
+  if (method === 'runtime.shutdown') {
+    setImmediate(async () => { await server.close(); process.exit(0) })
+    return { ok: true }
+  }
+  return {}
+})
+await server.listen()
+`,
+  )
+
+  const runAndReadPatch = async (cfgExtra: Record<string, unknown>, optExtra: Record<string, unknown>) => {
+    const base = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    const supervisor = new DshSupervisor({
+      config: { ...base, ...cfgExtra },
+      mcpServers: {},
+      keepLogsOnExit: true,
+      ...optExtra,
+      spawnSpec: {
+        command: process.execPath,
+        args: ({ socketPath }) => [okScript, socketPath],
+        skipVersionCheck: true,
+        skipProfileBootstrap: true,
+      },
+    })
+    const running = await supervisor.start()
+    try {
+      const doc = JSON.parse(fs.readFileSync(path.join(running.runDir, 'runtime.patch.json'), 'utf8')) as Array<{
+        id?: string
+        insert?: Array<{ id: string }>
+      }>
+      const insert = doc.find((r) => Array.isArray(r.insert))?.insert ?? []
+      return {
+        hasWebServer: insert.some((r) => r.id === 'web-server'),
+        llmDisabled: doc.some((r) => r.id === 'llm-deepseek' && (r as { disabled?: boolean }).disabled === true),
+      }
+    } finally {
+      await running.shutdown()
+    }
+  }
+
+  try {
+    assert.deepEqual(await runAndReadPatch({}, {}), { hasWebServer: false, llmDisabled: true })
+    assert.deepEqual(await runAndReadPatch({ enableWebServer: true }, {}), {
+      hasWebServer: true,
+      llmDisabled: true,
+    })
+    assert.deepEqual(await runAndReadPatch({ enableWebServer: true }, { enableWebServer: false }), {
+      hasWebServer: false,
+      llmDisabled: true,
+    })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
