@@ -100,7 +100,7 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
 
 | 现象 | 排查步骤 |
 | :--- | :--- |
-| 提示找不到 `dsh` 或版本不兼容 | 检查 `dsh --version` 是否在兼容范围（`>=0.3.0-rc.0 <0.4.0`）；缺失时运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.4` 或重新运行 `install.sh`。 |
+| 提示找不到 `dsh` 或版本不兼容 | <!-- dsh-compat:skill:start -->检查 `dsh --version` 是否在兼容范围（`>=0.4.0-alpha.1 <0.4.1`）；缺失时运行 `npm install -g @deepseek-ai/dsh@0.4.0-alpha.1` 或重新运行 `install.sh`。<!-- dsh-compat:skill:end --> |
 | 修改了模型/配置但未生效 | 运行 `dsc setting path` 查看实际命中的配置文件；检查是否被更高的 CLI 参数、`DSH_CLI_*` 环境变量或项目 `.dsh/cli.json` 覆盖。 |
 | 凭据认证失败 / 401 | 确认 `apiKeyEnv` 名称拼写一致；运行 `dsc setting provider` 检查凭据是否已配置；若依赖 shell 环境变量，确认未忘记 `--env-credentials`。 |
 | MCP 服务未出现或连接失败 | 会话内执行 `/mcp` 查看状态与来源层；确认 JSON 格式合法且包含 `transport`（`stdio` 或 `streamable-http`）；执行 `/mcp restart <name>` 重试。 |

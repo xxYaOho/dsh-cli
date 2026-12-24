@@ -6,6 +6,18 @@ import path from 'node:path'
 import test from 'node:test'
 import { CliArgError, formatHelpText, formatUpdateHelpText, parseCliArgs } from '../../dist/cli/args.js'
 import {
+  DSH_COMPAT_MAX_EXCLUSIVE,
+  DSH_COMPAT_MIN,
+  DSH_RECOMMENDED_VERSION,
+  classifyDshVersion,
+  readDshCompatMetadata,
+} from '../../dist/cli/dsh-compat.js'
+import {
+  DSH_COMPAT_MAX_EXCLUSIVE as SUPERVISOR_COMPAT_MAX_EXCLUSIVE,
+  DSH_COMPAT_MIN as SUPERVISOR_COMPAT_MIN,
+  DSH_RECOMMENDED_VERSION as SUPERVISOR_RECOMMENDED_VERSION,
+} from '../../dist/cli/supervisor.js'
+import {
   buildInstallScriptArgs,
   resolveInstallScriptUrl,
   runUpdateCommand,
@@ -13,6 +25,13 @@ import {
 
 const REPO_ROOT = path.resolve(import.meta.dirname, '../..')
 const INSTALL_SCRIPT = path.join(REPO_ROOT, 'install.sh')
+const QUALITY_TOOLS = ['node', 'git', 'bash', 'awk', 'grep', 'rm', 'mkdir', 'ln', 'chmod', 'cp', 'cat', 'dirname', 'basename', 'head', 'cut']
+
+const ROOT_PACKAGE = JSON.parse(fs.readFileSync(path.join(REPO_ROOT, 'package.json'), 'utf8')) as {
+  version: string
+  dshCompat: { recommended: string; min: string; maxExclusive: string }
+}
+const DSH_COMPAT = ROOT_PACKAGE.dshCompat
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -21,6 +40,22 @@ function makeTempDir(prefix: string): string {
 function writeExecutable(filePath: string, content: string): void {
   fs.mkdirSync(path.dirname(filePath), { recursive: true })
   fs.writeFileSync(filePath, content, { mode: 0o755 })
+}
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
+function createSystemShims(tmp: string): string {
+  const shimToolsDir = path.join(tmp, 'sys-shims')
+  fs.mkdirSync(shimToolsDir, { recursive: true })
+  for (const bin of QUALITY_TOOLS) {
+    const found = spawnSync('which', [bin], { encoding: 'utf8' }).stdout.trim()
+    if (found) {
+      fs.symlinkSync(found, path.join(shimToolsDir, bin))
+    }
+  }
+  return shimToolsDir
 }
 
 test('parseCliArgs parses dsc update flags, help text, and rejects unknown options', () => {
@@ -207,6 +242,7 @@ function setupMockUpstreamRepo(baseDir: string): { bareDir: string; workDir: str
         name: 'dsh-cli',
         version: '0.1.0',
         type: 'module',
+        dshCompat: DSH_COMPAT,
         scripts: { build: 'node -e "process.exit(0)"' },
       },
       null,
@@ -230,14 +266,16 @@ function setupMockUpstreamRepo(baseDir: string): { bareDir: string; workDir: str
   return { bareDir, workDir }
 }
 
-test('install.sh sandbox e2e: install, npm fallback, idempotent update, dirty guard, dsh compat, and safe uninstall', () => {
+test('install.sh sandbox e2e: install, npm fallback, idempotent update, dirty guard, dsh compat, storage backup, and safe uninstall', () => {
   const tmp = makeTempDir('dsh-install-e2e-')
   const fakeHome = path.join(tmp, 'home')
-  const fakeDshProfile = path.join(fakeHome, '.dsh', 'profiles', 'dsh-cli', 'package.json')
+  const dshHome = path.join(fakeHome, '.dsh')
+  const fakeDshProfile = path.join(dshHome, 'profiles', 'dsh-cli', 'package.json')
   const installDir = path.join(fakeHome, '.local', 'share', 'dsh-cli')
   const binDir = path.join(fakeHome, '.local', 'bin')
   const mockBinDir = path.join(tmp, 'mock-bin')
   const npmLog = path.join(tmp, 'npm.log')
+  const fixedTimestamp = '20261224-120000'
 
   fs.mkdirSync(path.dirname(fakeDshProfile), { recursive: true })
   fs.writeFileSync(fakeDshProfile, '{"name":"user-profile-sentinel"}\n')
@@ -252,24 +290,28 @@ exit 0
 `,
   )
 
-  // Mock compatible dsh (0.3.0-rc.4)
-  const mockDshPath = path.join(mockBinDir, 'dsh')
+  // Fixed timestamp so backup directory naming is deterministic in tests
   writeExecutable(
-    mockDshPath,
-    '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.3.0-rc.4"; fi\n',
+    path.join(mockBinDir, 'date'),
+    `#!/usr/bin/env bash
+echo "${fixedTimestamp}"
+`,
   )
+
+  // Mock compatible dsh (matches package.json dshCompat.recommended)
+  const mockDshPath = path.join(mockBinDir, 'dsh')
+  const writeMockDsh = (version: string) => {
+    writeExecutable(
+      mockDshPath,
+      `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then echo "${version}"; fi\n`,
+    )
+  }
+  writeMockDsh(DSH_COMPAT.recommended)
 
   // Build a controlled PATH that includes node, git, bash, standard utils, and mockBinDir,
   // while intentionally hiding real pnpm so we also exercise the npm fallback cleanly.
   const nodeDir = path.dirname(process.execPath)
-  const shimToolsDir = path.join(tmp, 'sys-shims')
-  fs.mkdirSync(shimToolsDir, { recursive: true })
-  for (const bin of ['node', 'git', 'bash', 'awk', 'grep', 'rm', 'mkdir', 'ln', 'chmod', 'dirname', 'basename', 'head', 'cut']) {
-    const found = spawnSync('which', [bin], { encoding: 'utf8' }).stdout.trim()
-    if (found) {
-      fs.symlinkSync(found, path.join(shimToolsDir, bin))
-    }
-  }
+  const shimToolsDir = createSystemShims(tmp)
   const basePath = `${mockBinDir}:${shimToolsDir}:${nodeDir}`
 
   try {
@@ -292,6 +334,7 @@ exit 0
           encoding: 'utf8',
           env: {
             HOME: fakeHome,
+            DSH_HOME: dshHome,
             PATH: basePath,
             SHELL: '/bin/zsh',
             NO_COLOR: '1',
@@ -301,10 +344,12 @@ exit 0
         },
       )
 
+    const recommendedPattern = new RegExp(`install -g @deepseek-ai/dsh@${escapeRegExp(DSH_COMPAT.recommended)}`)
+
     // 1. Fresh install with compatible dsh and npm fallback (no pnpm on PATH)
     const fresh = runInstaller([])
     assert.equal(fresh.status, 0, `fresh install failed:\n${fresh.stdout}\n${fresh.stderr}`)
-    assert.match(fresh.stdout, /dsh 0\.3\.0-rc\.4 \(compatible/)
+    assert.match(fresh.stdout, new RegExp(`dsh ${escapeRegExp(DSH_COMPAT.recommended)} \\(compatible`))
     assert.match(fresh.stdout, /Installing dependencies & building with npm/)
     assert.match(fresh.stdout, /Installed dsh-cli v0\.1\.0/)
     assert.equal(fs.lstatSync(path.join(binDir, 'dsc')).isSymbolicLink(), true)
@@ -328,6 +373,7 @@ exit 0
           name: 'dsh-cli',
           version: '0.1.1',
           type: 'module',
+          dshCompat: DSH_COMPAT,
           scripts: { build: 'node -e "process.exit(0)"' },
         },
         null,
@@ -360,10 +406,7 @@ exit 0
     fs.unlinkSync(path.join(installDir, 'local-note.txt'))
 
     // 4. Too-old dsh (0.2.0): warns as older, kept by default, upgraded only with --upgrade-dsh
-    writeExecutable(
-      mockDshPath,
-      '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.2.0"; fi\n',
-    )
+    writeMockDsh('0.2.0')
     fs.writeFileSync(npmLog, '')
     const keptOld = runInstaller([])
     assert.equal(keptOld.status, 0, `too-old dsh keep failed:\n${keptOld.stderr}`)
@@ -372,17 +415,16 @@ exit 0
 
     const upgraded = runInstaller(['--upgrade-dsh'])
     assert.equal(upgraded.status, 0, `upgrade-dsh failed:\n${upgraded.stderr}`)
-    assert.match(fs.readFileSync(npmLog, 'utf8'), /install -g @deepseek-ai\/dsh@0\.3\.0-rc\.4/)
+    assert.match(fs.readFileSync(npmLog, 'utf8'), recommendedPattern)
 
-    // 4b. Too-new dsh (0.4.0-alpha.1): warns as newer and keeps newer version by default
-    writeExecutable(
-      mockDshPath,
-      '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.4.0-alpha.1"; fi\n',
-    )
+    // 4b. Too-new dsh (dshCompat.maxExclusive): warns as newer and keeps newer version by default
+    writeMockDsh(DSH_COMPAT.maxExclusive)
     fs.writeFileSync(npmLog, '')
     const keptNew = runInstaller([])
     assert.equal(keptNew.status, 0, `too-new dsh keep failed:\n${keptNew.stderr}`)
     assert.match(keptNew.stderr, /newer than the tested range/)
+    assert.match(keptNew.stderr, /Desktop or the official Web client/)
+    assert.match(keptNew.stderr, /--dsh-home/)
     assert.doesNotMatch(fs.readFileSync(npmLog, 'utf8'), /install -g @deepseek-ai\/dsh/)
 
     // 4c. Non-fatal dsh upgrade failure: dsh-cli update still succeeds and warns clearly
@@ -414,13 +456,73 @@ exit 0
     fs.writeFileSync(npmLog, '')
     const missingYes = runInstaller(['--yes'])
     assert.equal(missingYes.status, 0, `missing dsh --yes failed:\n${missingYes.stderr}`)
-    assert.match(fs.readFileSync(npmLog, 'utf8'), /install -g @deepseek-ai\/dsh@0\.3\.0-rc\.4/)
+    assert.match(fs.readFileSync(npmLog, 'utf8'), recommendedPattern)
 
     // Restore mock dsh to verify uninstall does NOT touch it
-    writeExecutable(
-      mockDshPath,
-      '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.3.0-rc.4"; fi\n',
+    writeMockDsh(DSH_COMPAT.recommended)
+
+    // 5b. --upgrade-dsh backs up shared storage files before switching dsh
+    const storagesDir = path.join(dshHome, 'storages')
+    fs.mkdirSync(storagesDir, { recursive: true })
+    const workspaceBytes = '{"version":2,"workspaces":[{"path":"/tmp/demo"}]}\n'
+    const scheduleBytes = '{"version":1,"items":[]}\n'
+    const workspacePath = path.join(storagesDir, 'workspace.json')
+    const schedulePath = path.join(storagesDir, 'schedule.json')
+    fs.writeFileSync(workspacePath, workspaceBytes)
+    fs.writeFileSync(schedulePath, scheduleBytes)
+    writeMockDsh('0.2.0')
+    fs.writeFileSync(npmLog, '')
+
+    const upgradedWithBackup = runInstaller(['--upgrade-dsh'])
+    assert.equal(upgradedWithBackup.status, 0, `upgrade with backup failed:\n${upgradedWithBackup.stderr}`)
+    assert.match(fs.readFileSync(npmLog, 'utf8'), recommendedPattern)
+    const backupRoot = path.join(storagesDir, '.compat-backup')
+    const firstBackupDir = path.join(backupRoot, fixedTimestamp)
+    assert.equal(fs.statSync(backupRoot).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(firstBackupDir).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(path.join(firstBackupDir, 'workspace.json')).mode & 0o777, 0o600)
+    assert.equal(fs.statSync(path.join(firstBackupDir, 'schedule.json')).mode & 0o777, 0o600)
+    assert.equal(fs.readFileSync(path.join(firstBackupDir, 'workspace.json'), 'utf8'), workspaceBytes)
+    assert.equal(fs.readFileSync(path.join(firstBackupDir, 'schedule.json'), 'utf8'), scheduleBytes)
+    assert.equal(fs.readFileSync(workspacePath, 'utf8'), workspaceBytes, 'original workspace.json must stay unchanged')
+    assert.equal(fs.readFileSync(schedulePath, 'utf8'), scheduleBytes, 'original schedule.json must stay unchanged')
+    assert.match(upgradedWithBackup.stdout, new RegExp(firstBackupDir.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')))
+    assert.match(upgradedWithBackup.stdout, /Restore workspace\.json: cp /)
+    assert.match(upgradedWithBackup.stdout, /Restore schedule\.json: cp /)
+    assert.match(upgradedWithBackup.stderr, /Desktop or the official Web client/)
+
+    // Second backup with the same timestamp must use a suffix and never overwrite the first
+    fs.writeFileSync(npmLog, '')
+    const secondBackupRun = runInstaller(['--upgrade-dsh'])
+    assert.equal(secondBackupRun.status, 0, `second upgrade with backup failed:\n${secondBackupRun.stderr}`)
+    assert.match(fs.readFileSync(npmLog, 'utf8'), recommendedPattern)
+    const entries = fs.readdirSync(backupRoot).sort()
+    assert.deepEqual(entries, [fixedTimestamp, `${fixedTimestamp}-1`])
+    assert.equal(fs.readFileSync(path.join(firstBackupDir, 'workspace.json'), 'utf8'), workspaceBytes)
+    assert.equal(
+      fs.readFileSync(path.join(backupRoot, `${fixedTimestamp}-1`, 'workspace.json'), 'utf8'),
+      workspaceBytes,
     )
+    assert.equal(fs.statSync(path.join(backupRoot, `${fixedTimestamp}-1`)).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(path.join(backupRoot, `${fixedTimestamp}-1`, 'workspace.json')).mode & 0o777, 0o600)
+
+    // 5c. Backup failure skips npm install -g, warns, and still exits 0 for dsc itself
+    const failingDshHome = path.join(tmp, 'failing-dsh-home')
+    const failingStorages = path.join(failingDshHome, 'storages')
+    fs.mkdirSync(failingStorages, { recursive: true })
+    const failingWorkspace = path.join(failingStorages, 'workspace.json')
+    fs.writeFileSync(failingWorkspace, workspaceBytes)
+    const blockingFile = path.join(failingStorages, '.compat-backup')
+    fs.writeFileSync(blockingFile, 'not-a-directory\n')
+    fs.writeFileSync(npmLog, '')
+    const backupFail = runInstaller(['--upgrade-dsh'], { DSH_HOME: failingDshHome })
+    assert.equal(backupFail.status, 0, `backup failure must not abort dsc install/update:\n${backupFail.stderr}`)
+    assert.doesNotMatch(fs.readFileSync(npmLog, 'utf8'), /install -g @deepseek-ai\/dsh/)
+    assert.match(backupFail.stderr, /Failed to back up DSH storage/)
+    assert.match(backupFail.stderr, /Skipping automatic install\/upgrade/)
+    assert.match(backupFail.stderr, /dsh-cli succeeded, but installing\/upgrading dsh failed/)
+    assert.equal(fs.readFileSync(failingWorkspace, 'utf8'), workspaceBytes)
+    assert.equal(fs.lstatSync(blockingFile).isFile(), true)
 
     // 6. --uninstall removes dsc symlink & installDir, keeps dsh and ~/.dsh untouched
     const uninstalled = runInstaller(['--uninstall'])
@@ -433,6 +535,192 @@ exit 0
       '{"name":"user-profile-sentinel"}\n',
       'uninstall must never touch ~/.dsh/profiles/dsh-cli',
     )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('install.sh --help exits 0 before clone and prefers env override over checkout metadata', () => {
+  const tmp = makeTempDir('dsh-install-help-')
+  const fakeHome = path.join(tmp, 'home')
+  const dshHome = path.join(fakeHome, '.dsh')
+  const freshInstallDir = path.join(tmp, 'never-cloned')
+  const checkoutDir = path.join(tmp, 'existing-checkout')
+  fs.mkdirSync(checkoutDir, { recursive: true })
+  fs.copyFileSync(path.join(REPO_ROOT, 'package.json'), path.join(checkoutDir, 'package.json'))
+
+  const runHelp = (installDir: string, extraEnv: Record<string, string> = {}) =>
+    spawnSync('bash', [INSTALL_SCRIPT, '--help'], {
+      encoding: 'utf8',
+      env: {
+        HOME: fakeHome,
+        DSH_HOME: dshHome,
+        PATH: process.env.PATH ?? '/usr/bin:/bin',
+        NO_COLOR: '1',
+        DSC_INSTALL_DIR: installDir,
+        ...extraEnv,
+      },
+    })
+
+  try {
+    const fresh = runHelp(freshInstallDir)
+    assert.equal(fresh.status, 0, `--help before clone failed:\n${fresh.stderr}`)
+    assert.match(fresh.stdout, /--upgrade-dsh\s+Switch incompatible dsh to the recommended version$/m)
+    assert.doesNotMatch(`${fresh.stdout}\n${fresh.stderr}`, /unbound variable|parameter not set/)
+    assert.doesNotMatch(fresh.stdout, /0\.3\.0-rc\.4/)
+    assert.equal(fs.existsSync(freshInstallDir), false, '--help must not clone or create the install directory')
+    assert.equal(fs.existsSync(dshHome), false, '--help must not touch DSH_HOME')
+
+    const freshEnv = runHelp(freshInstallDir, { DSH_RECOMMENDED_VERSION: '9.9.9' })
+    assert.equal(freshEnv.status, 0, freshEnv.stderr)
+    assert.match(freshEnv.stdout, /recommended version \(9\.9\.9\)/)
+
+    const existing = runHelp(checkoutDir)
+    assert.equal(existing.status, 0, existing.stderr)
+    assert.match(
+      existing.stdout,
+      new RegExp(`recommended version \\(${escapeRegExp(DSH_COMPAT.recommended)}\\)`),
+    )
+
+    const existingEnv = runHelp(checkoutDir, { DSH_RECOMMENDED_VERSION: '9.9.9' })
+    assert.equal(existingEnv.status, 0, existingEnv.stderr)
+    assert.match(existingEnv.stdout, /recommended version \(9\.9\.9\)/, 'explicit env must win over package.json')
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('install.sh env overrides take precedence over package.json dshCompat during checks and installs', () => {
+  const tmp = makeTempDir('dsh-install-env-')
+  const fakeHome = path.join(tmp, 'home')
+  const dshHome = path.join(fakeHome, '.dsh')
+  const installDir = path.join(fakeHome, '.local', 'share', 'dsh-cli')
+  const binDir = path.join(fakeHome, '.local', 'bin')
+  const mockBinDir = path.join(tmp, 'mock-bin')
+  const npmLog = path.join(tmp, 'npm.log')
+  fs.mkdirSync(mockBinDir, { recursive: true })
+  writeExecutable(
+    path.join(mockBinDir, 'npm'),
+    `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${npmLog}"\nexit 0\n`,
+  )
+  writeExecutable(path.join(mockBinDir, 'date'), '#!/usr/bin/env bash\necho "20261224-120000"\n')
+  const mockDshPath = path.join(mockBinDir, 'dsh')
+  writeExecutable(
+    mockDshPath,
+    `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then echo "${DSH_COMPAT.recommended}"; fi\n`,
+  )
+  const shimToolsDir = createSystemShims(tmp)
+  const basePath = `${mockBinDir}:${shimToolsDir}:${path.dirname(process.execPath)}`
+
+  try {
+    const { bareDir } = setupMockUpstreamRepo(tmp)
+    const runInstaller = (extraArgs: string[], extraEnv: Record<string, string> = {}) =>
+      spawnSync(
+        'bash',
+        [INSTALL_SCRIPT, '--repo', bareDir, '--dir', installDir, '--bin-dir', binDir, ...extraArgs],
+        {
+          encoding: 'utf8',
+          env: {
+            HOME: fakeHome,
+            DSH_HOME: dshHome,
+            PATH: basePath,
+            SHELL: '/bin/zsh',
+            NO_COLOR: '1',
+            DST_NON_INTERACTIVE: '1',
+            ...extraEnv,
+          },
+        },
+      )
+
+    const narrowed = runInstaller([], { DSH_COMPAT_MIN: '0.5.0', DSH_COMPAT_MAX_EXCLUSIVE: '1.0.0' })
+    assert.equal(narrowed.status, 0, `narrowed env override failed:\n${narrowed.stderr}`)
+    assert.match(
+      narrowed.stdout,
+      new RegExp(`Using dsh compatibility env overrides: recommended=${escapeRegExp(DSH_COMPAT.recommended)} min=0\\.5\\.0 maxExclusive=1\\.0\\.0`),
+    )
+    assert.match(narrowed.stderr, /older than the supported range \(>=0\.5\.0 <1\.0\.0\)/)
+
+    writeExecutable(
+      mockDshPath,
+      '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.2.0"; fi\n',
+    )
+    fs.writeFileSync(npmLog, '')
+    const recommendedOverride = runInstaller(['--upgrade-dsh'], { DSH_RECOMMENDED_VERSION: '9.9.9' })
+    assert.equal(recommendedOverride.status, 0, `recommended env override failed:\n${recommendedOverride.stderr}`)
+    assert.match(fs.readFileSync(npmLog, 'utf8'), /install -g @deepseek-ai\/dsh@9\.9\.9/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('dshCompat single source stays in sync across package.json, CLI constants, and synced docs', () => {
+  assert.equal(DSH_RECOMMENDED_VERSION, DSH_COMPAT.recommended)
+  assert.equal(DSH_COMPAT_MIN, DSH_COMPAT.min)
+  assert.equal(DSH_COMPAT_MAX_EXCLUSIVE, DSH_COMPAT.maxExclusive)
+  assert.equal(SUPERVISOR_RECOMMENDED_VERSION, DSH_COMPAT.recommended)
+  assert.equal(SUPERVISOR_COMPAT_MIN, DSH_COMPAT.min)
+  assert.equal(SUPERVISOR_COMPAT_MAX_EXCLUSIVE, DSH_COMPAT.maxExclusive)
+  assert.deepEqual(readDshCompatMetadata(path.join(REPO_ROOT, 'package.json')), DSH_COMPAT)
+  assert.equal(classifyDshVersion(DSH_COMPAT.recommended), 'compatible')
+  assert.equal(classifyDshVersion(DSH_COMPAT.maxExclusive), 'too-new')
+
+  const check = spawnSync(process.execPath, ['scripts/sync-dsh-metadata.mjs', '--check'], {
+    cwd: REPO_ROOT,
+    encoding: 'utf8',
+  })
+  assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`)
+
+  for (const file of ['README.md', 'README.en.md', 'skills/dsc-manual/SKILL.md']) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, file), 'utf8')
+    assert.ok(
+      content.includes(`npm install -g @deepseek-ai/dsh@${DSH_COMPAT.recommended}`),
+      `${file} must reference the recommended dsh version`,
+    )
+    assert.ok(!content.includes('0.3.0-rc.4'), `${file} must not keep the old too-old version`)
+  }
+
+  const tmp = makeTempDir('dsh-meta-sync-')
+  try {
+    fs.mkdirSync(path.join(tmp, 'scripts'), { recursive: true })
+    fs.mkdirSync(path.join(tmp, 'skills', 'dsc-manual'), { recursive: true })
+    for (const file of [
+      'scripts/sync-dsh-metadata.mjs',
+      'package.json',
+      'README.md',
+      'README.en.md',
+      'skills/dsc-manual/SKILL.md',
+    ]) {
+      fs.copyFileSync(path.join(REPO_ROOT, file), path.join(tmp, file))
+    }
+    const tempReadme = path.join(tmp, 'README.md')
+    const driftedSource = fs
+      .readFileSync(tempReadme, 'utf8')
+      .replace(`推荐基线 \`${DSH_COMPAT.recommended}\``, '推荐基线 `0.3.0-rc.4`')
+    assert.notEqual(driftedSource, fs.readFileSync(tempReadme, 'utf8'))
+    fs.writeFileSync(tempReadme, driftedSource, 'utf8')
+
+    const tempScript = path.join(tmp, 'scripts', 'sync-dsh-metadata.mjs')
+    const driftCheck = spawnSync(process.execPath, [tempScript, '--check'], {
+      cwd: tmp,
+      encoding: 'utf8',
+    })
+    assert.notEqual(driftCheck.status, 0, 'drift check must fail on stale markers')
+    assert.match(driftCheck.stderr, /README\.md is out of date/)
+    assert.equal(fs.readFileSync(tempReadme, 'utf8'), driftedSource, '--check must be read-only')
+
+    const synced = spawnSync(process.execPath, [tempScript], { cwd: tmp, encoding: 'utf8' })
+    assert.equal(synced.status, 0, `${synced.stdout}\n${synced.stderr}`)
+    assert.equal(
+      fs.readFileSync(tempReadme, 'utf8'),
+      fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8'),
+    )
+
+    const secondSync = spawnSync(process.execPath, [tempScript], { cwd: tmp, encoding: 'utf8' })
+    assert.equal(secondSync.status, 0, secondSync.stderr)
+    assert.match(secondSync.stdout, /already up to date/)
+
+    const recheck = spawnSync(process.execPath, [tempScript, '--check'], { cwd: tmp, encoding: 'utf8' })
+    assert.equal(recheck.status, 0, recheck.stderr)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

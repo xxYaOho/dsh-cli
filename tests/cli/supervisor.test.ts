@@ -5,11 +5,15 @@ import path from 'node:path'
 import test from 'node:test'
 import { parseCliArgs } from '../../dist/cli/args.js'
 import {
+  DSH_COMPAT_MAX_EXCLUSIVE,
+  DSH_COMPAT_MIN,
+  DSH_RECOMMENDED_VERSION,
   DshSupervisor,
   SupervisorError,
   classifyDshVersion,
   probeDshVersion,
 } from '../../dist/cli/supervisor.js'
+import { readDshCompatMetadata } from '../../dist/cli/dsh-compat.js'
 
 const NDJSON_MODULE = path.resolve(import.meta.dirname, '../../dist/protocol/ndjson.js')
 
@@ -417,15 +421,18 @@ await server.listen()
   }
 })
 
-test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (excluding 0.4.0-alpha.*) and report clear hints', () => {
-  assert.equal(classifyDshVersion('0.3.0-rc.0'), 'compatible')
-  assert.equal(classifyDshVersion('0.3.0-rc.4'), 'compatible')
-  assert.equal(classifyDshVersion('0.3.0'), 'compatible')
-  assert.equal(classifyDshVersion('0.3.9'), 'compatible')
-  assert.equal(classifyDshVersion('0.2.9'), 'too-old')
-  assert.equal(classifyDshVersion('0.3.0-alpha.1'), 'too-old')
-  assert.equal(classifyDshVersion('0.4.0-alpha.1'), 'too-new')
-  assert.equal(classifyDshVersion('0.4.0'), 'too-new')
+test('classifyDshVersion and probeDshVersion enforce >=0.4.0-alpha.1 <0.4.1 and report clear hints', () => {
+  assert.equal(DSH_COMPAT_MIN, '0.4.0-alpha.1')
+  assert.equal(DSH_COMPAT_MAX_EXCLUSIVE, '0.4.1')
+  assert.equal(DSH_RECOMMENDED_VERSION, '0.4.0-alpha.1')
+
+  assert.equal(classifyDshVersion('0.4.0-alpha.1'), 'compatible')
+  assert.equal(classifyDshVersion('0.4.0-rc.1'), 'compatible')
+  assert.equal(classifyDshVersion('0.4.0'), 'compatible')
+  assert.equal(classifyDshVersion('0.3.0-rc.5'), 'too-old')
+  assert.equal(classifyDshVersion('0.3.0'), 'too-old')
+  assert.equal(classifyDshVersion('0.4.1-alpha.1'), 'too-new')
+  assert.equal(classifyDshVersion('0.4.1'), 'too-new')
   assert.equal(classifyDshVersion('dev-build'), 'unknown')
 
   const tmp = makeTempDir('dsh-probe-')
@@ -435,15 +442,16 @@ test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (exclud
       fs.writeFileSync(p, `#!/usr/bin/env bash\necho "${ver}"\n`, { mode: 0o755 })
       return p
     }
-    const okRes = probeDshVersion(mkBin('dsh-ok', '0.3.0-rc.4'))
-    assert.equal(okRes.version, '0.3.0-rc.4')
+    const okRes = probeDshVersion(mkBin('dsh-ok', '0.4.0-alpha.1'))
+    assert.equal(okRes.version, '0.4.0-alpha.1')
     assert.equal(okRes.warning, undefined)
 
-    const oldRes = probeDshVersion(mkBin('dsh-old', '0.2.0'))
+    const oldRes = probeDshVersion(mkBin('dsh-old', '0.3.0-rc.5'))
     assert.match(oldRes.warning ?? '', /older than supported range/)
     assert.match(oldRes.warning ?? '', /dsc update --upgrade-dsh/)
+    assert.match(oldRes.warning ?? '', /@deepseek-ai\/dsh@0\.4\.0-alpha\.1/)
 
-    const newRes = probeDshVersion(mkBin('dsh-new', '0.4.0-alpha.1'))
+    const newRes = probeDshVersion(mkBin('dsh-new', '0.4.1'))
     assert.match(newRes.warning ?? '', /newer than tested range/)
 
     assert.throws(
@@ -453,6 +461,102 @@ test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (exclud
         err.code === 'DSH_NOT_FOUND' &&
         /dsc itself is intact/.test(err.message),
     )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('readDshCompatMetadata rejects missing or malformed dshCompat metadata', () => {
+  const tmp = makeTempDir('dsh-compat-meta-')
+  try {
+    const writePkg = (name: string, value: unknown) => {
+      const p = path.join(tmp, name)
+      fs.writeFileSync(p, JSON.stringify(value), 'utf8')
+      return p
+    }
+    assert.throws(
+      () => readDshCompatMetadata(path.join(tmp, 'missing.json')),
+      /Missing DSH compatibility metadata source/,
+    )
+    assert.throws(
+      () => readDshCompatMetadata(writePkg('no-compat.json', { name: 'dsh-cli', version: '0.1.1' })),
+      /Missing "dshCompat" object/,
+    )
+    assert.throws(
+      () =>
+        readDshCompatMetadata(
+          writePkg('bad-semver.json', {
+            dshCompat: { recommended: '0.4.0-alpha.1', min: 'not-a-version', maxExclusive: '0.4.1' },
+          }),
+        ),
+      /Invalid "dshCompat\.min"/,
+    )
+    assert.throws(
+      () =>
+        readDshCompatMetadata(
+          writePkg('empty.json', { dshCompat: { recommended: '', min: '0.4.0-alpha.1', maxExclusive: '0.4.1' } }),
+        ),
+      /Invalid "dshCompat\.recommended"/,
+    )
+    assert.throws(
+      () =>
+        readDshCompatMetadata(
+          writePkg('inverted.json', {
+            dshCompat: { recommended: '0.4.0-alpha.1', min: '0.4.1', maxExclusive: '0.4.0' },
+          }),
+        ),
+      /dshCompat\.min must be lower than dshCompat\.maxExclusive/,
+    )
+    const ok = readDshCompatMetadata(
+      writePkg('ok.json', {
+        dshCompat: { recommended: '0.4.0-alpha.1', min: '0.4.0-alpha.1', maxExclusive: '0.4.1' },
+      }),
+    )
+    assert.deepEqual(ok, { recommended: '0.4.0-alpha.1', min: '0.4.0-alpha.1', maxExclusive: '0.4.1' })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSupervisor: credential startup failures add 0600 permission and backup recovery hints', async () => {
+  const tmp = makeTempDir('dsh-sup-cred-')
+  const credScript = path.join(tmp, 'cred-fail.mjs')
+  const startupScript = path.join(tmp, 'startup-fail.mjs')
+  fs.writeFileSync(credScript, `console.error('fatal: credentials (required): .credentials.yaml unreadable'); process.exit(1)\n`)
+  fs.writeFileSync(startupScript, `console.error('startup failed: malformed profile state'); process.exit(1)\n`)
+
+  try {
+    const config = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    for (const [script, marker] of [
+      [credScript, /credentials \(required\)/],
+      [startupScript, /startup failed/],
+    ] as const) {
+      const supervisor = new DshSupervisor({
+        config,
+        mcpServers: {},
+        keepLogsOnExit: true,
+        spawnSpec: {
+          command: process.execPath,
+          args: () => [script],
+          skipVersionCheck: true,
+          skipProfileBootstrap: true,
+        },
+      })
+      await assert.rejects(
+        () => supervisor.start(),
+        (err: unknown) => {
+          assert.ok(err instanceof SupervisorError)
+          assert.equal(err.code, 'BACKEND_EXITED_EARLY')
+          assert.match(err.logTail ?? '', marker)
+          assert.ok(err.logPath, 'logPath must be preserved')
+          assert.match(err.message, /0600/)
+          assert.match(err.message, /chmod 600/)
+          assert.match(err.message, /restore it from a backup/i)
+          assert.match(err.message, marker)
+          return true
+        },
+      )
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

@@ -4,6 +4,11 @@
   "description": "Minimalist inline terminal client for DeepSeek Harness",
   "private": true,
   "type": "module",
+  "dshCompat": {
+    "recommended": "0.4.0-alpha.1",
+    "min": "0.4.0-alpha.1",
+    "maxExclusive": "0.4.1"
+  },
   "engines": {
     "node": "^24.22.3 || >=26.13.1"
   },
@@ -15,7 +20,7 @@
     "typecheck": "tsc -p tsconfig.test.json --noEmit",
     "check:boundaries": "node scripts/check-boundaries.mjs",
     "check:changelog": "node scripts/check-changelog.mjs",
-    "check:static": "pnpm run build && pnpm run typecheck && pnpm run check:boundaries && pnpm run check:changelog",
+    "check:static": "pnpm run build && pnpm run typecheck && pnpm run check:boundaries && pnpm run check:changelog && node scripts/sync-dsh-metadata.mjs --check",
     "test:protocol": "node --test tests/protocol/*.test.ts",
     "test:bridge": "node --test tests/bridge/*.test.ts",
     "test:cli": "node --test tests/cli/*.test.ts",

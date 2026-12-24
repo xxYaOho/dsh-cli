@@ -20,7 +20,23 @@ import {
   type RuntimeInitResult,
 } from '../protocol/types.js'
 import { buildRuntimePatch } from './patch-builder.js'
+import {
+  DSH_COMPAT_MAX_EXCLUSIVE,
+  DSH_COMPAT_MIN,
+  DSH_RECOMMENDED_VERSION,
+  classifyDshVersion,
+} from './dsh-compat.js'
 import { DSH_CLI_PROFILE_NAME, ensureBaseProfile } from './profile-bootstrap.js'
+
+export {
+  DSH_COMPAT_MAX_EXCLUSIVE,
+  DSH_COMPAT_MIN,
+  DSH_RECOMMENDED_VERSION,
+  classifyDshVersion,
+  compareSemver,
+  parseSemver,
+} from './dsh-compat.js'
+export type { DshVersionCompatStatus } from './dsh-compat.js'
 
 export class SupervisorError extends Error {
   readonly code: string
@@ -82,65 +98,6 @@ function readLogTail(logPath: string, maxBytes = 4096): string {
   } catch {
     return ''
   }
-}
-
-export const DSH_COMPAT_MIN = '0.3.0-rc.0'
-export const DSH_COMPAT_MAX_EXCLUSIVE = '0.4.0'
-export const DSH_RECOMMENDED_VERSION = '0.3.0-rc.4'
-
-interface ParsedSemver {
-  readonly major: number
-  readonly minor: number
-  readonly patch: number
-  readonly pre: readonly (number | string)[]
-}
-
-function parseSemver(input: string): ParsedSemver | null {
-  const match = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(input)
-  if (!match) return null
-  return {
-    major: Number(match[1]),
-    minor: Number(match[2]),
-    patch: Number(match[3]),
-    pre: match[4] ? match[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
-  }
-}
-
-function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
-  if (a.major !== b.major) return a.major - b.major
-  if (a.minor !== b.minor) return a.minor - b.minor
-  if (a.patch !== b.patch) return a.patch - b.patch
-  if (a.pre.length === 0 && b.pre.length === 0) return 0
-  if (a.pre.length === 0) return 1
-  if (b.pre.length === 0) return -1
-  const len = Math.max(a.pre.length, b.pre.length)
-  for (let i = 0; i < len; i += 1) {
-    if (i >= a.pre.length) return -1
-    if (i >= b.pre.length) return 1
-    const x = a.pre[i]!
-    const y = b.pre[i]!
-    if (x === y) continue
-    const xNum = typeof x === 'number'
-    const yNum = typeof y === 'number'
-    if (xNum && yNum) return x - y
-    if (xNum) return -1
-    if (yNum) return 1
-    return x < y ? -1 : 1
-  }
-  return 0
-}
-
-export type DshVersionCompatStatus = 'compatible' | 'too-old' | 'too-new' | 'unknown'
-
-export function classifyDshVersion(rawVersion: string): DshVersionCompatStatus {
-  const cur = parseSemver(rawVersion)
-  const min = parseSemver(DSH_COMPAT_MIN)
-  const max = parseSemver(DSH_COMPAT_MAX_EXCLUSIVE)
-  if (!cur || !min || !max) return 'unknown'
-  if (compareSemver(cur, min) < 0) return 'too-old'
-  const effectiveMax: ParsedSemver = max.pre.length === 0 ? { ...max, pre: [0] } : max
-  if (compareSemver(cur, effectiveMax) >= 0) return 'too-new'
-  return 'compatible'
 }
 
 export function probeDshVersion(dshBin: string): { version: string; warning?: string } {
@@ -247,6 +204,18 @@ function formatBackendDiagnosticHint(logPath: string): string {
   )
 }
 
+function formatCredentialDiagnosticHint(logTail: string): string {
+  if (!/credentials \(required\)|startup failed/i.test(logTail)) return ''
+  return (
+    `\nHint: the DSH credential file (typically $DSH_HOME/.credentials.yaml) must be a regular file with mode 0600. ` +
+    `Run "chmod 600 ~/.dsh/.credentials.yaml"; if the file is corrupted, restore it from a backup or re-authenticate with "dsc login" before retrying.`
+  )
+}
+
+function formatFailureDetails(logPath: string, logTail: string): string {
+  return `${logTail ? `\n${logTail}` : ''}${formatBackendDiagnosticHint(logPath)}${formatCredentialDiagnosticHint(logTail)}`
+}
+
 async function waitForSocketAndConnect(
   socketPath: string,
   child: ChildProcess,
@@ -260,7 +229,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'SPAWN_FAILED',
-        `Backend spawn failed: ${spawnErr.message}${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
+        `Backend spawn failed: ${spawnErr.message}${formatFailureDetails(logPath, tail)}`,
         { logPath, logTail: tail, cause: spawnErr },
       )
     }
@@ -268,7 +237,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'BACKEND_EXITED_EARLY',
-        `Backend exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
+        `Backend exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})${formatFailureDetails(logPath, tail)}`,
         { logPath, logTail: tail },
       )
     }
@@ -276,7 +245,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'STARTUP_TIMEOUT',
-        `Timed out waiting for backend socket at ${socketPath}${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
+        `Timed out waiting for backend socket at ${socketPath}${formatFailureDetails(logPath, tail)}`,
         { logPath, logTail: tail },
       )
     }
@@ -291,7 +260,7 @@ async function waitForSocketAndConnect(
           const tail = readLogTail(logPath)
           throw new SupervisorError(
             'STARTUP_TIMEOUT',
-            `Timed out connecting to backend socket at ${socketPath}${tail ? `\n${tail}` : ''}`,
+            `Timed out connecting to backend socket at ${socketPath}${formatFailureDetails(logPath, tail)}`,
             { logPath, logTail: tail, cause: err },
           )
         }
@@ -301,7 +270,7 @@ async function waitForSocketAndConnect(
           const tail = readLogTail(logPath)
           throw new SupervisorError(
             'SOCKET_CONNECT_FAILED',
-            `Failed to connect to backend socket at ${socketPath} (${errno}): ${(err as Error).message}${tail ? `\n${tail}` : ''}`,
+            `Failed to connect to backend socket at ${socketPath} (${errno}): ${(err as Error).message}${formatFailureDetails(logPath, tail)}`,
             { logPath, logTail: tail, cause: err },
           )
         }
@@ -458,7 +427,7 @@ export class DshSupervisor {
             reject(
               new SupervisorError(
                 'STARTUP_TIMEOUT',
-                `runtime.init timed out after ${totalTimeoutMs}ms${tail ? `\n${tail}` : ''}`,
+                `runtime.init timed out after ${totalTimeoutMs}ms${formatFailureDetails(logPath, tail)}`,
                 { logPath, logTail: tail },
               ),
             )
@@ -489,7 +458,7 @@ export class DshSupervisor {
         throw err
       }
       const tail = readLogTail(logPath)
-      throw new SupervisorError('STARTUP_FAILED', (err as Error).message, {
+      throw new SupervisorError('STARTUP_FAILED', `${(err as Error).message}${formatFailureDetails(logPath, tail)}`, {
         logPath,
         logTail: tail,
         cause: err,

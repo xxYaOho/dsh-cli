@@ -7,7 +7,9 @@
 <p>
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-ESM-3178c6?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node-%3E%3D24.22.3-339933?style=flat-square" />
-  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.3.0--rc.*-3377ff?style=flat-square" />
+<!-- dsh-compat:badge:start -->
+  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.4.0--alpha.1-3377ff?style=flat-square" />
+<!-- dsh-compat:badge:end -->
   <img alt="License" src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" />
 </p>
 
@@ -39,7 +41,9 @@ When a response is long and you want to comment on multiple excerpts without cop
 
 - `git`
 - Node.js `^24.22.3 || >=26.13.1` (`pnpm >= 10` is preferred when present, with automatic `npm` fallback)
-- `@deepseek-ai/dsh` (compatible range `>=0.3.0-rc.0 <0.4.0`, recommended baseline `0.3.0-rc.4`)
+<!-- dsh-compat:range:start -->
+- `@deepseek-ai/dsh` (compatible range `>=0.4.0-alpha.1 <0.4.1`, recommended baseline `0.4.0-alpha.1`)
+<!-- dsh-compat:range:end -->
 - Modern terminal with Truecolor and DEC Mode 2026 support (Ghostty recommended)
 
 ### Option 1: One-Line Installer (Recommended)
@@ -65,10 +69,12 @@ Ideal if you want full control over the install location, prefer reviewing each 
 
 **1. Install DeepSeek Harness runtime (if not already installed)**
 
+<!-- dsh-compat:install:start -->
 ```bash
-npm install -g @deepseek-ai/dsh@0.3.0-rc.4
+npm install -g @deepseek-ai/dsh@0.4.0-alpha.1
 dsh --version
 ```
+<!-- dsh-compat:install:end -->
 
 **2. Clone and build `dsh-cli`**
 

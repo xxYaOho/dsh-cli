@@ -9,7 +9,7 @@
 set -euo pipefail
 
 # ---------------------------------------------------------------------------
-# Release & compatibility metadata (maintained in sync with dsh-cli releases)
+# Release & compatibility metadata
 # ---------------------------------------------------------------------------
 DSC_REPO_URL="${DSC_REPO_URL:-${DST_REPO_URL:-https://github.com/xxYaOho/dsh-cli.git}}"
 DSC_REF="${DSC_REF:-${DST_REF:-main}}"
@@ -17,10 +17,16 @@ DSC_INSTALL_DIR="${DSC_INSTALL_DIR:-${DST_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.l
 DSC_BIN_DIR="${DSC_BIN_DIR:-${DST_BIN_DIR:-$HOME/.local/bin}}"
 
 DSH_PACKAGE="${DSH_PACKAGE:-@deepseek-ai/dsh}"
-DSH_RECOMMENDED_VERSION="${DSH_RECOMMENDED_VERSION:-0.3.0-rc.4}"
-DSH_COMPAT_MIN="${DSH_COMPAT_MIN:-0.3.0-rc.0}"
-DSH_COMPAT_MAX_EXCLUSIVE="${DSH_COMPAT_MAX_EXCLUSIVE:-0.4.0}"
 DSH_BIN="${DSH_BIN:-dsh}"
+
+# Explicit environment overrides; they take precedence over package.json dshCompat.
+ENV_DSH_RECOMMENDED_VERSION="${DSH_RECOMMENDED_VERSION:-}"
+ENV_DSH_COMPAT_MIN="${DSH_COMPAT_MIN:-}"
+ENV_DSH_COMPAT_MAX_EXCLUSIVE="${DSH_COMPAT_MAX_EXCLUSIVE:-}"
+# Filled by load_dsh_compat after the checkout is synced (no hardcoded fallback).
+DSH_RECOMMENDED_VERSION=""
+DSH_COMPAT_MIN=""
+DSH_COMPAT_MAX_EXCLUSIVE=""
 
 NODE_ENGINE_DESC="^24.22.3 || >=26.13.1"
 
@@ -32,7 +38,33 @@ UPGRADE_DSH=0
 SKIP_DSH=0
 UNINSTALL=0
 
+read_checkout_recommended_version() {
+  local pkg="$DSC_INSTALL_DIR/package.json"
+  [ -f "$pkg" ] || return 1
+  command -v node >/dev/null 2>&1 || return 1
+  node -e '
+    const fs = require("node:fs");
+    try {
+      const pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+      const compat = pkg && pkg.dshCompat;
+      if (!compat || typeof compat.recommended !== "string") process.exit(1);
+      if (!/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/.test(compat.recommended)) process.exit(1);
+      process.stdout.write(compat.recommended);
+    } catch {
+      process.exit(1);
+    }
+  ' "$pkg" 2>/dev/null || return 1
+}
+
 print_usage() {
+  local recommended_display="$ENV_DSH_RECOMMENDED_VERSION"
+  if [ -z "$recommended_display" ]; then
+    recommended_display="$(read_checkout_recommended_version 2>/dev/null || true)"
+  fi
+  local upgrade_desc="Switch incompatible dsh to the recommended version"
+  if [ -n "$recommended_display" ]; then
+    upgrade_desc="Switch incompatible dsh to recommended version ($recommended_display)"
+  fi
   cat <<EOF
 dsh-cli (dsc) installer & updater
 
@@ -41,7 +73,7 @@ Usage:
 
 Options:
   -y, --yes           Non-interactive mode; auto-confirm installing missing dsh
-      --upgrade-dsh   Switch incompatible dsh to recommended version ($DSH_RECOMMENDED_VERSION)
+      --upgrade-dsh   $upgrade_desc
       --skip-dsh      Skip dsh presence and version checks
       --dir <path>    Install/checkout directory (default: $DSC_INSTALL_DIR)
       --bin-dir <dir> Symlink directory for 'dsc' (default: $DSC_BIN_DIR)
@@ -52,7 +84,8 @@ Options:
 
 Environment overrides:
   DSC_REPO_URL, DSC_REF, DSC_INSTALL_DIR, DSC_BIN_DIR,
-  DSH_BIN, DSH_PACKAGE, DSH_RECOMMENDED_VERSION
+  DSH_BIN, DSH_PACKAGE, DSH_RECOMMENDED_VERSION,
+  DSH_COMPAT_MIN, DSH_COMPAT_MAX_EXCLUSIVE
 EOF
 }
 
@@ -262,6 +295,141 @@ check_node() {
 # ---------------------------------------------------------------------------
 DSH_ACTION_FAILED=0
 
+# Load dshCompat from the synced checkout as the single metadata source.
+# Explicit environment overrides take precedence over package.json.
+load_dsh_compat() {
+  local pkg="$DSC_INSTALL_DIR/package.json"
+  if [ ! -f "$pkg" ]; then
+    fail "Missing $pkg; cannot read dshCompat compatibility metadata."
+  fi
+  local compat_out=""
+  compat_out="$(node -e '
+    const fs = require("node:fs");
+    const SEMVER = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/;
+    let pkg;
+    try {
+      pkg = JSON.parse(fs.readFileSync(process.argv[1], "utf8"));
+    } catch (err) {
+      console.error("cannot parse " + process.argv[1] + ": " + err.message);
+      process.exit(1);
+    }
+    const compat = pkg && pkg.dshCompat;
+    if (!compat || typeof compat !== "object" || Array.isArray(compat)) {
+      console.error("missing dshCompat object in " + process.argv[1]);
+      process.exit(1);
+    }
+    for (const key of ["min", "maxExclusive", "recommended"]) {
+      const value = compat[key];
+      if (typeof value !== "string" || !SEMVER.test(value)) {
+        console.error("invalid dshCompat." + key + " in " + process.argv[1]);
+        process.exit(1);
+      }
+    }
+    process.stdout.write([compat.min, compat.maxExclusive, compat.recommended].join("\n"));
+  ' "$pkg" 2>&1)" || fail "Failed to read dshCompat compatibility metadata from $pkg: ${compat_out}"
+
+  local min_str="" max_str="" rec_str=""
+  {
+    IFS= read -r min_str
+    IFS= read -r max_str
+    IFS= read -r rec_str
+  } <<< "$compat_out"
+  if [ -z "$min_str" ] || [ -z "$max_str" ] || [ -z "$rec_str" ]; then
+    fail "Incomplete dshCompat compatibility metadata in $pkg."
+  fi
+
+  DSH_COMPAT_MIN="${ENV_DSH_COMPAT_MIN:-$min_str}"
+  DSH_COMPAT_MAX_EXCLUSIVE="${ENV_DSH_COMPAT_MAX_EXCLUSIVE:-$max_str}"
+  DSH_RECOMMENDED_VERSION="${ENV_DSH_RECOMMENDED_VERSION:-$rec_str}"
+  if [ -n "$ENV_DSH_COMPAT_MIN" ] || [ -n "$ENV_DSH_COMPAT_MAX_EXCLUSIVE" ] || [ -n "$ENV_DSH_RECOMMENDED_VERSION" ]; then
+    info "Using dsh compatibility env overrides: recommended=$DSH_RECOMMENDED_VERSION min=$DSH_COMPAT_MIN maxExclusive=$DSH_COMPAT_MAX_EXCLUSIVE"
+  fi
+}
+
+DSH_BACKUP_DIR=""
+DSH_BACKUP_FILES=""
+
+# Copy shared DSH storage JSON files to a private timestamped backup directory
+# before switching the global dsh version. Never modifies or deletes originals
+# or existing backups.
+backup_dsh_storages() {
+  DSH_BACKUP_DIR=""
+  DSH_BACKUP_FILES=""
+  local dsh_home="${DSH_HOME:-$HOME/.dsh}"
+  local storages="$dsh_home/storages"
+  local has_files=0
+  local f=""
+  for f in workspace.json schedule.json; do
+    if [ -f "$storages/$f" ]; then
+      has_files=1
+    fi
+  done
+  if [ "$has_files" -ne 1 ]; then
+    return 0
+  fi
+
+  local backup_root="$storages/.compat-backup"
+  if ! mkdir -p "$backup_root"; then
+    return 1
+  fi
+  if ! chmod 0700 "$backup_root"; then
+    return 1
+  fi
+
+  local base_ts=""
+  base_ts="$(date +%Y%m%d-%H%M%S 2>/dev/null)" || return 1
+  [ -n "$base_ts" ] || return 1
+  local ts="$base_ts"
+  local seq=1
+  local ts_dir=""
+  while :; do
+    ts_dir="$backup_root/$ts"
+    if mkdir -m 0700 "$ts_dir" 2>/dev/null; then
+      break
+    fi
+    if [ -e "$ts_dir" ]; then
+      ts="${base_ts}-${seq}"
+      seq=$((seq + 1))
+      if [ "$seq" -gt 1000 ]; then
+        return 1
+      fi
+    else
+      return 1
+    fi
+  done
+  if ! chmod 0700 "$ts_dir"; then
+    rm -rf -- "$ts_dir"
+    return 1
+  fi
+
+  local copied=""
+  for f in workspace.json schedule.json; do
+    if [ ! -f "$storages/$f" ]; then
+      continue
+    fi
+    local dest="$ts_dir/$f"
+    if [ -e "$dest" ]; then
+      rm -rf -- "$ts_dir"
+      return 1
+    fi
+    if ! ( umask 077; cp "$storages/$f" "$dest" ) || ! chmod 0600 "$dest"; then
+      rm -rf -- "$ts_dir"
+      return 1
+    fi
+    copied="${copied:+$copied }$f"
+  done
+
+  DSH_BACKUP_DIR="$ts_dir"
+  DSH_BACKUP_FILES="$copied"
+  return 0
+}
+
+print_dsh_home_compatibility_note() {
+  local dsh_home="${DSH_HOME:-$HOME/.dsh}"
+  warn "Note: DSH 0.4 migrates $dsh_home/storages/workspace.json to a newer format on first launch."
+  warn "If you share this DSH_HOME with Desktop or the official Web client, upgrade it to a 0.4-compatible version, or run dsc with an isolated DSH_HOME / --dsh-home."
+}
+
 install_recommended_dsh() {
   if ! command -v npm >/dev/null 2>&1; then
     DSH_ACTION_FAILED=1
@@ -269,11 +437,26 @@ install_recommended_dsh() {
     warn "Continuing with dsh-cli installation/update. Install dsh manually later."
     return 0
   fi
+
+  if ! backup_dsh_storages; then
+    DSH_ACTION_FAILED=1
+    warn "Failed to back up DSH storage files under ${DSH_HOME:-$HOME/.dsh}/storages before switching dsh."
+    warn "Skipping automatic install/upgrade of ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} to avoid an unbacked storage migration."
+    warn "Fix the backup error (permissions or disk space) and retry, or install dsh manually after making your own backup."
+    return 0
+  fi
+  if [ -n "$DSH_BACKUP_DIR" ]; then
+    info "Backed up DSH storage (${DSH_BACKUP_FILES}) to $DSH_BACKUP_DIR"
+  fi
+
   info "Installing ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} globally via npm..."
   if ! npm install -g "${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"; then
     DSH_ACTION_FAILED=1
     warn "Failed to install/upgrade ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} via npm."
     warn "Continuing with dsh-cli installation/update so dsc stays up to date."
+    if [ -n "$DSH_BACKUP_DIR" ]; then
+      warn "Your DSH storage backup is kept at $DSH_BACKUP_DIR"
+    fi
     return 0
   fi
   hash -r 2>/dev/null || true
@@ -282,6 +465,18 @@ install_recommended_dsh() {
   else
     ok "dsh $( "$DSH_BIN" --version 2>/dev/null | head -n 1 || true ) installed"
   fi
+
+  if [ -n "$DSH_BACKUP_DIR" ]; then
+    ok "DSH storage backup saved to $DSH_BACKUP_DIR"
+    local dsh_home="${DSH_HOME:-$HOME/.dsh}"
+    if [ -f "$DSH_BACKUP_DIR/workspace.json" ]; then
+      printf '  Restore workspace.json: cp "%s" "%s"\n' "$DSH_BACKUP_DIR/workspace.json" "$dsh_home/storages/workspace.json"
+    fi
+    if [ -f "$DSH_BACKUP_DIR/schedule.json" ]; then
+      printf '  Restore schedule.json: cp "%s" "%s"\n' "$DSH_BACKUP_DIR/schedule.json" "$dsh_home/storages/schedule.json"
+    fi
+  fi
+  print_dsh_home_compatibility_note
 }
 
 # Returns:
@@ -386,6 +581,7 @@ check_dsh() {
     fi
   else
     warn "Found dsh $raw_ver, which is newer than the tested range (>=$DSH_COMPAT_MIN <$DSH_COMPAT_MAX_EXCLUSIVE) and may contain breaking changes."
+    print_dsh_home_compatibility_note
     if [ "$UPGRADE_DSH" -eq 1 ]; then
       install_recommended_dsh
     elif can_prompt_tty && [ "$AUTO_YES" -eq 0 ]; then
@@ -563,9 +759,11 @@ check_path_hint() {
 info "Checking prerequisites..."
 check_git
 check_node
-check_dsh
 
 sync_repository
+load_dsh_compat
+
+check_dsh
 install_and_build
 link_binary
 
