@@ -914,14 +914,18 @@ export class SidebarController {
       }
     }
 
+    const actualCols = Math.max(1, Math.floor(this.terminal.columns || 100))
+    const actualRows = Math.max(1, Math.floor(this.terminal.rows || 30))
+    const emitCols = Math.min(cols, actualCols)
+    const emitRows = Math.min(rows, actualRows)
     const frame: string[] = []
-    for (let i = 0; i < rows; i++) {
-      frame.push(truncateToWidth(screenRows[i] ?? '', cols, ''))
+    for (let i = 0; i < emitRows; i++) {
+      frame.push(truncateToWidth(screenRows[i] ?? '', emitCols, ''))
     }
     this.frameLines = frame
 
     let buf = '\x1b[?2026h\x1b[H'
-    for (let i = 0; i < rows; i++) {
+    for (let i = 0; i < emitRows; i++) {
       buf += `\x1b[${i + 1};1H\x1b[2K${frame[i] ?? ''}`
     }
     buf += '\x1b[?2026l'

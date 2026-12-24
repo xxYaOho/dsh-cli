@@ -543,7 +543,7 @@ export class SettingScreenView implements Component, Focusable {
 
     out.push(rule)
     out.push(truncateToWidth(semantic.muted(this.footerHint), w, ''))
-    return out
+    return out.map((line) => truncateToWidth(line, Math.max(1, Math.floor(width) || 1), ''))
   }
 }
 

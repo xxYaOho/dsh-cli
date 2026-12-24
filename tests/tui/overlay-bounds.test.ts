@@ -1,8 +1,33 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
 import test from 'node:test'
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { stripTerminalSequences, TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui'
+import { MockEngine } from '../../dist/protocol/mock-engine.js'
+import type { DshCliSettings, SettingsDefaults } from '../../dist/protocol/types.js'
+import {
+  loadUserSettings,
+  removeUserProvider,
+  saveUserSettings,
+  upsertUserProvider,
+} from '../../dist/cli/settings-store.js'
 import { classifyQuoteCapture } from '../../dist/tui/clipboard.js'
+import { DshEditor } from '../../dist/tui/autocomplete.js'
 import { QuestionCard } from '../../dist/tui/overlays.js'
+import { editorTheme } from '../../dist/tui/theme.js'
+import { QuoteStore } from '../../dist/tui/quote-store.js'
+import { SidebarController } from '../../dist/tui/sidebar.js'
+import { DshSettingApp } from '../../dist/tui/setting-app.js'
+import {
+  bottomLeftOverlayOptions,
+  showEffortSelector,
+  showModeSelector,
+  showModelSelector,
+  showWorktreeSelector,
+} from '../../dist/tui/overlays.js'
+// @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
+import { MemoryTerminal } from './memory-terminal.ts'
 
 const LONE_SURROGATE_RE = /[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/
 
@@ -63,3 +88,133 @@ test('QuestionCard custom input caps at 500 code points with visible notice and 
   assert.equal((normalAnswers[0] as { answers: Array<{ custom?: string }> }).answers[0]?.custom, '正常回答')
 })
 
+const NARROW_WIDTHS = [1, 2, 4, 10, 19]
+
+function assertLinesFit(lines: readonly string[], width: number, label: string): void {
+  for (const line of lines) {
+    assert.ok(
+      visibleWidth(line) <= width,
+      `${label}: line width ${visibleWidth(line)} > ${width}: ${JSON.stringify(stripTerminalSequences(line))}`,
+    )
+  }
+}
+
+test('bottomLeftOverlayOptions never forces overlay wider than terminal (T9)', () => {
+  for (const w of [...NARROW_WIDTHS, 20, 80]) {
+    const opts = bottomLeftOverlayOptions(w)
+    assert.equal(typeof opts.width, 'number')
+    assert.ok(Number(opts.width) <= Math.max(1, w), `overlay width ${String(opts.width)} exceeds ${w}`)
+    if (w >= 20) assert.equal(opts.width, w, 'normal terminal width unchanged')
+  }
+})
+
+test('overlay list components render within narrow widths (T9)', () => {
+  const fakeTui = {
+    terminal: { columns: 10, rows: 24 },
+    showOverlay: () => ({ hide() {} }),
+  } as never
+  const ctrls = [
+    showModeSelector(fakeTui, [{ id: 'standard', name: '标准模式', description: '默认模式' }] as never, 'standard', () => {}),
+    showEffortSelector(fakeTui, [{ id: 'low', name: 'low' }], 'low', () => {}),
+    showModelSelector(
+      fakeTui,
+      {
+        providers: [{ id: 'gw', displayName: 'GW', models: [{ id: 'm1', name: 'M1' }], defaultModel: 'm1' }],
+      } as never,
+      { provider: 'gw', model: 'm1' },
+      () => {},
+    ),
+    showWorktreeSelector(fakeTui, { items: [{ path: '/tmp/wt', branch: 'feature/long-branch-name', active: true }] } as never, () => {}),
+  ]
+  try {
+    for (const ctrl of ctrls) {
+      for (const w of NARROW_WIDTHS) {
+        assertLinesFit(ctrl.list.render(w), w, `overlay list @${w}`)
+      }
+      assertLinesFit(ctrl.list.render(80), 80, 'overlay list @80')
+    }
+  } finally {
+    for (const ctrl of ctrls) ctrl.close()
+  }
+})
+
+test('DshEditor quote box renders within narrow widths (T9)', () => {
+  const mt = new MemoryTerminal(80, 30)
+  const tui = new TuiMainScreen(mt)
+  const ed = new DshEditor(tui, editorTheme, { paddingX: 1 })
+  ed.setQuoteMode({ quoteText: '一段引用文本', source: 'clipboard', nextId: 1, reusedLastClipboard: false })
+  for (const w of NARROW_WIDTHS) {
+    assertLinesFit(ed.render(w), w, `quote box @${w}`)
+  }
+})
+
+test('SidebarController emits no cursor positions or lines beyond tiny terminal bounds (T9)', () => {
+  for (const [w, h] of [[1, 1], [2, 2], [10, 2], [19, 5]] as const) {
+    const mt = new MemoryTerminal(w, h, false)
+    const sidebar = new SidebarController(mt, new QuoteStore(), { history: [], manageAltScreen: false })
+    try {
+      sidebar.open('quotes')
+      sidebar.render()
+      const screen = sidebar.getScreenLines()
+      assert.ok(screen.length <= h, `sidebar screen lines ${screen.length} > terminal rows ${h}`)
+      assertLinesFit(screen, w, `sidebar screen @${w}x${h}`)
+      const raw = mt.peekWrites()
+      for (const m of raw.matchAll(/\x1b\[(\d+);1H/g)) {
+        assert.ok(Number(m[1]) <= h, `cursor row ${m[1]} exceeds terminal rows ${h}`)
+      }
+    } finally {
+      sidebar.dispose()
+    }
+  }
+})
+
+test('DshSettingApp inline TUI renders repeatedly at narrow widths without overflow (T9)', async () => {
+  for (const w of NARROW_WIDTHS) {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsc-setting-narrow-'))
+    const mt = new MemoryTerminal(w, 24)
+    const engine = new MockEngine({ initialStatus: { cwd: tmp } })
+    const initResult = await engine.init()
+    const configDir = path.join(tmp, 'config', 'dsh-cli')
+    const settingsPath = path.join(configDir, 'settings.json')
+    const ctx = {
+      version: '0.1.0',
+      initialSection: 'provider',
+      settingsPath,
+      homeDir: tmp,
+      settings: { version: 1 as const },
+      projectProviders: {},
+      openUrl: async () => true,
+      pathEntries: [],
+      initResult,
+      engine,
+      terminal: mt,
+      onSaveDefaults: (patch: SettingsDefaults) => {
+        const cur = loadUserSettings(configDir).settings
+        const next: DshCliSettings = { ...cur, defaults: { ...(cur.defaults ?? {}), ...patch } }
+        saveUserSettings(configDir, next)
+        return next
+      },
+      onResetDefaults: () => loadUserSettings(configDir).settings,
+      onUpsertProvider: (id: string, spec: never) => upsertUserProvider(configDir, id, spec),
+      onRemoveProvider: (id: string) => removeUserProvider(configDir, id),
+      onRequestExit: () => {},
+    }
+    const app = new DshSettingApp(ctx as unknown as ConstructorParameters<typeof DshSettingApp>[0])
+    try {
+      await app.start()
+      const tui = (app as unknown as { tui: { renderNow(force?: boolean): void } }).tui
+      const view = (app as unknown as { view: { render(width: number): string[] } }).view
+      tui.renderNow(false)
+      for (const line of view.render(w)) {
+        assert.ok(visibleWidth(line) <= w, `SettingScreenView line width ${visibleWidth(line)} > ${w}`)
+      }
+      mt.emitInput('\x1b[B')
+      tui.renderNow(false)
+      mt.emitInput('\x1b[A')
+      tui.renderNow(false)
+    } finally {
+      await app.dispose()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+})

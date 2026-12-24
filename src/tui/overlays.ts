@@ -43,7 +43,7 @@ export interface SelectOverlayController {
 }
 
 export function bottomLeftOverlayOptions(termWidth: number, maxHeight = 16): OverlayOptions {
-  const fullWidth = Math.max(20, Math.floor(termWidth))
+  const fullWidth = Math.max(1, Math.floor(termWidth) || 1)
   return {
     anchor: BOTTOM_LEFT_ANCHOR,
     width: fullWidth,
@@ -60,6 +60,11 @@ function padFullLine(line: string, width: number): string {
   const clipped = truncateToWidth(line, width, '')
   const gap = Math.max(0, width - visibleWidth(clipped))
   return gap > 0 ? clipped + ' '.repeat(gap) : clipped
+}
+
+function fitLinesToWidth(lines: string[], width: number): string[] {
+  const w = Math.max(1, Math.floor(width) || 1)
+  return lines.map((line) => truncateToWidth(line, w, ''))
 }
 
 function buildRuleLine(width: number): string {
@@ -322,12 +327,12 @@ class KimiStackedListComponent implements SelectListLike {
       }
     }
 
-    return wrapPanel(w, {
+    return fitLinesToWidth(wrapPanel(w, {
       title: this.title,
       hint: this.hint,
       warning: this.panelWarning,
       body,
-    })
+    }), width)
   }
 }
 
@@ -432,11 +437,11 @@ class KimiCompactListComponent implements SelectListLike {
       body.push(`   ${semantic.muted(`(${this.selectedIndex + 1}/${count})`)}`)
     }
 
-    return wrapPanel(w, {
+    return fitLinesToWidth(wrapPanel(w, {
       title: this.title,
       hint: this.hint,
       body,
-    })
+    }), width)
   }
 }
 
@@ -513,7 +518,7 @@ class EffortSliderComponent implements SelectListLike {
       ? '←→ 调整档位 · Enter 确认 · Esc 取消'
       : '←→ switch · Enter select · Esc cancel'
     const body = renderEffortSliderBlock(this.efforts, this.selectedIndex, w, this.locale, false)
-    return wrapPanel(w, { title, hint, body })
+    return fitLinesToWidth(wrapPanel(w, { title, hint, body }), width)
   }
 }
 
@@ -715,11 +720,11 @@ class ModelSelectorComponent implements SelectListLike {
       this.locale === 'zh' ? 'Esc 取消' : 'Esc cancel',
     ]
 
-    return wrapPanel(w, {
+    return fitLinesToWidth(wrapPanel(w, {
       title,
       hint: hintParts.join(' · '),
       body,
-    })
+    }), width)
   }
 }
 

@@ -377,7 +377,7 @@ export class DshEditor extends Editor {
 
   private renderQuoteBox(width: number): string[] {
     const mode = this.quoteMode!
-    const w = Math.max(4, Math.floor(width))
+    const w = Math.max(1, Math.floor(width))
     const border = (s: string) => paintTruecolor(s, { color: QUOTE_PRIMARY_HEX })
     const innerW = Math.max(1, w - 2)
     const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
