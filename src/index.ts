@@ -39,6 +39,7 @@ import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
 import { detectTerminalLocale } from './protocol/locale.js'
 import {
   type AccountStateResult,
+  type ClientEngine,
   type DshCliSettings,
   type LaunchConfig,
   type ModelSelectionOverride,
@@ -673,6 +674,29 @@ async function runAboutMode(
   }
 }
 
+export async function probeStartupAvailability(
+  engine: Pick<ClientEngine, 'accountState' | 'describeCredentials'>,
+  providers: readonly ProviderCatalogEntry[],
+  providerConfigs: Record<string, SettingsProviderConfig>,
+): Promise<{ accountState: AccountStateResult; configuredRefs: Set<string> }> {
+  const accountState = await engine.accountState({ includeDetails: false })
+  const refs = new Set<string>()
+  for (const entry of providers) {
+    if (entry.id === 'deepseek-account' || entry.id === 'deepseek-official') continue
+    if (entry.models.length === 0 || entry.error !== undefined) continue
+    const apiKeyEnv = providerConfigs[entry.id]?.apiKeyEnv
+    if (apiKeyEnv) refs.add(apiKeyEnv)
+  }
+  const configuredRefs = new Set<string>()
+  if (refs.size > 0) {
+    const described = await engine.describeCredentials({ refs: [...refs].sort() })
+    for (const [ref, info] of Object.entries(described.items)) {
+      if (info.configured) configuredRefs.add(ref)
+    }
+  }
+  return { accountState, configuredRefs }
+}
+
 export async function runCli(
   argv: readonly string[],
   options: RunCliOptions = {},
@@ -850,33 +874,13 @@ export async function runCli(
 
   let sessionConfig: LaunchConfig
   try {
-    let accountState: AccountStateResult
-    try {
-      accountState = await activeBackend.engine.accountState({ includeDetails: false })
-    } catch {
-      accountState = { status: 'signed-out', attempt: null, webServerReady: false }
-    }
-
     const providers = activeBackend.initResult.providers
     const providerConfigs = activeConfig.providers ?? {}
-    const refs = new Set<string>()
-    for (const entry of providers) {
-      if (entry.id === 'deepseek-account' || entry.id === 'deepseek-official') continue
-      if (entry.models.length === 0 || entry.error !== undefined) continue
-      const apiKeyEnv = providerConfigs[entry.id]?.apiKeyEnv
-      if (apiKeyEnv) refs.add(apiKeyEnv)
-    }
-    const configuredRefs = new Set<string>()
-    if (refs.size > 0) {
-      try {
-        const described = await activeBackend.engine.describeCredentials({ refs: [...refs].sort() })
-        for (const [ref, info] of Object.entries(described.items)) {
-          if (info.configured) configuredRefs.add(ref)
-        }
-      } catch {
-        // Leave configuredRefs empty so key-requiring providers are not treated as ready.
-      }
-    }
+    const { accountState, configuredRefs } = await probeStartupAvailability(
+      activeBackend.engine,
+      providers,
+      providerConfigs,
+    )
 
     const loadedUser = loadUserSettings(activeConfig.configDir, { legacyPrefsPath })
     const resolution = resolveDefaultProviderSelection({

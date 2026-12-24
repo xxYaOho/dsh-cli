@@ -71,3 +71,66 @@ test('model-only CLI override wins over project, user, account, and fallback cus
   )
 })
 
+test('startup availability probe propagates accountState RPC failures instead of faking signed-out (T5)', async () => {
+  const failure = new ProtocolError('INTERNAL', 'socket closed unexpectedly')
+  await assert.rejects(
+    probeStartupAvailability(
+      {
+        accountState: async () => {
+          throw failure
+        },
+        describeCredentials: async () => ({ items: {} }),
+      },
+      [],
+      {},
+    ),
+    (err: unknown) => err === failure,
+  )
+})
+
+test('startup availability probe propagates describeCredentials failures and skips when no refs (T5)', async () => {
+  const credError = new ProtocolError('INTERNAL', 'credential service unavailable')
+  await assert.rejects(
+    probeStartupAvailability(
+      {
+        accountState: async () => ({ status: 'credential-stored', attempt: null, webServerReady: true }),
+        describeCredentials: async () => {
+          throw credError
+        },
+      },
+      [catalog('custom-gw', ['m1'])],
+      { 'custom-gw': { apiKeyEnv: 'CUSTOM_GW_API_KEY' } },
+    ),
+    (err: unknown) => err === credError,
+  )
+
+  let describeCalls = 0
+  const ok = await probeStartupAvailability(
+    {
+      accountState: async () => ({ status: 'signed-out', attempt: null, webServerReady: true }),
+      describeCredentials: async ({ refs }: { refs: string[] }) => {
+        describeCalls += 1
+        return { items: Object.fromEntries(refs.map((r) => [r, { ref: r, configured: r === 'B_KEY', writable: true }])) }
+      },
+    },
+    [catalog('custom-gw', ['m1'])],
+    { 'custom-gw': { apiKeyEnv: 'B_KEY' } },
+  )
+  assert.equal(describeCalls, 1)
+  assert.deepEqual([...ok.configuredRefs], ['B_KEY'])
+  assert.equal(ok.accountState.status, 'signed-out')
+
+  const noRefs = await probeStartupAvailability(
+    {
+      accountState: async () => ({ status: 'signed-out', attempt: null, webServerReady: true }),
+      describeCredentials: async () => {
+        describeCalls += 1
+        return { items: {} }
+      },
+    },
+    [],
+    {},
+  )
+  assert.equal(describeCalls, 1)
+  assert.equal(noRefs.configuredRefs.size, 0)
+})
