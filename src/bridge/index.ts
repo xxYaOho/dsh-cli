@@ -268,17 +268,17 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
       case 'credentials.set':
         return await control.setCredential(params as BridgeMethodMap['credentials.set']['params']) as BridgeMethodMap[M]['result']
       case 'account.state':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'account.state is not implemented yet')
+        return await control.accountState(params as BridgeMethodMap['account.state']['params']) as BridgeMethodMap[M]['result']
       case 'account.signIn':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'account.signIn is not implemented yet')
+        return await control.accountSignIn(params as BridgeMethodMap['account.signIn']['params']) as BridgeMethodMap[M]['result']
       case 'account.cancelSignIn':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'account.cancelSignIn is not implemented yet')
+        return await control.accountCancelSignIn(params as BridgeMethodMap['account.cancelSignIn']['params']) as BridgeMethodMap[M]['result']
       case 'account.signOut':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'account.signOut is not implemented yet')
+        return await control.accountSignOut(params as BridgeMethodMap['account.signOut']['params']) as BridgeMethodMap[M]['result']
       case 'provider.discoverModels':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'provider.discoverModels is not implemented yet')
+        return await control.discoverModels(params as BridgeMethodMap['provider.discoverModels']['params']) as BridgeMethodMap[M]['result']
       case 'runtime.refreshProviders':
-        throw new ProtocolError('NOT_IMPLEMENTED', 'runtime.refreshProviders is not implemented yet')
+        return await control.refreshProviders() as BridgeMethodMap[M]['result']
       default: {
         const unreachable: never = method
         throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)
