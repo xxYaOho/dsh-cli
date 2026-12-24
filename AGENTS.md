@@ -9,6 +9,7 @@
 
 - DeepSeek Harness CLI by Yatu (dsc)
 - 底层核心由 DSH 提供支持, dsc 则专注上层 TUI 和特性功能
+- 跟上 DSH 变更, 保持最新的支持
 
 ## Release and Changelog
 
