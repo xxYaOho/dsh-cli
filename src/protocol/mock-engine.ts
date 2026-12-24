@@ -5,6 +5,15 @@
 
 import {
   ProtocolError,
+  type AccountAttemptSnapshot,
+  type AccountBalanceSummary,
+  type AccountCancelSignInParams,
+  type AccountProfileSummary,
+  type AccountSignInParams,
+  type AccountSignInPhase,
+  type AccountSignOutParams,
+  type AccountStateParams,
+  type AccountStateResult,
   type ApprovalOutcome,
   type ApprovalRespondParams,
   type AskUserQuestionAnswer,
@@ -18,6 +27,7 @@ import {
   type CredentialDescribeItem,
   type CredentialsDescribeParams,
   type CredentialsSetParams,
+  type DiscoveredModelEntry,
   type DisconnectInfo,
   type FileDiff,
   type HistoryStep,
@@ -26,6 +36,8 @@ import {
   type McpServerStatus,
   type McpStatusParams,
   type ProviderCatalogEntry,
+  type ProviderDiscoverModelsParams,
+  type ProviderDiscoverModelsResult,
   type QuestionRespondParams,
   type ReasoningEffortOption,
   type RuntimeInitParams,
@@ -61,6 +73,23 @@ export interface MockTurnContext {
 
 export type MockTurnDriver = (ctx: MockTurnContext) => Promise<void>
 
+export type MockAccountSignInTerminalPhase = Extract<
+  AccountSignInPhase,
+  'succeeded' | 'cancelled' | 'expired' | 'failed'
+>
+
+export interface MockAccountSignInContext {
+  attemptId: string
+  params: AccountSignInParams
+  signal: AbortSignal
+  emitPhase: (
+    phase: AccountSignInPhase,
+    extra?: Partial<Omit<AccountAttemptSnapshot, 'id' | 'phase'>>,
+  ) => void
+}
+
+export type MockAccountSignInDriver = (ctx: MockAccountSignInContext) => Promise<void>
+
 export interface MockEngineOptions {
   dshVersion?: string
   routeSource?: string
@@ -70,6 +99,18 @@ export interface MockEngineOptions {
   initialStatus?: Partial<StatusSnapshot>
   initialHistory?: Record<string, HistoryTurn[]>
   onTurn?: MockTurnDriver
+  accountState?: Partial<AccountStateResult>
+  /** 'stepped' 在返回 waiting-browser 后按步推送终态；'immediate' 在返回前同步推进到终态。默认 'stepped' */
+  signInMode?: 'stepped' | 'immediate'
+  /** 步进模式下相邻阶段间隔 ms（<=0 用 0ms 定时器让出事件循环），默认 10 */
+  signInStepDelayMs?: number
+  signInTerminalPhase?: MockAccountSignInTerminalPhase
+  signInErrorCode?: string
+  onAccountSignIn?: MockAccountSignInDriver
+  discoverModelsResult?: DiscoveredModelEntry[]
+  discoverModelsError?: ProtocolError | Error | string
+  onDiscoverModels?: (params: ProviderDiscoverModelsParams) => ProviderDiscoverModelsResult | Promise<ProviderDiscoverModelsResult>
+  onRefreshProviders?: () => ProviderCatalogEntry[]
 }
 
 interface MockSessionRecord {
@@ -149,7 +190,26 @@ export class MockEngine implements ClientEngine {
   private readonly storedCredentials = new Map<string, string>()
   private closed = false
 
+  private accountStatus: AccountStateResult['status']
+  private accountAttempt: AccountAttemptSnapshot | null
+  private readonly webServerReady: boolean
+  private accountProfile: AccountProfileSummary
+  private accountBalance: AccountBalanceSummary
+  private readonly signInMode: 'stepped' | 'immediate'
+  private readonly signInStepDelayMs: number
+  private readonly signInTerminalPhase: MockAccountSignInTerminalPhase
+  private readonly signInErrorCode: string
+  private accountSignInDriver: MockAccountSignInDriver | null
+  private accountAttemptAbort: AbortController | null = null
+  private accountStepTimer: NodeJS.Timeout | null = null
+  private nextAccountAttemptNum = 0
+  private readonly discoverModelsResult: DiscoveredModelEntry[]
+  private readonly discoverModelsError?: ProtocolError | Error | string
+  private readonly onDiscoverModels?: MockEngineOptions['onDiscoverModels']
+  private readonly onRefreshProviders?: () => ProviderCatalogEntry[]
+
   readonly sentTurns: TurnSendParams[] = []
+  readonly discoverModelCalls: ProviderDiscoverModelsParams[] = []
 
   constructor(options: MockEngineOptions = {}) {
     const providers = options.providers ?? DEFAULT_PROVIDERS
@@ -208,10 +268,42 @@ export class MockEngine implements ClientEngine {
     }
 
     this.turnDriver = options.onTurn ?? (async (ctx) => this.defaultTurnDriver(ctx))
+
+    const initialAccount = options.accountState
+    this.accountStatus = initialAccount?.status ?? 'signed-out'
+    this.accountAttempt = initialAccount?.attempt ? structuredClone(initialAccount.attempt) : null
+    this.webServerReady = initialAccount?.webServerReady ?? true
+    this.accountProfile = structuredClone(
+      initialAccount?.profile ?? { id: 'mock-account', name: 'Mock User', contact: 'mock@example.com' },
+    )
+    this.accountBalance = structuredClone(
+      initialAccount?.balance ?? {
+        wallets: [{ currency: 'CNY', balance: '10.00' }],
+        bonusWallets: [],
+      },
+    )
+    this.signInMode = options.signInMode ?? 'stepped'
+    this.signInStepDelayMs = options.signInStepDelayMs ?? 10
+    this.signInTerminalPhase = options.signInTerminalPhase ?? 'succeeded'
+    this.signInErrorCode = options.signInErrorCode ?? 'SIGN_IN_FAILED'
+    this.accountSignInDriver = options.onAccountSignIn ?? null
+    this.discoverModelsResult = structuredClone(
+      options.discoverModelsResult ?? [
+        { id: 'mock-discovered-pro', name: 'Mock Discovered Pro', contextWindow: 128_000, maxTokens: 8_192, inputModalities: ['text'] },
+        { id: 'mock-discovered-lite', name: 'Mock Discovered Lite', contextWindow: 64_000 },
+      ],
+    )
+    this.discoverModelsError = options.discoverModelsError
+    this.onDiscoverModels = options.onDiscoverModels
+    this.onRefreshProviders = options.onRefreshProviders
   }
 
   setTurnDriver(driver: MockTurnDriver): void {
     this.turnDriver = driver
+  }
+
+  setAccountSignInDriver(driver: MockAccountSignInDriver | null): void {
+    this.accountSignInDriver = driver
   }
 
   emit(event: BridgeEvent): number {
@@ -225,6 +317,7 @@ export class MockEngine implements ClientEngine {
 
   simulateDisconnect(info: DisconnectInfo): void {
     this.settlePendingOnCancel()
+    this.clearAccountAttemptWork()
     if (this.activeTurnAbort) {
       this.activeTurnAbort.abort()
       this.activeTurnAbort = null
@@ -247,6 +340,7 @@ export class MockEngine implements ClientEngine {
 
   async shutdown() {
     this.settlePendingOnCancel()
+    this.clearAccountAttemptWork()
     this.closed = true
     return { ok: true as const }
   }
@@ -637,6 +731,137 @@ export class MockEngine implements ClientEngine {
     return { info: res.items[params.ref]! }
   }
 
+  async accountState(params: AccountStateParams = {}): Promise<AccountStateResult> {
+    this.assertOpen()
+    return this.buildAccountResult(params.includeDetails === true)
+  }
+
+  async accountSignIn(params: AccountSignInParams = {}): Promise<AccountStateResult> {
+    this.assertOpen()
+    this.clearAccountAttemptWork()
+    const controller = new AbortController()
+    this.accountAttemptAbort = controller
+    this.nextAccountAttemptNum += 1
+    const attemptId = `mock-attempt-${this.nextAccountAttemptNum}`
+
+    const emitAttemptPhase = (
+      phase: AccountSignInPhase,
+      extra?: Partial<Omit<AccountAttemptSnapshot, 'id' | 'phase'>>,
+    ): void => {
+      if (controller.signal.aborted || this.closed) return
+      if (this.accountAttempt !== null && this.accountAttempt.id === attemptId && this.accountAttempt.phase === 'succeeded' && phase !== 'succeeded') {
+        return
+      }
+      const prev = this.accountAttempt?.id === attemptId ? this.accountAttempt : null
+      this.accountAttempt = {
+        id: attemptId,
+        phase,
+        ...(prev?.authorizeUrl !== undefined ? { authorizeUrl: prev.authorizeUrl } : {}),
+        ...(prev?.expiresAt !== undefined ? { expiresAt: prev.expiresAt } : {}),
+        ...extra,
+      }
+      if (phase === 'succeeded') {
+        this.accountStatus = 'credential-stored'
+      }
+      this.emit({ kind: 'account.updated', state: this.buildAccountResult(false) })
+    }
+
+    if (this.accountSignInDriver) {
+      emitAttemptPhase('initializing')
+      try {
+        await this.accountSignInDriver({ attemptId, params, signal: controller.signal, emitPhase: emitAttemptPhase })
+      } catch (err) {
+        if (controller.signal.aborted || this.closed) return this.buildAccountResult(false)
+        throw err
+      }
+      return this.buildAccountResult(false)
+    }
+
+    emitAttemptPhase('initializing')
+    emitAttemptPhase('waiting-browser', {
+      authorizeUrl: `https://platform.deepseek.com/auth/authorize?mock_attempt=${attemptId}`,
+      expiresAt: Date.now() + 300_000,
+    })
+
+    const terminalExtra =
+      this.signInTerminalPhase === 'failed' ? { errorCode: this.signInErrorCode } : undefined
+    const remainingPhases: AccountSignInPhase[] = ['exchanging', 'committing', this.signInTerminalPhase]
+
+    if (this.signInMode === 'immediate') {
+      for (const phase of remainingPhases) {
+        emitAttemptPhase(phase, phase === this.signInTerminalPhase ? terminalExtra : undefined)
+      }
+      return this.buildAccountResult(false)
+    }
+
+    let index = 0
+    const scheduleNext = (): void => {
+      this.accountStepTimer = setTimeout(() => {
+        this.accountStepTimer = null
+        if (controller.signal.aborted || this.closed || this.accountAttempt?.id !== attemptId) return
+        const phase = remainingPhases[index]
+        if (phase === undefined) return
+        index += 1
+        emitAttemptPhase(phase, phase === this.signInTerminalPhase ? terminalExtra : undefined)
+        if (index < remainingPhases.length) {
+          scheduleNext()
+        } else if (this.accountAttemptAbort === controller) {
+          this.accountAttemptAbort = null
+        }
+      }, Math.max(0, this.signInStepDelayMs))
+      this.accountStepTimer.unref?.()
+    }
+    scheduleNext()
+    return this.buildAccountResult(false)
+  }
+
+  async accountCancelSignIn(params: AccountCancelSignInParams): Promise<AccountStateResult> {
+    this.assertOpen()
+    const current = this.accountAttempt
+    const isTerminal =
+      current !== null &&
+      (current.phase === 'succeeded' ||
+        current.phase === 'cancelled' ||
+        current.phase === 'expired' ||
+        current.phase === 'failed')
+    if (current !== null && !isTerminal && current.id === params.attemptId) {
+      this.clearAccountAttemptWork()
+      this.accountAttempt = { ...current, phase: 'cancelled' }
+      this.emit({ kind: 'account.updated', state: this.buildAccountResult(false) })
+    }
+    return this.buildAccountResult(false)
+  }
+
+  async accountSignOut(_params: AccountSignOutParams = {}): Promise<AccountStateResult> {
+    this.assertOpen()
+    this.clearAccountAttemptWork()
+    this.accountStatus = 'signed-out'
+    this.accountAttempt = null
+    this.emit({ kind: 'account.updated', state: this.buildAccountResult(false) })
+    return this.buildAccountResult(false)
+  }
+
+  async discoverModels(params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult> {
+    this.assertOpen()
+    this.discoverModelCalls.push(structuredClone(params))
+    if (this.onDiscoverModels) {
+      return structuredClone(await this.onDiscoverModels(structuredClone(params)))
+    }
+    if (this.discoverModelsError !== undefined) {
+      if (this.discoverModelsError instanceof Error) throw this.discoverModelsError
+      throw new ProtocolError('MODEL_DISCOVERY_FAILED', this.discoverModelsError)
+    }
+    return { models: structuredClone(this.discoverModelsResult) }
+  }
+
+  async refreshProviders() {
+    this.assertOpen()
+    if (this.onRefreshProviders) {
+      this.initSnapshot.providers = structuredClone(this.onRefreshProviders())
+    }
+    return { providers: structuredClone(this.initSnapshot.providers) }
+  }
+
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void {
     this.eventListeners.add(listener)
     return () => {
@@ -654,6 +879,33 @@ export class MockEngine implements ClientEngine {
   close(): void {
     this.closed = true
     this.settlePendingOnCancel()
+    this.clearAccountAttemptWork()
+    this.eventListeners.clear()
+    this.disconnectListeners.clear()
+  }
+
+  private clearAccountAttemptWork(): void {
+    if (this.accountStepTimer !== null) {
+      clearTimeout(this.accountStepTimer)
+      this.accountStepTimer = null
+    }
+    if (this.accountAttemptAbort !== null) {
+      this.accountAttemptAbort.abort()
+      this.accountAttemptAbort = null
+    }
+  }
+
+  private buildAccountResult(includeDetails: boolean): AccountStateResult {
+    const result: AccountStateResult = {
+      status: this.accountStatus,
+      attempt: this.accountAttempt === null ? null : structuredClone(this.accountAttempt),
+      webServerReady: this.webServerReady,
+    }
+    if (includeDetails && this.accountStatus === 'credential-stored') {
+      result.profile = structuredClone(this.accountProfile)
+      result.balance = structuredClone(this.accountBalance)
+    }
+    return result
   }
 
   private assertOpen(): void {

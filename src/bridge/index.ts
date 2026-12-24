@@ -267,6 +267,18 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
         return await control.describeCredentials(params as BridgeMethodMap['credentials.describe']['params']) as BridgeMethodMap[M]['result']
       case 'credentials.set':
         return await control.setCredential(params as BridgeMethodMap['credentials.set']['params']) as BridgeMethodMap[M]['result']
+      case 'account.state':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'account.state is not implemented yet')
+      case 'account.signIn':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'account.signIn is not implemented yet')
+      case 'account.cancelSignIn':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'account.cancelSignIn is not implemented yet')
+      case 'account.signOut':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'account.signOut is not implemented yet')
+      case 'provider.discoverModels':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'provider.discoverModels is not implemented yet')
+      case 'runtime.refreshProviders':
+        throw new ProtocolError('NOT_IMPLEMENTED', 'runtime.refreshProviders is not implemented yet')
       default: {
         const unreachable: never = method
         throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)

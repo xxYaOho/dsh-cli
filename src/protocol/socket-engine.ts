@@ -1,10 +1,14 @@
 /**
  * High-level ClientEngine adapter over NdjsonSocketClient.
- * Exposes all 17 typed Bridge RPCs, event subscriptions, and disconnect handling.
+ * Exposes all 25 typed Bridge RPCs, event subscriptions, and disconnect handling.
  */
 
 import type { NdjsonSocketClient } from './ndjson.js'
 import type {
+  AccountCancelSignInParams,
+  AccountSignInParams,
+  AccountSignOutParams,
+  AccountStateParams,
   ApprovalRespondParams,
   BridgeEvent,
   ClientEngine,
@@ -16,6 +20,7 @@ import type {
   CredentialsSetParams,
   DisconnectInfo,
   McpStatusParams,
+  ProviderDiscoverModelsParams,
   QuestionRespondParams,
   RuntimeInitParams,
   SessionCompactParams,
@@ -92,6 +97,24 @@ export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngi
     },
     setCredential(params: CredentialsSetParams) {
       return client.request('credentials.set', params, { timeoutMs: 10_000 })
+    },
+    accountState(params: AccountStateParams = {}) {
+      return client.request('account.state', params, { timeoutMs: 15_000 })
+    },
+    accountSignIn(params: AccountSignInParams = {}) {
+      return client.request('account.signIn', params, { timeoutMs: 15_000 })
+    },
+    accountCancelSignIn(params: AccountCancelSignInParams) {
+      return client.request('account.cancelSignIn', params, { timeoutMs: 15_000 })
+    },
+    accountSignOut(params: AccountSignOutParams = {}) {
+      return client.request('account.signOut', params, { timeoutMs: 15_000 })
+    },
+    discoverModels(params: ProviderDiscoverModelsParams) {
+      return client.request('provider.discoverModels', params, { timeoutMs: 15_000 })
+    },
+    refreshProviders() {
+      return client.request('runtime.refreshProviders', {}, { timeoutMs: 15_000 })
     },
     onEvent(listener: (event: BridgeEvent, seq: number) => void) {
       return client.onEvent(listener)

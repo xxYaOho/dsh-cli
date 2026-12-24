@@ -25,7 +25,7 @@ const sampleStatus: StatusSnapshot = {
   branch: 'main',
 }
 
-test('createSocketClientEngine covers all 19 Bridge RPC methods and event dispatch over Unix Socket', async () => {
+test('createSocketClientEngine covers all 25 Bridge RPC methods and event dispatch over Unix Socket', async () => {
   const runDir = createPrivateSocketPath('dsh-eng-')
   const server = new NdjsonSocketServer(runDir.socketPath)
   const calledMethods: BridgeMethod[] = []
@@ -89,6 +89,22 @@ test('createSocketClientEngine covers all 19 Bridge RPC methods and event dispat
         return {
           info: { ref: 'DEEPSEEK_API_KEY', configured: true, source: 'file', writable: true, masked: 'sk-12…89' },
         } as never
+      case 'account.state':
+        return { status: 'signed-out', attempt: null, webServerReady: true } as never
+      case 'account.signIn':
+        return {
+          status: 'signed-out',
+          attempt: { id: 'att-1', phase: 'waiting-browser', authorizeUrl: 'https://example.com/auth' },
+          webServerReady: true,
+        } as never
+      case 'account.cancelSignIn':
+        return { status: 'signed-out', attempt: { id: 'att-1', phase: 'cancelled' }, webServerReady: true } as never
+      case 'account.signOut':
+        return { status: 'signed-out', attempt: null, webServerReady: false } as never
+      case 'provider.discoverModels':
+        return { models: [{ id: 'm1', name: 'Model 1' }] } as never
+      case 'runtime.refreshProviders':
+        return { providers: [] } as never
       default: {
         const exhaustive: never = method
         throw new Error(`Unexpected method: ${String(exhaustive)}`)
@@ -129,14 +145,22 @@ test('createSocketClientEngine covers all 19 Bridge RPC methods and event dispat
     assert.equal((await engine.getMcpStatus()).servers[0]?.status, 'connected')
     assert.equal((await engine.describeCredentials({ refs: ['DEEPSEEK_API_KEY'] })).items.DEEPSEEK_API_KEY?.configured, true)
     assert.equal((await engine.setCredential({ ref: 'DEEPSEEK_API_KEY', value: 'sk-1234567890' })).info.source, 'file')
+    assert.equal((await engine.accountState({ includeDetails: true, locale: 'zh' })).status, 'signed-out')
+    assert.equal((await engine.accountSignIn({ locale: 'en' })).attempt?.id, 'att-1')
+    assert.equal((await engine.accountCancelSignIn({ attemptId: 'att-1' })).attempt?.phase, 'cancelled')
+    assert.equal((await engine.accountSignOut({ locale: 'zh' })).status, 'signed-out')
+    assert.equal((await engine.discoverModels({ api: 'openai-completions', baseURL: 'https://api.example.com/v1' })).models[0]?.id, 'm1')
+    assert.deepEqual((await engine.refreshProviders()).providers, [])
     assert.equal((await engine.shutdown()).ok, true)
 
     assert.deepEqual([...calledMethods].sort(), [...BRIDGE_METHODS].sort())
 
     server.emitEvent({ kind: 'status.updated', status: sampleStatus })
+    server.emitEvent({ kind: 'account.updated', state: { status: 'signed-out', attempt: null, webServerReady: true } })
     await new Promise((r) => setTimeout(r, 20))
-    assert.equal(events.length, 1)
+    assert.equal(events.length, 2)
     assert.equal(events[0]?.kind, 'status.updated')
+    assert.equal(events[1]?.kind, 'account.updated')
   } finally {
     engine.close()
     await server.close()
