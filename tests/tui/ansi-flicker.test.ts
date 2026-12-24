@@ -16,6 +16,7 @@ import type {
   StatusSnapshot,
 } from '../../dist/protocol/types.js'
 import { DshTuiApp, type DshTuiAppOptions } from '../../dist/tui/app.js'
+import { StatusDetailView } from '../../dist/tui/status-bar.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
@@ -63,6 +64,8 @@ interface Harness {
   app: DshTuiApp
   flush: () => Promise<string>
   ansiAll: () => string
+  startupAnsi: () => string
+  clearRuntimeAnsi: () => void
   close: () => Promise<void>
 }
 
@@ -107,7 +110,13 @@ async function createHarness(opts: {
   const ansiAll = (): string => captured.join('') + mt.peekWrites()
 
   app.start()
+  app.tui.renderNow()
   await flush()
+  await sleep(25)
+  app.tui.renderNow()
+  await flush()
+  const startupOutput = captured.join('')
+  captured.length = 0
   return {
     mt,
     xt,
@@ -115,6 +124,11 @@ async function createHarness(opts: {
     app,
     flush,
     ansiAll,
+    startupAnsi: () => startupOutput,
+    clearRuntimeAnsi: () => {
+      captured.length = 0
+      mt.consumeWrites()
+    },
     close: async () => {
       await app.dispose()
       xt.dispose()
@@ -189,7 +203,13 @@ function deferredSignal(): { promise: Promise<void>; resolve: () => void } {
   return { promise, resolve }
 }
 
-const LEAVE_ALT_SCREEN_SEQUENCE = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
+function screenPlainFromTui(app: DshTuiApp): string[] {
+  return app.tui.getScreenLines().map((line) => stripTerminalSequences(line))
+}
+
+function rowClearPositions(ansi: string): number[] {
+  return [...ansi.matchAll(/\x1b\[(\d+);1H\x1b\[2K/g)].map((m) => Number(m[1]))
+}
 
 function screenRowOfText(xt: XTermInstance, needle: string): number {
   const base = xt.buffer.active.baseY
@@ -241,7 +261,10 @@ test('ANSI 1: 100x30 with 200+ history lines, 60 tok/s stream, tool collapse, ba
   try {
     const initialLines = h.app.tui.render(100).length
     assert.ok(initialLines > 200, `expected >200 history lines before stream, got ${initialLines}`)
+    assert.equal(countOccurrences(h.startupAnsi(), '\x1b[?1049h'), 1, 'startup enters AltScreen exactly once')
+    assert.equal(countOccurrences(h.startupAnsi(), '\x1b[2J'), 0, 'startup paints full rows via EL2 without ED2 clear2J')
     const baseY0 = h.xt.buffer.active.baseY
+    assert.equal(baseY0, 0, 'AltScreen uses application-owned scrollback (xterm baseY stays 0)')
     const baseYSamples: number[] = [baseY0]
 
     await h.app.submitPrompt('开始 60 tokens/s 流式压测')
@@ -261,17 +284,16 @@ test('ANSI 1: 100x30 with 200+ history lines, 60 tok/s stream, tool collapse, ba
     baseYSamples.push(h.xt.buffer.active.baseY)
 
     for (let i = 1; i < baseYSamples.length; i++) {
-      assert.ok(baseYSamples[i]! >= baseYSamples[i - 1]!, `baseY regressed: ${baseYSamples.join(',')}`)
+      assert.equal(baseYSamples[i], 0, `AltScreen never scrolls native terminal scrollback: ${baseYSamples.join(',')}`)
     }
-    assert.ok(baseYSamples[baseYSamples.length - 1]! > baseY0, `scrollback did not grow: ${baseYSamples.join(',')}`)
     assertNoClear(h, 'final 100x30')
 
-    let occurrences = 0
-    for (let r = 0; r < h.xt.buffer.active.length; r++) {
-      const l = h.xt.buffer.active.getLine(r)
-      if (l && l.translateToString(true).includes('历史问题第 0 条')) occurrences++
-    }
-    assert.equal(occurrences, 1, 'history turn 0 prompt appears exactly once in native scrollback')
+    const screenText = h.xt.buffer.active
+      ? Array.from({ length: h.xt.rows }, (_, r) => h.xt.buffer.active.getLine(r)?.translateToString(true) ?? '').join('\n')
+      : ''
+    assert.ok(screenText.includes('tok89'), 'latest streamed token rendered in viewport')
+    assert.ok(transcriptPlain(h.app, 120).includes('开始 60 tokens/s 流式压测'), 'latest user prompt retained in transcript')
+    assert.equal(h.app.scrollView.isFollowingEnd, true, 'following end during bottom-pinned stream')
 
     h.app.editor.setText('hello 光标锚点')
     h.app.tui.renderNow()
@@ -459,7 +481,7 @@ test('ANSI 3: small heights 80x12, 80x7 and tiny-degraded 80x6 maintain budget a
   }
 })
 
-test('ANSI 4: reverse regression — mutating component above viewport does trigger full clear & redraw', async () => {
+test('ANSI 4: AltScreen row diff ignores offscreen mutations and never clears 2J/3J at runtime', async () => {
   const h = await createHarness({ cols: 100, rows: 30 })
   try {
     for (let i = 0; i < 200; i++) h.app.transcript.appendStaticLines([`HIST_${i}`])
@@ -467,20 +489,27 @@ test('ANSI 4: reverse regression — mutating component above viewport does trig
     h.app.transcript.children.splice(1, 0, topProbe)
     h.app.tui.renderNow()
     await h.flush()
-    assert.equal(countOccurrences(h.ansiAll(), '\x1b[3J'), 0, 'baseline has zero scrollback clears')
+    h.clearRuntimeAnsi()
 
-    const fullBefore = h.app.tui.fullRedraws
     topProbe.setText('VIEWPORT_TOP_LINE_MUTATED')
-    h.app.tui.requestRender()
-    await sleep(40)
+    h.app.tui.renderNow()
     await h.flush()
 
-    assert.ok(countOccurrences(h.ansiAll(), '\x1b[3J') >= 1, 'mutation above viewport must trigger 3J clear')
-    assert.ok(countOccurrences(h.ansiAll(), '\x1b[2J') >= 1, 'mutation above viewport must trigger 2J clear')
-    assert.ok(h.app.tui.fullRedraws > fullBefore)
+    const ansi = h.ansiAll()
+    assert.equal(rowClearPositions(ansi).length, 0, 'offscreen row mutation must not rewrite any visible screen row')
+    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'offscreen mutation never triggers 2J')
+    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'offscreen mutation never triggers 3J')
+
+    h.app.statusBar.setHint('VISIBLE_BOTTOM_DOCK_ROW_CHANGED')
+    h.app.tui.renderNow()
+    await h.flush()
+    const dockRows = rowClearPositions(h.ansiAll())
+    assert.ok(dockRows.length > 0, 'bottom dock mutation rewrites changed bottom rows')
+    assert.ok(dockRows.every((row) => row > 20), `bottom dock row writes stay below scroll region: ${dockRows.join(',')}`)
+    assert.equal(countOccurrences(h.ansiAll(), '\x1b[2J'), 0)
     console.log('ANSI_METRIC_REVERSE=' + JSON.stringify({
       clear3J: countOccurrences(h.ansiAll(), '\x1b[3J'),
-      fullRedrawsDelta: h.app.tui.fullRedraws - fullBefore,
+      dockRows,
     }))
   } finally {
     await h.close()
@@ -667,14 +696,14 @@ test('Session lifecycle: /new appends divider keeping scrollback; /clear calls c
     await h.app.submitPrompt('/clear')
     assert.equal(createCalls, 2, '/clear creates a brand new session via engine.createSession')
     assert.notEqual(h.app.sessionId, initialSessionId)
-    assert.equal(h.app.tui.children.length, 6, 'tui bottom-dock structure rebuilt after tui.clear()')
-    assert.equal(h.app.tui.children[0], h.app.transcript)
-    assert.equal(h.app.tui.children[5], h.app.statusBar, 'statusBar stays pinned below editor')
+    assert.equal(h.app.tui.getScreenLines().length, 30, 'AltScreen viewport keeps exactly terminal rows after /clear')
     assert.equal(h.app.transcript.children.length, 1, 'transcript reset with single fresh BannerHeader')
     assert.notEqual(h.app.transcript.children[0], originalBanner)
+    assert.equal(h.app.tui.hasActiveSelection(), false, '/clear resets text selection')
     h.app.tui.renderNow()
     await h.flush()
     assertScreenWidths(h.app, 100, 'after /clear')
+    assertNoClear(h, '/clear resets transcript via row diff without 2J/3J')
   } finally {
     await h.close()
   }
@@ -823,8 +852,8 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
   const h = await createHarness({ cols: 100, rows: 30 })
   try {
     // Bottom-dock layout fills viewport height (30 rows) with statusBar at the very bottom row
-    const initialLines = h.app.tui.render(100)
-    assert.equal(initialLines.length, 30, 'ViewportSpacer pins input dock to bottom of 30-row terminal')
+    const initialLines = screenPlainFromTui(h.app)
+    assert.equal(initialLines.length, 30, 'ScrollView grow pins input dock to bottom of 30-row terminal')
     assert.ok(stripTerminalSequences(initialLines[28] ?? '').includes('workspace-write'), '2-row status bar row one carries permission')
     const statusRowTwo = stripTerminalSequences(initialLines[29] ?? '')
     assert.ok(!statusRowTwo.includes('ctrl+t 展开过程'), `blank session hides the ctrl+t hint: ${statusRowTwo}`)
@@ -860,7 +889,7 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
     h.app.editor.setText('')
     await sleep(30)
     await h.flush()
-    assertNoClear(h, 'idle autocomplete open/close with ViewportSpacer triggers 0 clears')
+    assertNoClear(h, 'idle autocomplete open/close with AltScreen ScrollView triggers 0 clears')
 
     // /mode overlay shows explicit new-session warning & /mode chat creates a new session
     const beforeId = h.app.sessionId
@@ -1250,14 +1279,20 @@ test('Process inspector isolation: no main render bytes, mouse/focus/draft resto
       assert.ok(visibleWidth(line) <= 100, `resized inspector line exceeds 100 columns: ${visibleWidth(line)}`)
     }
 
+    h.clearRuntimeAnsi()
     const beforeClose = h.ansiAll().length
     h.mt.emitInput('\x1b')
     await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after resize')
     finish.resolve()
     await waitFor(() => !h.app.isRunning, 2000, 'isolated turn finished')
     await h.flush()
+    h.app.tui.renderNow()
+    await h.flush()
     const closeWrites = h.ansiAll().slice(beforeClose)
-    assert.ok(closeWrites.includes(LEAVE_ALT_SCREEN_SEQUENCE), 'mouse tracking, cursor and alternate screen restore in order')
+    assert.equal(countOccurrences(closeWrites, '\x1b[?1049l'), 0, 'shared AltScreen inspector close never exits AltScreen')
+    assert.equal(countOccurrences(closeWrites, '\x1b[?1049h'), 0, 'shared AltScreen inspector close never re-enters AltScreen')
+    assert.equal(countOccurrences(closeWrites, '\x1b[2J'), 0, 'shared AltScreen inspector close never clears 2J')
+    assert.equal(h.mt.stopped, false, 'main TUI terminal restarted after inspector close')
     assert.equal(h.app.editor.getText(), '无损草稿 M4', 'editor draft survives inspector round trip')
     assert.equal(h.app.tui.getFocusedComponent(), h.app.editor, 'editor focus is restored after inspector')
     assert.equal(countOccurrences(transcriptPlain(h.app, 100), '隔离背景续文'), 1)
@@ -1384,8 +1419,8 @@ test('bottom dock stays pinned to viewport last row across over-screen autocompl
   const assertPinned = async (label: string) => {
     h.app.tui.renderNow()
     await h.flush()
-    const renderedCount = h.app.tui.render(cols).length
-    assert.ok(renderedCount >= rows, `${label}: expected at least ${rows} rendered rows, got ${renderedCount}`)
+    const screenLines = screenPlainFromTui(h.app)
+    assert.equal(screenLines.length, rows, `${label}: AltScreen screen frame must have exactly ${rows} rows`)
     const statusLines = h.app.statusBar.render(cols).map((l) => stripTerminalSequences(l).trimEnd())
     const buf = h.xt.buffer.active
     const vpTop = buf.viewportY
@@ -1397,6 +1432,7 @@ test('bottom dock stays pinned to viewport last row across over-screen autocompl
         statusLines[i],
         `${label}: statusBar row ${i} must sit exactly on viewport row ${screenRow} (rows - ${statusLines.length - i})`,
       )
+      assert.equal((screenLines[screenRow] ?? '').trimEnd(), statusLines[i], `${label}: getScreenLines status row ${i}`)
     }
     assertNoClear(h, label)
     assertScreenWidths(h.app, cols, label)
@@ -1435,17 +1471,290 @@ test('bottom dock stays pinned to viewport last row across over-screen autocompl
     await sleep(40)
     await assertPinned('approval card closed and turn finished (shrink refill)')
 
-    // /clear intentionally truncates history back to a fresh banner, so pi-tui performs its own full redraw;
-    // verify spacer.reset() refills to exactly one viewport and pins the bottom dock there.
+    // /clear truncates transcript via row-level diff inside AltScreen: no 2J/3J, bottom dock stays pinned.
+    h.clearRuntimeAnsi()
     await h.app.submitPrompt('/clear')
     await sleep(30)
     h.app.tui.renderNow()
     await h.flush()
-    assert.equal(h.app.tui.render(cols).length, rows, '/clear with small fresh banner fills exactly one viewport')
+    assert.equal(h.app.tui.getScreenLines().length, rows, '/clear fills exactly one AltScreen viewport')
     const statusLast = (stripTerminalSequences(h.app.statusBar.render(cols).at(-1) ?? '')).trimEnd()
     const buf = h.xt.buffer.active
     const bottomText = (buf.getLine(buf.viewportY + rows - 1)?.translateToString(true) ?? '').trimEnd()
     assert.equal(bottomText, statusLast, 'after /clear status bar bottom row sits on viewport last row')
+    assertNoClear(h, '/clear row-diff reset without full clear')
+  } finally {
+    await h.close()
+  }
+})
+
+
+test('AltScreen wave-only 80ms ticks never rewrite upper ScrollView rows and keep DEC 2026 paired', async () => {
+  const hold = deferredSignal()
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'wave-only', name: 'bash', argumentsJson: '{"command":"sleep 5"}' })
+    await hold.promise
+  }
+  const h = await createHarness({
+    cols: 100,
+    rows: 30,
+    driver,
+    initialSession: {
+      sessionId: 'wave-session',
+      status: baseStatus(process.cwd()),
+      history: { totalTurns: 20, omittedTurns: 0, turns: makeHistoryTurns(20) },
+    },
+  })
+  try {
+    await h.app.submitPrompt('浪花零闪烁压测')
+    await waitFor(() => h.app.toolBox.activeCount > 0, 2000, 'wave activity active')
+    await sleep(100)
+    h.app.tui.renderNow()
+    await h.flush()
+    h.clearRuntimeAnsi()
+
+    await sleep(230)
+    await h.flush()
+
+    const ansi = h.ansiAll()
+    const bottomRows =
+      h.app.toolBox.render(100).length +
+      h.app.renderedCardRows(100) +
+      h.app.editor.render(100).length +
+      h.app.statusBar.render(100).length
+    const lastScrollRegionRow = 30 - bottomRows
+    const rewritten = rowClearPositions(ansi)
+    assert.ok(rewritten.length > 0, 'wave ticks produced at least one bottom-dock row update')
+    assert.ok(
+      rewritten.every((row) => row > lastScrollRegionRow && row <= 30),
+      `wave-only frames must only touch bottom dock rows (>${lastScrollRegionRow}), got: ${rewritten.join(',')}`,
+    )
+    assertNoClear(h, 'wave-only 80ms ticks')
+  } finally {
+    hold.resolve()
+    await h.close()
+  }
+})
+
+test('AltScreen stream order & barriers: A -> thinking T -> B lands as A -> process P -> B with no coalescer leakage', async () => {
+  const h = await createHarness({ cols: 100, rows: 30 })
+  try {
+    h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'order-turn' })
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'order-turn', channel: 'assistant', text: 'ORDER_SEGMENT_A' })
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'order-turn', channel: 'thinking', text: 'ORDER_THINKING_T' })
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'order-turn', channel: 'assistant', text: 'ORDER_SEGMENT_B' })
+    h.app.handleEvent({ kind: 'turn.finished', turnId: 'order-turn', reason: 'completed' })
+
+    const plain = transcriptPlain(h.app, 160)
+    const idxA = plain.indexOf('ORDER_SEGMENT_A')
+    const idxB = plain.indexOf('ORDER_SEGMENT_B')
+    const idxP = plain.indexOf('▸', idxA)
+    assert.ok(idxA >= 0 && idxB >= 0, plain)
+    assert.ok(idxP > idxA, `process phase block P must follow A:\n${plain}`)
+    assert.ok(idxB > idxP, `assistant B must follow process block P (idxA=${idxA}, idxP=${idxP}, idxB=${idxB}):\n${plain}`)
+    assert.ok(!plain.includes('ORDER_SEGMENT_AORDER_SEGMENT_B'), 'A and B must not merge across intervening process block')
+    assert.ok(!plain.includes('ORDER_THINKING_T'), 'thinking stays folded on main screen')
+  } finally {
+    await h.close()
+  }
+})
+
+test('AltScreen local cancel, send failure and running /status /mode flush pending deltas before terminal writes and never rebuild late blocks', async () => {
+  const h = await createHarness({ cols: 100, rows: 30 })
+  try {
+    // 1) requestCancelTurn local fallback (!res.cancelled) flushes buffered delta before closing segment
+    h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'local-cancel-turn' })
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'local-cancel-turn', channel: 'assistant', text: 'CANCEL_BUFFERED_PREFIX' })
+    h.engine.cancelTurn = async () => ({ cancelled: false })
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.isCancelling, 1000, 'local cancel fallback completed')
+    assert.ok(transcriptPlain(h.app, 160).includes('CANCEL_BUFFERED_PREFIX'))
+    const blocksAfterCancel = h.app.transcript.blockCount
+    await sleep(60)
+    assert.equal(countOccurrences(transcriptPlain(h.app, 160), 'CANCEL_BUFFERED_PREFIX'), 1)
+    assert.equal(h.app.transcript.blockCount, blocksAfterCancel, 'no late coalescer timer rebuilds a Markdown block after cancel')
+
+    // 2) dispatchTurn sendTurn failure flushes partial assistant delta before the RPC failure line
+    h.engine.sendTurn = async () => {
+      h.app.handleEvent({ kind: 'text.delta', turnId: 'send-fail-turn', channel: 'assistant', text: 'SEND_FAIL_PARTIAL' })
+      throw new Error('SEND_FAIL_BOOM')
+    }
+    await h.app.submitPrompt('触发发送失败')
+    const failPlain = transcriptPlain(h.app, 200)
+    const partialIdx = failPlain.indexOf('SEND_FAIL_PARTIAL')
+    const errIdx = failPlain.indexOf('操作失败: SEND_FAIL_BOOM')
+    assert.ok(partialIdx >= 0 && errIdx > partialIdx, `partial text must precede send failure notice:\n${failPlain.slice(-1200)}`)
+    const blocksAfterFail = h.app.transcript.blockCount
+    await sleep(60)
+    assert.equal(countOccurrences(transcriptPlain(h.app, 200), 'SEND_FAIL_PARTIAL'), 1)
+    assert.equal(h.app.transcript.blockCount, blocksAfterFail)
+
+    // 3) running /status and /mode notices flush pending assistant text before appending their views
+    h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'running-cmd-turn' })
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'running-cmd-turn', channel: 'assistant', text: 'RUN_CMD_BUFFERED_TEXT' })
+    await h.app.submitPrompt('/status')
+    await h.app.submitPrompt('/mode chat')
+    const children = h.app.transcript.children
+    const deltaChildIdx = children.findIndex((child) =>
+      child.render(200).some((line) => stripTerminalSequences(line).includes('RUN_CMD_BUFFERED_TEXT')),
+    )
+    const statusChildIdx = children.findIndex((child) => child instanceof StatusDetailView)
+    const noticeIdx = transcriptPlain(h.app, 200).indexOf('运行中不可切换模式')
+    assert.ok(deltaChildIdx >= 0, 'buffered delta landed in transcript')
+    assert.ok(statusChildIdx > deltaChildIdx, `/status view must come after flushed text (delta=${deltaChildIdx}, status=${statusChildIdx})`)
+    assert.ok(noticeIdx > transcriptPlain(h.app, 200).indexOf('RUN_CMD_BUFFERED_TEXT'), '/mode running notice must follow flushed text')
+    h.app.handleEvent({ kind: 'turn.finished', turnId: 'running-cmd-turn', reason: 'completed' })
+    await sleep(60)
+    assert.equal(countOccurrences(transcriptPlain(h.app, 200), 'RUN_CMD_BUFFERED_TEXT'), 1)
+  } finally {
+    await h.close()
+  }
+})
+
+test('StreamCoalescer in DshTuiApp flushes on ~40ms cadence (not 16ms render loop) and renderNow() flushes synchronously', async () => {
+  const h = await createHarness({ cols: 100, rows: 24 })
+  try {
+    const flushTimes: number[] = []
+    const originalAppend = h.app.transcript.appendAssistantMarkdown.bind(h.app.transcript)
+    h.app.transcript.appendAssistantMarkdown = ((initialText?: string) => {
+      const md = originalAppend(initialText ?? '')
+      const origSetText = md.setText.bind(md)
+      md.setText = (text: string) => {
+        flushTimes.push(performance.now())
+        origSetText(text)
+      }
+      return md
+    }) as typeof h.app.transcript.appendAssistantMarkdown
+
+    h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'throttle-turn' })
+    const start = performance.now()
+    for (let i = 0; i < 27; i++) {
+      h.app.handleEvent({
+        kind: 'text.delta',
+        turnId: 'throttle-turn',
+        channel: 'assistant',
+        text: `chunk${i} `,
+      })
+      const target = start + (i + 1) * 5
+      await sleep(Math.max(0, target - performance.now()))
+    }
+
+    const loopMs = performance.now() - start
+    assert.ok(flushTimes.length >= 1, `expected coalescer flushes during ${Math.round(loopMs)}ms window`)
+    assert.ok(flushTimes[0]! - start >= 35, `first flush must not precede ~40ms window: ${flushTimes[0]! - start}ms`)
+    assert.ok(
+      flushTimes.length < loopMs / 20 && flushTimes.length <= Math.ceil(loopMs / 35),
+      `expected ~40ms cadence rather than 16ms loop for ${Math.round(loopMs)}ms window, got ${flushTimes.length} at ${flushTimes.map((t) => Math.round(t - start)).join(',')}`,
+    )
+
+    h.app.tui.renderNow()
+    const fullExpected = Array.from({ length: 27 }, (_, i) => `chunk${i}`).join(' ')
+    const normalizeWs = (value: string) => value.replace(/\s+/g, ' ').trim()
+    assert.ok(
+      normalizeWs(transcriptPlain(h.app, 200)).includes(fullExpected),
+      'all 27 streamed chunks land in exact order after flush',
+    )
+
+    const flushesBeforeTail = flushTimes.length
+    h.app.handleEvent({ kind: 'text.delta', turnId: 'throttle-turn', channel: 'assistant', text: 'SYNCHRONOUS_TAIL_TOKEN' })
+    assert.ok(!transcriptPlain(h.app, 200).includes('SYNCHRONOUS_TAIL_TOKEN'), 'fresh delta stays buffered before renderNow')
+    h.app.tui.renderNow()
+    assert.ok(transcriptPlain(h.app, 200).includes('SYNCHRONOUS_TAIL_TOKEN'), 'renderNow() synchronously flushes pending delta via onBeforeRender')
+    assert.equal(flushTimes.length, flushesBeforeTail + 1, 'renderNow barrier flushes pending stream exactly once')
+
+    h.app.handleEvent({ kind: 'turn.finished', turnId: 'throttle-turn', reason: 'completed' })
+  } finally {
+    await h.close()
+  }
+})
+
+test('AltScreen over-screen scrollBy(-10) pins bottom dock and background stream does not steal scrollTop; indicator shows', async () => {
+  const h = await createHarness({
+    cols: 100,
+    rows: 24,
+    initialSession: {
+      sessionId: 'scroll-pin-session',
+      status: baseStatus(process.cwd()),
+      history: { totalTurns: 25, omittedTurns: 0, turns: makeHistoryTurns(25) },
+    },
+  })
+  try {
+    h.app.tui.renderNow()
+    await h.flush()
+    const maxTop = h.app.scrollView.scrollTop
+    assert.ok(maxTop > 20, `fixture must exceed one screen, scrollTop=${maxTop}`)
+    h.app.scrollView.scrollBy(-10)
+    h.app.tui.renderNow()
+    const readingTop = h.app.scrollView.scrollTop
+    assert.equal(readingTop, maxTop - 10)
+    assert.equal(h.app.scrollView.isFollowingEnd, false)
+    assert.equal(countOccurrences(h.ansiAll(), '\x1b[2J'), 0)
+
+    h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'scroll-stream-turn' })
+    for (let i = 0; i < 5; i++) {
+      h.app.handleEvent({ kind: 'text.delta', turnId: 'scroll-stream-turn', channel: 'assistant', text: `后台流式续写 ${i} ` })
+      await sleep(45)
+      h.app.tui.renderNow()
+      await h.flush()
+    }
+    assert.equal(h.app.scrollView.scrollTop, readingTop, 'background stream must not pull scrolled-up viewport back to bottom')
+
+    const screenText = screenPlainFromTui(h.app).join('\n')
+    assert.ok(screenText.includes('回到最新'), `scroll-to-end indicator visible while scrolled away:\n${screenText}`)
+    const statusLast = (stripTerminalSequences(h.app.statusBar.render(100).at(-1) ?? '')).trimEnd()
+    assert.equal((screenPlainFromTui(h.app).at(-1) ?? '').trimEnd(), statusLast, 'status bar bottom row still pinned while scrolled')
+    assertNoClear(h, 'scrolled-up background streaming')
+
+    h.app.scrollView.scrollToEnd()
+    h.app.tui.renderNow()
+    assert.ok(!screenPlainFromTui(h.app).join('\n').includes('回到最新'), 'indicator disappears once back at bottom')
+    h.app.handleEvent({ kind: 'turn.finished', turnId: 'scroll-stream-turn', reason: 'completed' })
+  } finally {
+    await h.close()
+  }
+})
+
+test('AltScreen main <-> Sidebar / ProcessInspector shared handoff has zero 1049h/1049l/2J and dispose() exits cleanly without dumping', async () => {
+  const h = await createHarness({ cols: 100, rows: 24 })
+  try {
+    h.app.transcript.appendStaticLines(['DISPOSE_NO_DUMP_UNIQUE_MARKER'])
+    h.app.tui.renderNow()
+    await h.flush()
+    h.clearRuntimeAnsi()
+
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'sidebar opened')
+    await sleep(25)
+    h.mt.emitInput('\x1b[1;2D')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'sidebar closed')
+    await sleep(25)
+
+    h.mt.emitInput('\x14')
+    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector opened')
+    await sleep(25)
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed')
+    await sleep(25)
+    h.app.tui.renderNow()
+    await h.flush()
+
+    const roundTrip = h.ansiAll()
+    assert.equal(countOccurrences(roundTrip, '\x1b[?1049l'), 0, 'subscreen round trip must never emit 1049l')
+    assert.equal(countOccurrences(roundTrip, '\x1b[?1049h'), 0, 'subscreen round trip must never emit 1049h')
+    assert.equal(countOccurrences(roundTrip, '\x1b[2J'), 0, 'subscreen round trip must never emit 2J')
+    assert.equal(countOccurrences(roundTrip, '\x1b[3J'), 0, 'subscreen round trip must never emit 3J')
+    assert.equal(countOccurrences(roundTrip, '\x1b[?2026h'), countOccurrences(roundTrip, '\x1b[?2026l'))
+    assert.equal(h.app.tui.getScreenLines().length, 24)
+    assert.ok(screenPlainFromTui(h.app).join('\n').includes('DISPOSE_NO_DUMP_UNIQUE_MARKER'))
+
+    await h.flush()
+    h.clearRuntimeAnsi()
+    await h.app.dispose()
+    const exitOut = h.ansiAll()
+    assert.ok(exitOut.includes('\x1b[?1049l'), 'dispose emits 1049l to leave AltScreen')
+    assert.ok(exitOut.includes('\x1b[?25h'), 'dispose restores cursor visibility')
+    assert.ok(!exitOut.includes('DISPOSE_NO_DUMP_UNIQUE_MARKER'), 'preserveScreen dispose never dumps transcript to main screen')
+    assert.equal(h.mt.stopped, true)
   } finally {
     await h.close()
   }

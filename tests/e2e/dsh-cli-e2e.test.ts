@@ -7,7 +7,7 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { fileURLToPath } from 'node:url'
-import type { ProgramStatus, Terminal } from '@earendil-works/pi-tui'
+import { stripTerminalSequences, type ProgramStatus, type Terminal } from '@earendil-works/pi-tui'
 import { loadUserPrefs, saveUserPrefs } from '../../dist/cli/args.js'
 import { runCli, type RunCliResult } from '../../dist/index.js'
 
@@ -116,6 +116,11 @@ class E2eMemoryTerminal implements Terminal {
   resetClearCounters(): void {
     this.clear2J = 0
     this.clear3J = 0
+  }
+
+  resetRuntimeTracking(): void {
+    this.chunks.length = 0
+    this.resetClearCounters()
   }
 
   getAllOutput(): string {
@@ -585,6 +590,13 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     assert.match(run1.app.status.routeSource, /cli custom \(p1\)/)
     assert.equal(loadUserPrefs(configDir).model, 'saved-pref-m')
 
+    // AltScreen startup enters 1049h once and establishes the initial viewport with 2J; runtime must never clear.
+    run1.app.tui.renderNow()
+    await new Promise((r) => setTimeout(r, 30))
+    assert.ok(term1.getAllOutput().includes('\x1b[?1049h'), 'main TUI enters AltScreen on startup')
+    assert.equal(term1.clear2J, 0, 'AltScreen startup paints full rows without ED2 clear2J')
+    term1.resetRuntimeTracking()
+
     // 1a. Custom route turn -> verify env auth (not shadow) & reasoningEffort=high
     await run1.app.submitPrompt('E2E_CUSTOM_TURN hello')
     await waitUntil(() => !run1.app!.isRunning, 15_000, 'E2E_CUSTOM_TURN idle')
@@ -660,15 +672,25 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     await run1.app.submitPrompt('E2E_NEW_SESSION_MSG check')
     await waitUntil(() => !run1.app!.isRunning, 10_000, 'new session turn')
 
+    term1.resetRuntimeTracking()
     await run1.app.submitPrompt('/clear')
     await waitUntil(() => run1.app!.sessionId !== newSessionId, 10_000, '/clear session switch')
     const clearSessionId = run1.app.sessionId
     assert.notEqual(clearSessionId, newSessionId)
     await run1.app.submitPrompt('E2E_CLEAR_SESSION_MSG check')
     await waitUntil(() => !run1.app!.isRunning, 10_000, 'clear session turn')
+    await new Promise((r) => setTimeout(r, 60))
+    assert.equal(term1.clear2J, 0, 'runtime /clear and follow-up turn never trigger 2J in AltScreen')
+    assert.equal(term1.clear3J, 0)
 
+    run1.app.tui.renderNow()
+    term1.resetRuntimeTracking()
     await run1.close()
     activeRun = null
+    const term1ExitOut = term1.getAllOutput()
+    assert.ok(term1ExitOut.includes('\x1b[?1049l'), 'normal close exits AltScreen with 1049l')
+    assert.ok(term1ExitOut.includes('\x1b[?1000l') || term1ExitOut.includes('\x1b[?1006l'), 'normal close disables mouse tracking')
+    assert.equal(term1ExitOut.includes('E2E_CLEAR_SESSION_MSG'), false, 'preserveScreen exit never dumps conversation back to main screen')
 
     // -----------------------------------------------------------------------
     // 6. Resume with -r <origSessionId> across provider p2 + model m2 + effort low + danger-full-access
@@ -717,10 +739,19 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     assert.equal(runResume.app.status.model, 'm2')
     assert.equal(runResume.app.status.effort, 'low')
     assert.equal(runResume.app.status.permission, 'danger-full-access')
-    await waitUntil(() => termResume.getAllOutput().includes('E2E_CUSTOM_TURN'), 5_000, 'resumed transcript replay')
-
+    assert.ok(termResume.getAllOutput().includes('\x1b[?1049h'), 'resume run also starts in AltScreen')
+    await waitUntil(
+      () =>
+        runResume.app!.transcript
+          .render(240)
+          .some((line) => stripTerminalSequences(line).includes('E2E_CUSTOM_TURN')),
+      5_000,
+      'resumed transcript replay',
+    )
+    termResume.resetClearCounters()
     await runResume.app.submitPrompt('E2E_RESUME_CROSS check')
     await waitUntil(() => !runResume.app!.isRunning, 10_000, 'resume cross turn')
+    assert.equal(termResume.clear2J, 0, 'resumed AltScreen runtime turn never emits 2J')
     const crossReq = mock.requests.find((r) => r.marker === 'E2E_RESUME_CROSS')
     assert.ok(crossReq)
     assert.equal(crossReq.model, 'm2')
@@ -728,6 +759,7 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     assert.equal(crossReq.authHeader, `Bearer ${ACTUAL_P2}`)
     await runResume.close()
     activeRun = null
+    assert.ok(termResume.getAllOutput().includes('\x1b[?1049l'), 'resume run close exits AltScreen')
 
     // -----------------------------------------------------------------------
     // 1b & 1c. Normal mode (no override -> uses isolated .credentials.yaml + agentDefaultModel),
@@ -820,14 +852,23 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     const crashLogPath = runMcpOnly.backend.logPath
 
     process.kill(runMcpOnly.backend.pid, 'SIGKILL')
-    await waitUntil(() => termMcpOnly.getAllOutput().includes(crashLogPath), 10_000, 'crash log notice rendered')
+    await waitUntil(
+      () =>
+        runMcpOnly.app!.transcript
+          .render(240)
+          .some((line) => stripTerminalSequences(line).includes(crashLogPath)),
+      10_000,
+      'crash log notice appended to transcript',
+    )
 
     // Double Ctrl+C exits cleanly and triggers -pgid teardown
+    termMcpOnly.resetRuntimeTracking()
     termMcpOnly.emitInput('\x03')
     await new Promise((r) => setTimeout(r, 80))
     termMcpOnly.emitInput('\x03')
     await runMcpOnly.done
     activeRun = null
+    assert.ok(termMcpOnly.getAllOutput().includes('\x1b[?1049l'), 'crash exit also leaves AltScreen cleanly')
 
     assert.equal(isPidAlive(stubbornPid), false, 'stubborn MCP grandchild must be reaped via -pgid')
     assert.equal(fs.existsSync(crashRunDir), false, 'temp runDir must be removed after crash exit')

@@ -1,8 +1,10 @@
 import {
+  Container,
   isKeyRelease,
   matchesKey,
   ProcessTerminal,
-  TuiMainScreen,
+  ScrollView,
+  VStack,
   visibleWidth,
   type Markdown,
   type OverlayBounds,
@@ -24,12 +26,14 @@ import {
   type SkillCatalogEntry,
   type StatusSnapshot,
 } from '../protocol/types.js'
+import { DshAltScreenTui } from './alt-screen-tui.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
 import {
   classifyQuoteCapture,
   extractHistorySnippets,
   readSystemClipboard,
+  writeSystemClipboard,
 } from './clipboard.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
@@ -44,11 +48,12 @@ import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './
 import { isSidebarOpenKey, SidebarController, type SidebarTab } from './sidebar.js'
 import {
   computeMutableBandBudget,
+  renderScrollToEndIndicator,
   TranscriptContainer,
-  ViewportSpacer,
   WindowedToolBox,
   type MutableBandBudget,
 } from './renderers.js'
+import { StreamCoalescer } from './stream-coalescer.js'
 import { McpStatusView, StatusBar, StatusDetailView } from './status-bar.js'
 import {
   ApprovalCard,
@@ -81,6 +86,7 @@ export interface DshTuiAppOptions {
   homeDir?: string
   presetFiles?: string[]
   readClipboard?: () => string
+  writeClipboard?: (text: string) => boolean
 }
 
 interface FollowUpItem {
@@ -111,9 +117,11 @@ function formatToolSummary(tool: HistoryToolEntry): string {
 }
 
 export class DshTuiApp {
-  readonly tui: TuiMainScreen
+  readonly tui: DshAltScreenTui
   readonly editor: DshEditor
   readonly transcript: TranscriptContainer
+  readonly scrollView: ScrollView
+  readonly bottomDock: Container
   readonly toolBox: WindowedToolBox
   readonly statusBar: StatusBar
   readonly quoteStore: QuoteStore = new QuoteStore()
@@ -123,7 +131,8 @@ export class DshTuiApp {
   private readonly options: DshTuiAppOptions
   private readonly processStore = new TurnProcessStore()
   private readonly cardSlot: InlineCardSlot
-  private readonly spacer: ViewportSpacer
+  private readonly layoutRoot: VStack
+  private readonly streamCoalescer: StreamCoalescer
   private readonly autocompleteProvider: DshAutocompleteProvider
 
   private currentSessionId: string
@@ -185,8 +194,31 @@ export class DshTuiApp {
     this.mcpServers = initResult.mcpServers.map((s) => ({ ...s }))
 
     const terminal = options.terminal ?? new ProcessTerminal()
-    this.tui = new TuiMainScreen(terminal)
+    this.tui = new DshAltScreenTui(terminal, undefined, undefined, {
+      mouse: true,
+      wheelScrollLines: 'auto',
+      copyOnSelect: true,
+      scrollToEndIndicator: renderScrollToEndIndicator,
+      onBeforeRender: () => this.streamCoalescer.flushNow(),
+      copySelection: async (text) => {
+        let nativeOk = false
+        try {
+          nativeOk = (this.options.writeClipboard ?? writeSystemClipboard)(text)
+        } catch {
+          nativeOk = false
+        }
+        if (!nativeOk) {
+          terminal.write(`\x1b]52;c;${Buffer.from(text).toString('base64')}\x07`)
+        }
+        return true
+      },
+    })
     this.transcript = new TranscriptContainer()
+    this.streamCoalescer = new StreamCoalescer((chunk) => {
+      if (this.disposed) return
+      this.applyAssistantDeltaText(chunk)
+      this.scheduleRender()
+    }, 40)
     this.toolBox = new WindowedToolBox()
     this.statusBar = new StatusBar(this.currentStatus)
     this.lastBudget = computeMutableBandBudget(terminal.rows, {})
@@ -224,20 +256,17 @@ export class DshTuiApp {
     this.editor.onBeforeRender = () => {
       this.syncBudgetBeforeRender()
     }
-    this.spacer = new ViewportSpacer(
-      () => this.tui.terminal.rows,
-      (width) => this.transcript.render(width).length,
-      (width) => {
-        this.syncBudgetBeforeRender()
-        return (
-          this.toolBox.render(width).length +
-          this.cardSlot.render(width).length +
-          this.editor.render(width).length +
-          this.statusBar.render(width).length
-        )
-      },
-    )
-    this.mountRootChildren()
+    this.bottomDock = new Container()
+    this.bottomDock.addChild(this.toolBox)
+    this.bottomDock.addChild(this.cardSlot)
+    this.bottomDock.addChild(this.editor)
+    this.bottomDock.addChild(this.statusBar)
+    this.scrollView = new ScrollView(this.transcript, { follow: 'end', primary: true, scrollbar: 'auto' })
+    this.layoutRoot = new VStack([
+      { component: this.scrollView, grow: 1, shrink: 1, minSize: 1 },
+      { component: this.bottomDock, grow: 0, shrink: 0 },
+    ])
+    this.tui.setLayoutRoot(this.layoutRoot)
 
     this.editor.onSubmit = (text) => {
       void this.handleSubmittedInput(text)
@@ -253,15 +282,6 @@ export class DshTuiApp {
 
     this.tui.setFocus(this.editor)
     this.applyBudget()
-  }
-
-  private mountRootChildren(): void {
-    this.tui.addChild(this.transcript)
-    this.tui.addChild(this.spacer)
-    this.tui.addChild(this.toolBox)
-    this.tui.addChild(this.cardSlot)
-    this.tui.addChild(this.editor)
-    this.tui.addChild(this.statusBar)
   }
 
   get sessionId(): string {
@@ -328,7 +348,7 @@ export class DshTuiApp {
     if (this.started) return
     this.started = true
     this.applyBudget()
-    this.tui.start()
+    this.startInitialAltScreenFrame()
     this.tui.setFocus(this.editor)
     this.spinnerTimer = setInterval(() => {
       if (!this.runningState || this.splitActive || this.inspectorActive) return
@@ -340,25 +360,50 @@ export class DshTuiApp {
     this.tui.requestRender()
   }
 
+  private startInitialAltScreenFrame(): void {
+    const terminal = this.tui.terminal
+    const hadOwnWrite = Object.prototype.hasOwnProperty.call(terminal, 'write')
+    const ownDescriptor = hadOwnWrite ? Object.getOwnPropertyDescriptor(terminal, 'write') : undefined
+    const writeThrough = terminal.write.bind(terminal)
+    terminal.write = (data: string) => {
+      const filtered = data.replaceAll('\x1b[2J', '')
+      if (filtered.length > 0) writeThrough(filtered)
+    }
+    try {
+      this.tui.start()
+      this.tui.renderNow()
+    } finally {
+      if (hadOwnWrite && ownDescriptor) {
+        Object.defineProperty(terminal, 'write', ownDescriptor)
+      } else {
+        Reflect.deleteProperty(terminal, 'write')
+      }
+    }
+  }
+
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
     if (this.hintTimer) clearTimeout(this.hintTimer)
     if (this.spinnerTimer) clearInterval(this.spinnerTimer)
+    this.streamCoalescer.dispose()
     this.unsubscribeInput()
     this.unsubscribeEvent()
     this.unsubscribeDisconnect()
     this.activeOverlay?.close()
-    if (this.inspectorActive) {
-      this.inspector?.dispose()
-      this.inspector = null
-      this.inspectorActive = false
-    } else if (this.sidebar) {
-      this.sidebar.dispose()
-      this.sidebar = null
-      this.splitActive = false
+    const hadSubscreen = this.splitActive || this.inspectorActive || this.sidebar !== null || this.inspector !== null
+    const inspector = this.inspector
+    const sidebar = this.sidebar
+    this.inspector = null
+    this.sidebar = null
+    this.inspectorActive = false
+    this.splitActive = false
+    inspector?.dispose()
+    sidebar?.dispose()
+    if (hadSubscreen) {
+      this.tui.forceExitAltScreen()
     } else {
-      this.tui.stop()
+      this.tui.stop({ preserveScreen: true })
     }
     this.deferredMainOps.length = 0
   }
@@ -403,6 +448,7 @@ export class DshTuiApp {
           this.flushPendingProcessBlocks(blocks)
           this.toolBox.thinkingDelta(event.text)
           this.syncProcessDetailsHint()
+          this.scheduleRender()
         } else {
           this.assistantTurnText += event.text
           if (!this.activeHistoryAssistant) {
@@ -412,11 +458,10 @@ export class DshTuiApp {
           }
           this.activeHistoryAssistant.text = this.assistantTurnText
           const blocks = this.processStore.appendAssistantDelta(event.text)
-          this.flushPendingProcessBlocks(blocks)
+          if (blocks.length > 0) this.flushPendingProcessBlocks(blocks)
           this.toolBox.assistantDelta(event.text)
           this.dispatchMainOp({ kind: 'assistant-delta', text: event.text })
         }
-        this.scheduleRender()
         break
       }
 
@@ -753,8 +798,14 @@ export class DshTuiApp {
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.editor.closeAutocomplete()
 
-    const clip = this.readClipboard()
-    const capture = classifyQuoteCapture(clip, this.sessionHistory, this.lastQuotedClipboard)
+    const selectedText = this.tui.readActiveSelectionText()?.trim() ?? ''
+    let capture: { quoteText: string; source: 'session' | 'clipboard' | 'snippet' | 'empty'; reusedLastClipboard: boolean }
+    if (selectedText) {
+      capture = { quoteText: selectedText, source: 'session', reusedLastClipboard: false }
+      this.tui.resetTextSelection()
+    } else {
+      capture = classifyQuoteCapture(this.readClipboard(), this.sessionHistory, this.lastQuotedClipboard)
+    }
     if (!this.quoteModeActive) {
       this.savedDraftBeforeQuote = this.editor.getText()
       this.editor.setText('')
@@ -827,11 +878,13 @@ export class DshTuiApp {
     }
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.editor.closeAutocomplete()
+    this.flushPendingAssistantStream()
     this.freezeActiveAssistantForOverlay()
     const targetTab: SidebarTab =
       tab ?? (this.quoteStore.size > 0 ? 'quotes' : this.lastSidebarTab)
     const sidebar = new SidebarController(this.tui.terminal, this.quoteStore, {
       initialTab: targetTab,
+      manageAltScreen: false,
       history: this.sessionHistory.map((m) => ({ ...m })),
       getTurns: () => this.processStore.turns,
       isRunning: () => this.runningState,
@@ -863,7 +916,7 @@ export class DshTuiApp {
     })
     this.sidebar = sidebar
     this.splitActive = true
-    this.tui.stop({ preserveScreen: true })
+    this.tui.suspendForSubscreen()
     sidebar.open(targetTab)
   }
 
@@ -880,10 +933,12 @@ export class DshTuiApp {
     }
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.editor.closeAutocomplete()
+    this.flushPendingAssistantStream()
     this.freezeActiveAssistantForOverlay()
     this.inspectorActive = true
-    this.tui.stop({ preserveScreen: true })
+    this.tui.suspendForSubscreen()
     const inspector = new ProcessInspectorController(this.tui.terminal, {
+      manageAltScreen: false,
       getTurns: () => this.processStore.turns,
       isRunning: () => this.runningState,
       onCancelTurn: () => {
@@ -902,7 +957,6 @@ export class DshTuiApp {
     this.splitActive = false
     this.syncQuoteBadge()
     this.replayDeferredMainOps()
-    this.tui.start()
     this.applyBudget()
     this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
     if (showStashHint) {
@@ -911,17 +965,16 @@ export class DshTuiApp {
     } else {
       this.statusBar.setHint(null)
     }
-    this.tui.renderNow()
+    this.tui.resumeFromSubscreen()
   }
 
   private resumeFromProcessInspector(): void {
     this.inspector = null
     this.inspectorActive = false
     this.replayDeferredMainOps()
-    this.tui.start()
     this.applyBudget()
     this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
-    this.tui.renderNow()
+    this.tui.resumeFromSubscreen()
   }
 
   private syncQuoteBadge(): void {
@@ -1187,6 +1240,7 @@ export class DshTuiApp {
       case 'compact':
         try {
           const res = await this.engine.compactSession({ sessionId: this.currentSessionId })
+          this.flushPendingAssistantStream()
           this.transcript.appendNotice(res.compacted ? '上下文已压缩' : '当前无需压缩上下文')
           this.scheduleRender()
         } catch (err) {
@@ -1195,6 +1249,7 @@ export class DshTuiApp {
         return
       case 'status':
       case 'context':
+        this.flushPendingAssistantStream()
         this.transcript.appendView(new StatusDetailView(this.currentStatus, this.initResult))
         this.scheduleRender()
         return
@@ -1205,6 +1260,7 @@ export class DshTuiApp {
             ? await this.engine.getMcpStatus({ restart: restartMatch[1] })
             : await this.engine.getMcpStatus()
           this.mcpServers = res.servers
+          this.flushPendingAssistantStream()
           this.transcript.appendView(new McpStatusView(this.mcpServers))
           this.scheduleRender()
         } catch (err) {
@@ -1334,6 +1390,7 @@ export class DshTuiApp {
   }
 
   async switchAgentMode(targetMode: string): Promise<void> {
+    this.flushPendingAssistantStream()
     if (this.runningState || this.cancellingState) {
       this.transcript.appendNotice('运行中不可切换模式，请先等待当前轮结束或取消')
       this.scheduleRender()
@@ -1386,6 +1443,7 @@ export class DshTuiApp {
       this.statusBar.setHint(null)
       this.statusBar.setStatus(this.currentStatus)
       this.tui.setFocus(this.editor)
+      this.flushPendingAssistantStream()
       this.transcript.appendDivider(`切换模式: ${match.name} (${match.id}) · 已创建新会话 ${res.sessionId}`)
       this.applyBudget()
       this.scheduleRender()
@@ -1395,6 +1453,7 @@ export class DshTuiApp {
   }
 
   async togglePlanMode(): Promise<void> {
+    this.flushPendingAssistantStream()
     const currentMode = this.currentStatus.mode ?? 'standard'
     const modeInfo = this.resolveModes().find((m) => m.id === currentMode)
     if (modeInfo && !modeInfo.supportsPlan) {
@@ -1421,6 +1480,7 @@ export class DshTuiApp {
   }
 
   private async createFreshSession(clearScreen: boolean): Promise<void> {
+    this.flushPendingAssistantStream()
     if (this.runningState || this.cancellingState) {
       this.transcript.appendNotice('请先等待当前轮结束或取消后再新建会话')
       this.scheduleRender()
@@ -1462,8 +1522,7 @@ export class DshTuiApp {
       this.tui.setFocus(this.editor)
 
       if (clearScreen) {
-        this.tui.clear()
-        this.spacer.reset()
+        this.flushPendingAssistantStream()
         const freshBanner = new BannerHeader({
           version: this.options.version,
           status: this.currentStatus,
@@ -1472,8 +1531,10 @@ export class DshTuiApp {
           ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
         })
         this.transcript.resetWithBanner(freshBanner)
-        this.mountRootChildren()
+        this.scrollView.scrollToEnd()
+        this.tui.resetTextSelection()
       } else {
+        this.flushPendingAssistantStream()
         this.transcript.appendDivider(`新会话 ${res.sessionId}`)
       }
       this.applyBudget()
@@ -1484,6 +1545,7 @@ export class DshTuiApp {
   }
 
   private async resumeById(id: string): Promise<void> {
+    this.flushPendingAssistantStream()
     if (this.runningState) {
       this.transcript.appendNotice('运行中不可切换会话，请先取消当前轮')
       this.scheduleRender()
@@ -1505,6 +1567,7 @@ export class DshTuiApp {
       this.quoteStore.clearAll()
       this.sawProcessActivityInTurn = false
       this.statusBar.setStatus(this.currentStatus)
+      this.flushPendingAssistantStream()
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)
       this.applyBudget()
@@ -1515,6 +1578,7 @@ export class DshTuiApp {
   }
 
   private appendResumeHistory(history: SessionResumeResult['history']): void {
+    this.flushPendingAssistantStream()
     if (history.omittedTurns > 0) {
       this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
     }
@@ -1618,13 +1682,26 @@ export class DshTuiApp {
     this.activeAssistantSegmentText = ''
   }
 
+  private flushPendingAssistantStream(): void {
+    this.streamCoalescer.flushNow()
+  }
+
+  private applyAssistantDeltaText(text: string): void {
+    if (text.length === 0) return
+    this.activeAssistantSegmentText += text
+    if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
+    this.activeAssistantMd.setText(this.activeAssistantSegmentText)
+  }
+
   private finishAssistantSegment(): void {
+    this.flushPendingAssistantStream()
     this.dispatchMainOp({ kind: 'close-assistant' })
     this.assistantTurnText = ''
     this.activeHistoryAssistant = null
   }
 
   private flushPendingProcessBlocks(blocks?: readonly ProcessBlock[]): void {
+    this.flushPendingAssistantStream()
     if (blocks !== undefined) {
       this.dispatchProcessBlocks(blocks)
       return
@@ -1637,6 +1714,15 @@ export class DshTuiApp {
   }
 
   private dispatchMainOp(op: DeferredMainOp): void {
+    if (op.kind === 'assistant-delta') {
+      if (this.splitActive || this.inspectorActive) {
+        this.deferredMainOps.push(op)
+        return
+      }
+      this.streamCoalescer.push(op.text)
+      return
+    }
+    this.flushPendingAssistantStream()
     if (this.splitActive || this.inspectorActive) {
       this.deferredMainOps.push(op)
       return
@@ -1645,14 +1731,16 @@ export class DshTuiApp {
   }
 
   private applyMainOp(op: DeferredMainOp): void {
+    if (op.kind !== 'assistant-delta') {
+      this.activeAssistantMd = null
+      this.activeAssistantSegmentText = ''
+    }
     switch (op.kind) {
       case 'process':
         this.appendProcessBlock(op.block)
         break
       case 'assistant-delta':
-        this.activeAssistantSegmentText += op.text
-        if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
-        this.activeAssistantMd.setText(this.activeAssistantSegmentText)
+        this.applyAssistantDeltaText(op.text)
         break
       case 'close-assistant':
         this.activeAssistantMd = null

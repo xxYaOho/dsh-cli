@@ -105,6 +105,7 @@ interface AppHarness {
   mt: MemoryTerminal
   engine: MockEngine
   app: DshTuiApp
+  startupAnsi: string
   allAnsi: () => string
 }
 
@@ -114,6 +115,7 @@ async function createAppHarness(opts: {
   driver?: MockTurnDriver
   engineOptions?: ConstructorParameters<typeof MockEngine>[0]
   readClipboard?: () => string
+  writeClipboard?: (text: string) => boolean
 } = {}): Promise<AppHarness> {
   const cols = opts.cols ?? 120
   const rows = opts.rows ?? 30
@@ -130,15 +132,34 @@ async function createAppHarness(opts: {
     terminal: mt,
     presetFiles: ['src/index.ts', 'README.md'],
     ...(opts.readClipboard ? { readClipboard: opts.readClipboard } : { readClipboard: () => '' }),
+    writeClipboard: opts.writeClipboard ?? (() => true),
   })
   app.start()
-  await sleep(10)
+  app.tui.renderNow()
+  await sleep(20)
+  app.tui.renderNow()
+  const startupAnsi = mt.consumeWrites()
   return {
     mt,
     engine,
     app,
+    startupAnsi,
     allAnsi: () => mt.writes.join(''),
   }
+}
+
+function doubleClickScreenText(mt: MemoryTerminal, app: DshTuiApp, needle: string): void {
+  app.tui.renderNow()
+  const lines = app.tui.getScreenLines().map((line) => stripTerminalSequences(line))
+  const rowIndex = lines.findIndex((line) => line.includes(needle))
+  assert.ok(rowIndex >= 0, `expected "${needle}" visible on main AltScreen:\n${lines.join('\n')}`)
+  const col0 = (lines[rowIndex] ?? '').indexOf(needle)
+  const sgrCol = col0 + Math.floor(needle.length / 2) + 1
+  const sgrRow = rowIndex + 1
+  mt.emitInput(`\x1b[<0;${sgrCol};${sgrRow}M`)
+  mt.emitInput(`\x1b[<0;${sgrCol};${sgrRow}m`)
+  mt.emitInput(`\x1b[<0;${sgrCol};${sgrRow}M`)
+  mt.emitInput(`\x1b[<0;${sgrCol};${sgrRow}m`)
 }
 
 function makeHistoryTurns(n: number): HistoryTurn[] {
@@ -762,9 +783,10 @@ test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, saves to lis
     h.mt.emitInput('\x1b')
     assert.equal(h.app.isQuoteModeActive, false)
 
+    assert.equal(countOccurrences(h.startupAnsi, '\x1b[?1049h'), 1, 'main screen entered AltScreen once at startup')
     const ansi = h.allAnsi()
-    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'main screen never emits clear2J')
-    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'main screen never emits clear3J')
+    assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'main screen runtime never emits clear2J')
+    assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'main screen runtime never emits clear3J')
   } finally {
     await h.app.dispose()
   }
@@ -784,15 +806,20 @@ test('DshTuiApp: Shift+Right opens Sidebar, Shift+Left closes it, and action bar
     h.mt.emitInput('\r')
     assert.equal(h.app.quoteStore.size, 1)
 
-    // Shift+Right 打开 Sidebar
+    // Shift+Right 打开共享 AltScreen Sidebar：往返零 1049h/1049l/2J
+    h.app.tui.renderNow()
+    h.mt.consumeWrites()
     h.mt.emitInput('\x1b[1;2C')
     assert.equal(h.app.isSidebarOpen, true)
-    assert.ok(h.allAnsi().includes('\x1b[?1049h'))
 
     // Shift+Left 返回主屏，保留 quote
     h.mt.emitInput('\x1b[1;2D')
     assert.equal(h.app.isSidebarOpen, false)
-    assert.ok(h.allAnsi().includes(RESTORE_SEQ))
+    const handoffAnsi = h.allAnsi()
+    assert.equal(countOccurrences(handoffAnsi, '\x1b[?1049h'), 0, 'Sidebar open/close shares AltScreen without 1049h')
+    assert.equal(countOccurrences(handoffAnsi, '\x1b[?1049l'), 0, 'Sidebar open/close shares AltScreen without 1049l')
+    assert.equal(countOccurrences(handoffAnsi, '\x1b[2J'), 0, 'Sidebar open/close never emits 2J')
+    assert.equal(countOccurrences(handoffAnsi, '\x1b[?2026h'), countOccurrences(handoffAnsi, '\x1b[?2026l'))
     assert.equal(h.app.quoteStore.size, 1)
 
     // 再次 Shift+Right 打开，且主屏输入框已有草稿时，确认发送会一并拼在 --- 后并清空主屏输入框
@@ -813,6 +840,8 @@ test('DshTuiApp: Shift+Right opens Sidebar, Shift+Left closes it, and action bar
     const ansi = h.allAnsi()
     assert.equal(countOccurrences(ansi, '\x1b[2J'), 0)
     assert.equal(countOccurrences(ansi, '\x1b[3J'), 0)
+    assert.equal(countOccurrences(ansi, '\x1b[?1049h'), 0, 'second Sidebar round trip also stays in shared AltScreen')
+    assert.equal(countOccurrences(ansi, '\x1b[?1049l'), 0, 'second Sidebar round trip never leaves AltScreen')
   } finally {
     await h.app.dispose()
   }
@@ -883,16 +912,90 @@ test('DshTuiApp: slash command does not consume quotes; /new /clear /mode /resum
   }
 })
 
-test('DshTuiApp: dispose during active sidebar restores mouse, alternate screen and cursor', async () => {
+test('DshTuiApp: dispose during active sidebar emits 1049l and restores mouse and cursor cleanly', async () => {
   const h = await createAppHarness()
   try {
     h.mt.emitInput('\x1b[1;2C')
     assert.equal(h.app.isSidebarOpen, true)
+    const openAnsi = h.allAnsi()
+    assert.equal(countOccurrences(openAnsi, '\x1b[?1049h'), 0, 'opening shared sidebar emits no 1049h')
+    assert.equal(countOccurrences(openAnsi, '\x1b[2J'), 0, 'opening shared sidebar emits no 2J')
+    assert.equal(countOccurrences(openAnsi, '\x1b[?1049l'), 0, 'opening shared sidebar emits no 1049l')
+
+    h.mt.consumeWrites()
     await h.app.dispose()
-    const ansi = h.allAnsi()
-    assert.ok(ansi.includes(RESTORE_SEQ))
+    const exitAnsi = h.allAnsi()
+    assert.ok(exitAnsi.includes('\x1b[?1049l'), 'dispose during sidebar emits 1049l to leave AltScreen')
+    assert.ok(exitAnsi.includes('\x1b[?1000l') && exitAnsi.includes('\x1b[?1006l'), 'mouse tracking disabled')
+    assert.ok(exitAnsi.includes('\x1b[?25h'), 'cursor restored')
     assert.equal(h.app.isSidebarOpen, false)
+    assert.equal(h.mt.stopped, true)
   } finally {
     await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: main-screen selection Ctrl+L beats clipboard, clears selection, and copySelection uses native or OSC 52 fallback', async () => {
+  const copiedNative: string[] = []
+  let clipboardReads = 0
+  const nativeH = await createAppHarness({
+    driver: async (ctx) => {
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: 'lead MainQuoteSelect42 tail' })
+    },
+    readClipboard: () => {
+      clipboardReads += 1
+      return 'CLIPBOARD_SHOULD_NOT_WIN'
+    },
+    writeClipboard: (text) => {
+      copiedNative.push(text)
+      return true
+    },
+  })
+  try {
+    await nativeH.app.submitPrompt('生成可划选文本')
+    await waitFor(() => !nativeH.app.isRunning && nativeH.engine.sentTurns.length === 1, 2000, 'selection turn finished')
+    assert.equal(countOccurrences(nativeH.startupAnsi, '\x1b[?1049h'), 1)
+
+    doubleClickScreenText(nativeH.mt, nativeH.app, 'MainQuoteSelect42')
+    assert.equal(nativeH.app.tui.readActiveSelectionText(), 'MainQuoteSelect42')
+    nativeH.mt.consumeWrites()
+    const nativeCopied = await nativeH.app.tui.copyActiveSelectionToClipboard()
+    await sleep(10)
+    assert.equal(nativeCopied, true)
+    assert.ok(copiedNative.includes('MainQuoteSelect42'), 'native clipboard writer received selection')
+    assert.equal(countOccurrences(nativeH.mt.consumeWrites(), '\x1b]52;c;'), 0, 'native clipboard success sends no OSC 52')
+
+    nativeH.mt.emitInput('\x0c')
+    assert.equal(nativeH.app.isQuoteModeActive, true)
+    assert.equal(nativeH.app.editor.getQuoteMode()?.quoteText, 'MainQuoteSelect42')
+    assert.equal(nativeH.app.editor.getQuoteMode()?.source, 'session')
+    assert.equal(nativeH.app.tui.readActiveSelectionText(), null, 'active main-screen selection cleared on Ctrl+L')
+    assert.equal(clipboardReads, 0, 'readClipboard skipped when active selection exists')
+    await nativeH.app.dispose()
+  } finally {
+    await nativeH.app.dispose()
+  }
+
+  const osc52H = await createAppHarness({
+    driver: async (ctx) => {
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: 'lead FallbackWord77 tail' })
+    },
+    writeClipboard: () => false,
+  })
+  try {
+    await osc52H.app.submitPrompt('生成回退划选文本')
+    await waitFor(() => !osc52H.app.isRunning && osc52H.engine.sentTurns.length === 1, 2000, 'fallback turn finished')
+    doubleClickScreenText(osc52H.mt, osc52H.app, 'FallbackWord77')
+    osc52H.mt.consumeWrites()
+    const copied = await osc52H.app.tui.copyActiveSelectionToClipboard()
+    await sleep(10)
+    const ansi = osc52H.mt.consumeWrites()
+    assert.equal(copied, true)
+    assert.ok(
+      ansi.includes(`\x1b]52;c;${Buffer.from('FallbackWord77').toString('base64')}\x07`),
+      `expected base64 OSC 52 sequence in output: ${JSON.stringify(ansi)}`,
+    )
+  } finally {
+    await osc52H.app.dispose()
   }
 })
