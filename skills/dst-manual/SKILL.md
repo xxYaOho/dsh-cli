@@ -14,7 +14,7 @@ whenToUse: 当用户提及 dsh-cli、dst、设置/配置模型或提供商、Dee
 
 `dsh-cli`（命令 `dst`）是面向 DeepSeek Harness（`dsh`）的轻量终端客户端，采用前后端分离架构：
 
-- **前台进程（TUI）**：基于 `@earendil-works/pi-tui` 的 Inline Normal Buffer 界面，不破坏终端原生滚动与框选复制。
+- **前台进程（TUI）**：主对话屏基于 `@earendil-works/pi-tui` 的 `TuiAltScreen` 独立滚动区与物理固定底栏，支持鼠标滚轮滚动、主屏划词复制与 `Ctrl+L` 引用评论，退出时保持原 shell 画面干净；`dst setting` 与首次启动引导保持轻量 Inline 模式。
 - **后台进程（Bridge + DSH）**：由 `dst` 在独立 POSIX 进程组中启动 `dsh`，经 `0600` 权限 Unix Domain Socket（NDJSON）通信；退出或崩溃时按 `-pgid` 统一回收 `dsh` 及项目 MCP 孙进程。
 - **配置隔离原则**：`dst` 只管理自己的配置目录与私有 profile，不改写用户全局 `dsh` 配置。
 

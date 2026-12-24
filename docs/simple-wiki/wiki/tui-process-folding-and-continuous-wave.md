@@ -12,7 +12,7 @@ context: 2
 
 # Codex 风格过程折叠、历史保真与连续相位浪花架构
 
-在严格守护 `@earendil-works/pi-tui` Inline Normal Buffer 零清屏红线（`clear2J=0, clear3J=0`）的前提下，`dsh-cli` 采用「主屏 1 行阶段汇总 + `Ctrl+T` Alternate Screen 过程详单 + 连续相位拍岸浪花 + 2 行自适应底栏」解决长对话过程刷屏与阅读噪音问题，与 [Inline TUI 交互边界与 Alternate Screen 双态协同](inline-tui-alternate-screen-coexistence.md) 保持一致的双态协同架构。
+在严格守护 `@earendil-works/pi-tui` 零清屏红线（`clear2J=0, clear3J=0`）的前提下，`dsh-cli` 采用「主屏 1 行阶段汇总 + `Ctrl+T` 共享 Alternate Screen 过程详单 + 连续相位拍岸浪花 + 2 行自适应底栏」解决长对话过程刷屏与阅读噪音问题，与 [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) 保持一致的协同架构（2026-12-24 起主屏已由 Inline Normal Buffer 升级为 `TuiAltScreen` 独立滚动区）。
 
 **来源：[Codex 对齐的 Inline 过程折叠、历史保真与连续相位拍岸浪花设计记录](../raw/2026-12-23-tui-codex-fold-and-wave-motion.md)**
 

@@ -348,7 +348,7 @@ export class DshTuiApp {
     if (this.started) return
     this.started = true
     this.applyBudget()
-    this.startInitialAltScreenFrame()
+    this.tui.startWithoutClear()
     this.tui.setFocus(this.editor)
     this.spinnerTimer = setInterval(() => {
       if (!this.runningState || this.splitActive || this.inspectorActive) return
@@ -358,27 +358,6 @@ export class DshTuiApp {
     }, 80)
     this.spinnerTimer.unref()
     this.tui.requestRender()
-  }
-
-  private startInitialAltScreenFrame(): void {
-    const terminal = this.tui.terminal
-    const hadOwnWrite = Object.prototype.hasOwnProperty.call(terminal, 'write')
-    const ownDescriptor = hadOwnWrite ? Object.getOwnPropertyDescriptor(terminal, 'write') : undefined
-    const writeThrough = terminal.write.bind(terminal)
-    terminal.write = (data: string) => {
-      const filtered = data.replaceAll('\x1b[2J', '')
-      if (filtered.length > 0) writeThrough(filtered)
-    }
-    try {
-      this.tui.start()
-      this.tui.renderNow()
-    } finally {
-      if (hadOwnWrite && ownDescriptor) {
-        Object.defineProperty(terminal, 'write', ownDescriptor)
-      } else {
-        Reflect.deleteProperty(terminal, 'write')
-      }
-    }
   }
 
   async dispose(): Promise<void> {

@@ -26,8 +26,12 @@ function stripSuspendHandoff(data: string): string {
   return data.replaceAll(EXIT_ALT_SCREEN, '').replaceAll(ENTER_ALT_SCREEN, '')
 }
 
+function stripClearScreen(data: string): string {
+  return data.replaceAll(CLEAR_SCREEN, '')
+}
+
 function stripResumeHandoff(data: string): string {
-  return stripSuspendHandoff(data).replaceAll(CLEAR_SCREEN, '')
+  return stripClearScreen(stripSuspendHandoff(data))
 }
 
 export class DshAltScreenTui extends TuiAltScreen {
@@ -55,6 +59,13 @@ export class DshAltScreenTui extends TuiAltScreen {
   override stop(options?: TuiStopOptions): void {
     process.off('exit', this.subscreenExitHandler)
     super.stop(options)
+  }
+
+  startWithoutClear(): void {
+    this.withWriteFilter(() => {
+      super.start()
+      this.renderNow()
+    }, stripClearScreen)
   }
 
   suspendForSubscreen(): void {

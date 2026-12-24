@@ -31,7 +31,7 @@ If you live in your terminal and want direct access to DeepSeek Harness with a c
 
 Long engineering conversations often require commenting on multiple excerpts from a response without manually copy-pasting quotes into a wall of text. `dsh-cli` provides a non-disruptive annotation flow:
 
-- **Inline Quote Mode (`Ctrl+L` / Kitty `Cmd+L`)**: Reuses the bottom input area inside a brand-accent frame, automatically capturing clipboard text or letting you cycle recent assistant paragraphs with `Ctrl+P` / `Ctrl+N`. Pressing `Enter` stashes the annotated quote without interrupting the thread; empty submit or `Esc` exits and restores your main draft.
+- **Inline Quote Mode (`Ctrl+L` / Kitty `Cmd+L`)**: Drag-select any text directly in the main scrollable viewport and press `Ctrl+L` to open the bottom brand-accent Quote Mode box with the selection prefilled (falling back to clipboard or `Ctrl+P` / `Ctrl+N` recent assistant paragraphs when nothing is selected). Pressing `Enter` stashes the annotated quote without interrupting the thread; empty submit or `Esc` exits and restores your main draft.
 - **Unified Sidebar (`Shift+→` to open, `Shift+←` or `Esc` to close)**: Hosts tabbed `Quotes` and `Process` views (automatically expanding to full-width overlay below 100 columns), supporting selective checkboxes, inline editing with `Esc` revert, single-step `u` undo for deletions, and explicit send actions (`[send select]` / `[send all]`).
 - **Automatic Draft Merging**: Whenever quotes are dispatched, any pending draft in the main input box is cleanly appended below a `---` separator and sent together.
 
