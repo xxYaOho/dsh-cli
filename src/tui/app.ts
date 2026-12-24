@@ -589,6 +589,15 @@ export class DshTuiApp {
         this.flushNextQueuedTurn()
         break
       }
+
+      case 'account.updated':
+        break
+
+      default: {
+        const _exhaustive: never = event
+        void _exhaustive
+        break
+      }
     }
     this.inspector?.refresh()
     this.sidebar?.refresh()
@@ -1299,6 +1308,12 @@ export class DshTuiApp {
       case 'about':
         this.openAboutScreen()
         return
+
+      default: {
+        const _exhaustive: never = name
+        void _exhaustive
+        return
+      }
     }
   }
 
@@ -1833,6 +1848,12 @@ export class DshTuiApp {
         this.statusBar.setHint(op.hint)
         this.cardSlot.mount(op.card)
         break
+
+      default: {
+        const _exhaustive: never = op
+        void _exhaustive
+        break
+      }
     }
   }
 
