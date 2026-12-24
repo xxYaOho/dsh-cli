@@ -16,6 +16,7 @@ import path from 'node:path'
 import type {
   CompiledMcpSourceInfo,
   McpConfigLayer,
+  McpReconnectOptions,
   McpServerSpec,
 } from '../protocol/types.js'
 import { findProjectRoot, resolveAgentsHome } from './settings-store.js'
@@ -112,6 +113,99 @@ function translateStringRecord(
   return Object.keys(out).length > 0 ? out : undefined
 }
 
+const RECONNECT_KEYS = new Set(['enabled', 'initialDelayMs', 'maxDelayMs', 'maxAttempts'])
+
+function compileReconnectOptions(
+  raw: unknown,
+  filePath: string,
+  serverName: string,
+): McpReconnectOptions | undefined {
+  if (raw === undefined) return undefined
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new McpCompileError('INVALID_MCP_FIELD', filePath, `server "${serverName}".reconnect must be an object`)
+  }
+  const obj = raw as Record<string, unknown>
+  for (const key of Object.keys(obj)) {
+    if (!RECONNECT_KEYS.has(key)) {
+      throw new McpCompileError(
+        'INVALID_MCP_FIELD',
+        filePath,
+        `server "${serverName}".reconnect.${key} is not a reconnect option`,
+      )
+    }
+  }
+  const out: McpReconnectOptions = {}
+  if (obj.enabled !== undefined) {
+    if (typeof obj.enabled !== 'boolean') {
+      throw new McpCompileError('INVALID_MCP_FIELD', filePath, `server "${serverName}".reconnect.enabled must be a boolean`)
+    }
+    out.enabled = obj.enabled
+  }
+  for (const key of ['initialDelayMs', 'maxDelayMs'] as const) {
+    const v = obj[key]
+    if (v !== undefined) {
+      if (typeof v !== 'number' || !Number.isFinite(v) || v < 1) {
+        throw new McpCompileError(
+          'INVALID_MCP_FIELD',
+          filePath,
+          `server "${serverName}".reconnect.${key} must be a positive number`,
+        )
+      }
+      out[key] = v
+    }
+  }
+  if (obj.maxAttempts !== undefined) {
+    if (typeof obj.maxAttempts !== 'number' || !Number.isSafeInteger(obj.maxAttempts) || obj.maxAttempts < 1) {
+      throw new McpCompileError(
+        'INVALID_MCP_FIELD',
+        filePath,
+        `server "${serverName}".reconnect.maxAttempts must be a positive integer`,
+      )
+    }
+    out.maxAttempts = obj.maxAttempts
+  }
+  return out
+}
+
+function compileSharedServerPolicy(
+  obj: Record<string, unknown>,
+  sourceFile: string,
+  name: string,
+): Pick<McpServerSpec, 'startupTimeoutMs' | 'reconnect' | 'toolLoading'> {
+  let startupTimeoutMs: number | undefined
+  if (obj.startupTimeoutMs !== undefined) {
+    if (
+      typeof obj.startupTimeoutMs !== 'number' ||
+      !Number.isSafeInteger(obj.startupTimeoutMs) ||
+      obj.startupTimeoutMs < 1
+    ) {
+      throw new McpCompileError(
+        'INVALID_MCP_FIELD',
+        sourceFile,
+        `server "${name}".startupTimeoutMs must be a positive integer`,
+      )
+    }
+    startupTimeoutMs = obj.startupTimeoutMs
+  }
+  let toolLoading: 'eager' | 'on-demand' | undefined
+  if (obj.toolLoading !== undefined) {
+    if (obj.toolLoading !== 'eager' && obj.toolLoading !== 'on-demand') {
+      throw new McpCompileError(
+        'INVALID_MCP_FIELD',
+        sourceFile,
+        `server "${name}".toolLoading must be "eager" or "on-demand"`,
+      )
+    }
+    toolLoading = obj.toolLoading
+  }
+  const reconnect = compileReconnectOptions(obj.reconnect, sourceFile, name)
+  return {
+    ...(startupTimeoutMs !== undefined ? { startupTimeoutMs } : {}),
+    ...(reconnect !== undefined ? { reconnect } : {}),
+    ...(toolLoading !== undefined ? { toolLoading } : {}),
+  }
+}
+
 function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<string, McpServerSpec> {
   let parsed: unknown
   try {
@@ -140,10 +234,7 @@ function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<strin
     }
     const obj = entry as Record<string, unknown>
     const enabled = typeof obj.disabled === 'boolean' ? !obj.disabled : typeof obj.enabled === 'boolean' ? obj.enabled : true
-    const startupTimeoutMs =
-      typeof obj.startupTimeoutMs === 'number' && Number.isSafeInteger(obj.startupTimeoutMs) && obj.startupTimeoutMs > 0
-        ? obj.startupTimeoutMs
-        : 8000
+    const sharedPolicy = compileSharedServerPolicy(obj, sourceFile, name)
 
     const hasCommand = typeof obj.command === 'string' && obj.command.trim().length > 0
     const hasUrl = typeof obj.url === 'string' && obj.url.trim().length > 0
@@ -168,26 +259,6 @@ function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<strin
       const rawCwd = typeof obj.cwd === 'string' && obj.cwd.trim().length > 0 ? obj.cwd.trim() : undefined
       const cwd = rawCwd ? path.resolve(baseDir, rawCwd) : baseDir
 
-      const rawReconnect =
-        obj.reconnect && typeof obj.reconnect === 'object' && !Array.isArray(obj.reconnect)
-          ? (obj.reconnect as Record<string, unknown>)
-          : undefined
-      const reconnect = {
-        enabled: typeof rawReconnect?.enabled === 'boolean' ? rawReconnect.enabled : true,
-        initialDelayMs:
-          typeof rawReconnect?.initialDelayMs === 'number' && rawReconnect.initialDelayMs > 0
-            ? rawReconnect.initialDelayMs
-            : 100,
-        maxDelayMs:
-          typeof rawReconnect?.maxDelayMs === 'number' && rawReconnect.maxDelayMs > 0
-            ? rawReconnect.maxDelayMs
-            : 1000,
-        maxAttempts:
-          typeof rawReconnect?.maxAttempts === 'number' && rawReconnect.maxAttempts >= 0
-            ? rawReconnect.maxAttempts
-            : 3,
-      }
-
       servers[name] = {
         transport: 'stdio',
         command,
@@ -195,9 +266,7 @@ function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<strin
         ...(env ? { env } : {}),
         cwd,
         enabled,
-        startupTimeoutMs,
-        toolLoading: 'eager',
-        reconnect,
+        ...sharedPolicy,
       }
     } else if (hasUrl) {
       const url = translateEnvTemplates((obj.url as string).trim())
@@ -213,7 +282,7 @@ function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<strin
         url,
         ...(headers ? { headers } : {}),
         enabled,
-        startupTimeoutMs,
+        ...sharedPolicy,
       }
     } else {
       throw new McpCompileError(

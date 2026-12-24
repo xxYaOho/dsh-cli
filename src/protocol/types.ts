@@ -664,6 +664,13 @@ export interface ClientEngine {
   close(): void
 }
 
+export interface McpReconnectOptions {
+  enabled?: boolean
+  initialDelayMs?: number
+  maxDelayMs?: number
+  maxAttempts?: number
+}
+
 export type McpServerSpec =
   | {
       transport: 'stdio'
@@ -673,13 +680,8 @@ export type McpServerSpec =
       cwd?: string
       enabled?: boolean
       startupTimeoutMs?: number
-      reconnect?: {
-        enabled: boolean
-        initialDelayMs: number
-        maxDelayMs: number
-        maxAttempts: number
-      }
-      toolLoading?: 'eager' | 'lazy'
+      reconnect?: McpReconnectOptions
+      toolLoading?: 'eager' | 'on-demand'
     }
   | {
       transport: 'streamable-http'
@@ -687,6 +689,8 @@ export type McpServerSpec =
       headers?: Record<string, string>
       enabled?: boolean
       startupTimeoutMs?: number
+      reconnect?: McpReconnectOptions
+      toolLoading?: 'eager' | 'on-demand'
     }
 
 export interface CustomRouteConfig {

@@ -157,3 +157,72 @@ test('compileProjectMcp fails loudly on malformed JSON or missing transport', ()
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('compileProjectMcp omits unset timeout/reconnect/toolLoading so DSH defaults apply (T4)', () => {
+  const tmp = makeTempDir('dsh-mcp-defaults-')
+  fs.mkdirSync(path.join(tmp, '.git'), { recursive: true })
+  try {
+    fs.writeFileSync(
+      path.join(tmp, '.mcp.json'),
+      JSON.stringify({
+        mcpServers: {
+          plainStdio: { command: 'node', args: ['srv.mjs'] },
+          plainHttp: { url: 'http://localhost:12345/mcp' },
+          customStdio: {
+            command: 'node',
+            startupTimeoutMs: 45000,
+            toolLoading: 'on-demand',
+            reconnect: { maxAttempts: 5 },
+          },
+          customHttp: {
+            url: 'http://localhost:23456/mcp',
+            reconnect: { enabled: false, maxAttempts: 2 },
+          },
+        },
+      }),
+    )
+    const res = compileProjectMcp(tmp, { includeUserAgents: false })
+    for (const id of ['plainStdio', 'plainHttp']) {
+      const spec = res.servers[id] as Record<string, unknown>
+      assert.equal('startupTimeoutMs' in spec, false, `${id} must omit startupTimeoutMs`)
+      assert.equal('reconnect' in spec, false, `${id} must omit reconnect`)
+      assert.equal('toolLoading' in spec, false, `${id} must omit toolLoading`)
+    }
+    assert.deepEqual(JSON.parse(JSON.stringify(res.servers.customStdio!.reconnect)), { maxAttempts: 5 })
+    assert.equal(res.servers.customStdio!.startupTimeoutMs, 45000)
+    assert.equal(res.servers.customStdio!.toolLoading, 'on-demand')
+    assert.deepEqual(JSON.parse(JSON.stringify(res.servers.customHttp!.reconnect)), {
+      enabled: false,
+      maxAttempts: 2,
+    })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('compileProjectMcp rejects invalid timeout/reconnect/toolLoading instead of silent fallback (T4)', () => {
+  const badCases: Array<Record<string, unknown>> = [
+    { command: 'node', startupTimeoutMs: 0 },
+    { command: 'node', startupTimeoutMs: '8000' },
+    { command: 'node', reconnect: { maxAttempts: 0 } },
+    { command: 'node', reconnect: { maxAttempts: 1.5 } },
+    { command: 'node', reconnect: { initialDelayMs: 0 } },
+    { command: 'node', reconnect: { unknownField: 1 } },
+    { command: 'node', toolLoading: 'lazy' },
+    { url: 'http://localhost:1234/mcp', reconnect: { maxAttempts: 0 } },
+  ]
+  for (const bad of badCases) {
+    const tmp = makeTempDir('dsh-mcp-bad-')
+    fs.mkdirSync(path.join(tmp, '.git'), { recursive: true })
+    try {
+      fs.writeFileSync(path.join(tmp, '.mcp.json'), JSON.stringify({ mcpServers: { bad: bad as never } }))
+      assert.throws(
+        () => compileProjectMcp(tmp, { includeUserAgents: false }),
+        (err: unknown) => err instanceof McpCompileError && err.code === 'INVALID_MCP_FIELD',
+        `expected INVALID_MCP_FIELD for ${JSON.stringify(bad)}`,
+      )
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+})
