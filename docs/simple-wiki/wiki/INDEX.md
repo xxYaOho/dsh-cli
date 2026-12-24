@@ -11,6 +11,8 @@
 
 - [配置无损回环与上游默认值透传规范](settings-roundtrip-and-default-passthrough.md) | 2k | settings 全写者基座展开无损回环与空容器一致、MCP 缺省省略交回上游默认策略与严格校验、model-only CLI 覆盖优先与 preset broken 过滤 | settings, roundtrip, hardcoding, mcp, defaults, cli-override, pitfall
 
+- [技能门禁脚本调用防假绿（plan-graph 软链接与 code-check 退出码）](skill-script-invocation-guard-pitfalls.md) | 1k | dsh-cli 调 go-spec split.sh 须 realpath 并核 waves.json 防 isDirect 软链接静默假绿；code-check.sh 须捕获输出 grep -qx 字段断言防退出码假绿 | go-spec, yes-wiki, plan-graph, code-check, symlink, exit-code, pitfall
+
 ## TUI 架构
 
 - [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) | 3k | 主屏 TuiAltScreen 独立滚动区与固定底栏（取代原 Inline 前提）、40ms 流式合帧与顺序屏障、划词直达 Quote Mode、副屏共享 AltScreen 零闪回与同步退屏兜底 | tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer
