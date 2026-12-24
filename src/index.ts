@@ -168,7 +168,7 @@ export function resolveDefaultProviderSelection(input: ProviderResolutionInput):
 
   const projectProvider = input.projectDefaults.provider
   if (projectProvider && generalUsable(projectProvider)) {
-    const model = modelFor(projectProvider, input.projectDefaults.model)
+    const model = modelFor(projectProvider, input.cliOverride.model ?? input.projectDefaults.model)
     if (model !== undefined) {
       return { kind: 'selection', selection: { provider: projectProvider, model, ...effortPatch } }
     }
@@ -176,7 +176,7 @@ export function resolveDefaultProviderSelection(input: ProviderResolutionInput):
 
   const userProvider = input.userDefaults.provider
   if (userProvider && generalUsable(userProvider)) {
-    const model = modelFor(userProvider, input.userDefaults.model)
+    const model = modelFor(userProvider, input.cliOverride.model ?? input.userDefaults.model)
     if (model !== undefined) {
       return { kind: 'selection', selection: { provider: userProvider, model, ...effortPatch } }
     }
@@ -185,7 +185,7 @@ export function resolveDefaultProviderSelection(input: ProviderResolutionInput):
   if (input.accountStatus === 'credential-stored') {
     return {
       kind: 'selection',
-      selection: { provider: 'deepseek-account', model: modelFor('deepseek-account') ?? 'deepseek-flash', ...effortPatch },
+      selection: { provider: 'deepseek-account', model: modelFor('deepseek-account', input.cliOverride.model) ?? 'deepseek-flash', ...effortPatch },
     }
   }
 
@@ -195,7 +195,7 @@ export function resolveDefaultProviderSelection(input: ProviderResolutionInput):
     .sort()
     .at(0)
   if (firstCustom) {
-    const model = modelFor(firstCustom)
+    const model = modelFor(firstCustom, input.cliOverride.model)
     if (model !== undefined) {
       return { kind: 'selection', selection: { provider: firstCustom, model, ...effortPatch } }
     }
