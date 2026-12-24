@@ -45,14 +45,16 @@ whenToUse: 当用户提及 dsh-cli、dst、设置/配置模型或提供商、Dee
 
 ### 3.1 账号认证与默认回退 Provider（DeepSeek OAuth）
 
-> 当前状态：DeepSeek OAuth 支持正在接入中（待功能分支合并后补充具体命令与交互步骤）。
->
-> 定位：作为面向新用户的默认回退 Provider，支持通过 DeepSeek 账号授权后直接开始对话，随后即可借助本手册由 Agent 协助添加其他自定义模型与工具配置。
+- **命令行登录 / 退出**：
+  - `dst login`：以 `enableWebServer: true` 启动后端，输出授权链接并自动拉起浏览器完成 DeepSeek 账号登录；已登录时直接提示账号状态并退出 0。
+  - `dst logout`：立即清除本机 DeepSeek 账号凭据并在宽限窗口内通知平台撤销登录态。
+- **首次无可用 Provider 自动引导**：直接运行 `dst` 且未配置任何可用 Provider 时，TTY 下自动进入原地引导（「登录 DeepSeek 账号」/「添加模型服务商」），完成后直接进入对话；非 TTY 环境打印 `dst login` / `dst setting provider` 指引并退出 1。
+- **默认 Provider 确定性裁决**：已彻底禁用 `deepseek-official`，按 `CLI/Env > 项目配置 > 可用 defaults.provider > deepseek-account > 字典序首个可用自定义 Provider > 首次引导` 顺序裁决。
 
 ### 3.2 添加或修改模型提供商（Provider）与默认模型
 
 - **推荐方式（交互式，安全写凭据）**：让用户在终端独立运行：
-  - `dst setting provider` — 添加内置或自定义兼容网关，并安全录入 API Key（掩码写入 `~/.dsh/.credentials.yaml`）。
+  - `dst setting provider` — 二元化提供商管理：DeepSeek 账号登录/退出，以及 4 协议自定义服务商向导（`openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai`），支持自动模型发现与 API Key 掩码写入 `~/.dsh/.credentials.yaml`。
   - `dst setting default` — 配置默认模型、推理强度、权限预设与模式。
 - **文件编辑方式（Agent 可直接协助）**：编辑 `$DSH_HOME/config/dsh-cli/settings.json`，最小结构示例：
   ```json
@@ -103,4 +105,4 @@ whenToUse: 当用户提及 dsh-cli、dst、设置/配置模型或提供商、Dee
 | 凭据认证失败 / 401 | 确认 `apiKeyEnv` 名称拼写一致；运行 `dst setting provider` 检查凭据是否已配置；若依赖 shell 环境变量，确认未忘记 `--env-credentials`。 |
 | MCP 服务未出现或连接失败 | 会话内执行 `/mcp` 查看状态与来源层；确认 JSON 格式合法且包含 `transport`（`stdio` 或 `streamable-http`）；执行 `/mcp restart <name>` 重试。 |
 | 技能未出现在 `/` 补全中 | 确认技能位于项目 `.dsh/skills` / `.agents/skills` 或全局 `~/.dsh/skills` / `~/.agents/skills`，且 `SKILL.md` 包含合法 YAML frontmatter（`name`、`description`）。 |
-| 界面闪烁、配色异常或快捷键异常 | 建议使用支持 Truecolor 与 DEC Mode 2026 的现代终端（如 Ghostty）；`Ctrl+T` 展开过程详单，`Ctrl+L` 打开引用批注分栏，`Shift+Tab` 切换常用权限。 |
+| 界面闪烁、配色异常或快捷键异常 | 建议使用支持 Truecolor 与 DEC Mode 2026 的现代终端（如 Ghostty）；`Ctrl+T` 展开过程详单，`Ctrl+L` 进入底部 Quote Mode，`Shift+→` 打开 `Quotes`/`Process` 侧边栏，`Shift+Tab` 切换常用权限。 |

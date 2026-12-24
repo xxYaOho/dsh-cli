@@ -10,18 +10,24 @@
 
 ```bash
 dst [options]                   # 启动交互会话
+dst login                       # DeepSeek 账号 OAuth 浏览器登录
+dst logout                      # 清除本机 DeepSeek 账号凭据并撤销登录态
 dst setting [section] [options] # 打开独立 Inline TUI 设置面板（provider|default|mcp|path）
+dst update [options]            # 拉取最新 install.sh 并更新 dsh-cli
 ```
 
-### `dst setting` 子命令
+### 子命令总览
 
 | 子命令 | 别名 | 功能说明 |
 | --- | --- | --- |
+| `dst login` | — | 以 `enableWebServer: true` 启动后端，输出授权链接并自动拉起浏览器完成 DeepSeek 账号登录；已登录时直接提示并退出 0 |
+| `dst logout` | — | 立即清除本机 DeepSeek 账号凭据，并在宽限窗口内通知平台撤销登录态 |
 | `dst setting` | `dst settings` | 打开总览设置面板（Providers / Defaults / MCP / Paths） |
-| `dst setting provider` | `providers` | 管理内置目录提供商与自定义网关（写入 `settings.json`），掩码读写 `~/.dsh/.credentials.yaml` |
+| `dst setting provider` | `providers` | 二元化提供商管理：DeepSeek 账号登录/退出 + 4 协议自定义 API 服务商向导（自动模型发现 + 掩码写入 `~/.dsh/.credentials.yaml`） |
 | `dst setting default` | `defaults` | 配置默认模型、推理强度、权限预设与 Agent 模式 |
 | `dst setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
 | `dst setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
+| `dst update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--upgrade-dsh`、`--skip-dsh`、`--yes`） |
 
 ---
 
@@ -105,16 +111,13 @@ CLI 参数
 {
   "version": 1,
   "defaults": {
-    "provider": "deepseek-official",
-    "model": "deepseek-flash",
+    "provider": "deepseek-account",
+    "model": "deepseek-chat",
     "effort": "high",
     "permission": "workspace-write",
     "mode": "standard"
   },
   "providers": {
-    "anthropic": {
-      "apiKeyEnv": "ANTHROPIC_API_KEY"
-    },
     "my-gateway": {
       "displayName": "My Gateway",
       "api": "openai-completions",
@@ -133,6 +136,25 @@ CLI 参数
   }
 }
 ```
+
+### DeepSeek 账号认证、首次引导与默认 Provider 裁决
+
+`dsh-cli` 彻底禁用旧版 `deepseek-official` 路由，将提供商体系收敛为二元结构（**DeepSeek 账号 OAuth** 与 **自定义 API 服务商**）：
+
+1. **确定性默认 Provider 裁决顺序**：
+   ```text
+   CLI / DSH_CLI_* 覆写
+     > 项目级配置
+       > 用户 defaults.provider（校验可用）
+         > deepseek-account（已存账号凭据）
+           > 按 ID 字典序首个可用自定义 Provider 及其首个模型
+             > 首次启动引导
+   ```
+   自定义 Provider 可用性会同时校验模型目录非空、无加载错误以及已声明 `apiKeyEnv` 凭据已配置；已删除或不可用的历史默认值会自动跳过并向下回退。
+2. **首次启动原地引导**：当没有任何可用 Provider 时：
+   - **交互式 TTY**：原地拉起引导界面，提供「登录 DeepSeek 账号」与「添加模型服务商（4 协议向导 + 自动模型发现）」两个入口，完成后自动加载新配置直接进入对话；取消则干净回收后端并退出 0。
+   - **非 TTY 环境**：直接输出 `dst login` 与 `dst setting provider` 指引并以退出码 `1` 退出，不阻塞脚本执行。
+3. **4 协议自定义服务商向导（`dst setting provider`）**：支持 `openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai` 四种协议；支持自动拉取上游模型列表（失败时平滑回退手动 CSV 输入），API Key 掩码录入并在最终确认提交前不落盘。
 
 - **用户级 `settings.json`**：默认位于 `$DSH_HOME/config/dsh-cli/settings.json`（目录权限 `0700`，文件权限 `0600`），严格对齐 DSH 单一根目录规范；若尚未创建新文件且存在旧版 `~/.config/dsh-cli/prefs.json`，自动只读回退读取，下次保存时迁移至新路径。
 - **项目级配置**：在项目根（最近 `.git` 祖先，否则为解析后的 `--cwd`）按 `.dsh/cli.json` > `.agents/dsh-cli.json` > `.dsh-cli.json` 顺序命中首个存在文件。
