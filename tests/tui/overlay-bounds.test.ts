@@ -149,18 +149,26 @@ test('DshEditor quote box renders within narrow widths (T9)', () => {
 })
 
 test('SidebarController emits no cursor positions or lines beyond tiny terminal bounds (T9)', () => {
-  for (const [w, h] of [[1, 1], [2, 2], [10, 2], [19, 5]] as const) {
+  const cases: Array<[number, number, number, number]> = [
+    [1, 1, 1, 1],
+    [2, 2, 2, 2],
+    [10, 2, 10, 2],
+    [19, 5, 19, 5],
+    [0, 0, 1, 1],
+    [NaN, NaN, 1, 1],
+  ]
+  for (const [w, h, expCols, expRows] of cases) {
     const mt = new MemoryTerminal(w, h, false)
     const sidebar = new SidebarController(mt, new QuoteStore(), { history: [], manageAltScreen: false })
     try {
       sidebar.open('quotes')
       sidebar.render()
       const screen = sidebar.getScreenLines()
-      assert.ok(screen.length <= h, `sidebar screen lines ${screen.length} > terminal rows ${h}`)
-      assertLinesFit(screen, w, `sidebar screen @${w}x${h}`)
+      assert.ok(screen.length <= expRows, `sidebar screen lines ${screen.length} > expected rows ${expRows}`)
+      assertLinesFit(screen, expCols, `sidebar screen @${w}x${h} (bound ${expCols}x${expRows})`)
       const raw = mt.peekWrites()
       for (const m of raw.matchAll(/\x1b\[(\d+);1H/g)) {
-        assert.ok(Number(m[1]) <= h, `cursor row ${m[1]} exceeds terminal rows ${h}`)
+        assert.ok(Number(m[1]) <= expRows, `cursor row ${m[1]} exceeds bound ${expRows}`)
       }
     } finally {
       sidebar.dispose()

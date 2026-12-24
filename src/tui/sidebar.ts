@@ -914,8 +914,8 @@ export class SidebarController {
       }
     }
 
-    const actualCols = Math.max(1, Math.floor(this.terminal.columns || 100))
-    const actualRows = Math.max(1, Math.floor(this.terminal.rows || 30))
+    const actualCols = Math.max(1, Math.floor(Number.isFinite(this.terminal.columns) ? this.terminal.columns : 1))
+    const actualRows = Math.max(1, Math.floor(Number.isFinite(this.terminal.rows) ? this.terminal.rows : 1))
     const emitCols = Math.min(cols, actualCols)
     const emitRows = Math.min(rows, actualRows)
     const frame: string[] = []
