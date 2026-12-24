@@ -8,6 +8,7 @@
 > ~~~
 
 ## 2026-12-24
+- ingest | release-workflow-and-conventions | 建立 dsh-cli 发版流程、宽松版本管理与 ASD-STE100 CHANGELOG 规范页
 - ingest | dsh-cordis-optional-service-and-deepseek-oauth-pitfalls | 收录 Cordis 可选服务 Proxy 抛错根因与 DSH DeepSeek OAuth 集成避坑及对应 raw 源材料
 - code | code/INDEX.md | 同步代码地图至 2dfa8d0（覆盖 dst login/logout、DeepSeek OAuth Bridge、4 协议自定义向导与首次启动引导）
 

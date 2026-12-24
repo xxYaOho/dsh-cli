@@ -6,6 +6,7 @@
 > `- [title](<file>.md) | <context>k | <一句话描述> | tag, tag`
 
 - [Cordis 可选服务读取与 DSH DeepSeek OAuth 集成避坑](dsh-cordis-optional-service-and-deepseek-oauth-pitfalls.md) | 1k | Cordis 未注入可选服务 Proxy 抛错根因、dsh-deepseek-account 回环 WebServer、watch 旧终态过滤、详情 401 重读、signOut 宽限与本地 Mock Platform 夹具约定 | cordis, bridge, dsh, deepseek-account, oauth, webserver, pitfall
+- [发版流程、版本管理与 CHANGELOG 规范](release-workflow-and-conventions.md) | 1k | package.json 版本单源、宽松版本节奏、ASD-STE100 50 字硬约束 CHANGELOG 写法、标准发版与不可变标签事后修正规则 | release, changelog, versioning, mise, tag
 
 ## TUI 架构
 
