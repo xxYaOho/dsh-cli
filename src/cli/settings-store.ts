@@ -128,8 +128,16 @@ function readJsonObject(filePath: string): Record<string, unknown> {
   return parsed as Record<string, unknown>
 }
 
-function parseDefaultsObject(raw: Record<string, unknown>): SettingsDefaults {
-  const out: SettingsDefaults = {}
+function omitKnownKeys(raw: Record<string, unknown>, keys: readonly string[]): Record<string, unknown> {
+  const out: Record<string, unknown> = { ...raw }
+  for (const key of keys) delete out[key]
+  return out
+}
+
+const DEFAULT_KEYS = ['provider', 'model', 'effort', 'permission', 'mode'] as const
+
+function parseDefaultsObject(raw: Record<string, unknown>, preserveUnknown = true): SettingsDefaults {
+  const out = (preserveUnknown ? omitKnownKeys(raw, DEFAULT_KEYS) : {}) as SettingsDefaults
   if (typeof raw.provider === 'string' && raw.provider.trim()) out.provider = raw.provider.trim()
   if (typeof raw.model === 'string' && raw.model.trim()) out.model = raw.model.trim()
   if (typeof raw.effort === 'string' && raw.effort.trim()) out.effort = raw.effort.trim()
@@ -225,7 +233,10 @@ function parseModelEntry(
   if (typeof obj.id !== 'string' || obj.id.trim().length === 0) {
     throw new SettingsStoreError('INVALID_CONFIG', `${filePath}: ${label}.id must be a non-empty string`, filePath)
   }
-  const entry: SettingsModelEntry = { id: obj.id.trim() }
+  const entry = {
+    ...omitKnownKeys(obj, ['id', 'name', 'contextWindow', 'maxTokens', 'reasoningEfforts', 'input', 'compat']),
+    id: obj.id.trim(),
+  } as SettingsModelEntry
   if (typeof obj.name === 'string' && obj.name.trim()) entry.name = obj.name.trim()
   if (obj.contextWindow !== undefined) {
     if (typeof obj.contextWindow !== 'number' || !Number.isSafeInteger(obj.contextWindow) || obj.contextWindow <= 0) {
@@ -274,7 +285,18 @@ export function validateProviderEntry(
     )
   }
   const obj = raw as Record<string, unknown>
-  const out: SettingsProviderConfig = {}
+  const out = omitKnownKeys(obj, [
+    'displayName',
+    'apiKeyEnv',
+    'api',
+    'baseURL',
+    'models',
+    'defaultContextWindow',
+    'defaultMaxTokens',
+    'defaultInput',
+    'reasoning',
+    'compat',
+  ]) as SettingsProviderConfig
   if (typeof obj.displayName === 'string' && obj.displayName.trim()) {
     out.displayName = obj.displayName.trim()
   }
@@ -378,7 +400,7 @@ export function parseSettingsDocument(
   }
 
   // Support both flat legacy keys ({ provider, model, effort, permission }) and structured { defaults, providers }
-  const flatDefaults = parseDefaultsObject(raw)
+  const flatDefaults = parseDefaultsObject(raw, false)
   let nestedDefaults: SettingsDefaults = {}
   if (raw.defaults !== undefined) {
     if (!raw.defaults || typeof raw.defaults !== 'object' || Array.isArray(raw.defaults)) {
@@ -399,10 +421,11 @@ export function parseSettingsDocument(
   }
 
   return {
+    ...omitKnownKeys(raw, ['version', 'defaults', 'providers', ...DEFAULT_KEYS]),
     version: 1,
     ...(Object.keys(mergedDefaults).length > 0 ? { defaults: mergedDefaults } : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
-  }
+  } as DshCliSettings
 }
 
 export interface LoadedUserSettings {
@@ -458,6 +481,7 @@ export function saveUserSettings(configDir: string, settings: DshCliSettings): s
   fs.chmodSync(configDir, 0o700)
   const settingsPath = path.join(configDir, SETTINGS_FILENAME)
   const payload: DshCliSettings = {
+    ...settings,
     version: 1,
     ...(settings.defaults && Object.keys(settings.defaults).length > 0
       ? { defaults: settings.defaults }
@@ -466,6 +490,8 @@ export function saveUserSettings(configDir: string, settings: DshCliSettings): s
       ? { providers: settings.providers }
       : {}),
   }
+  if (!settings.defaults || Object.keys(settings.defaults).length === 0) delete payload.defaults
+  if (!settings.providers || Object.keys(settings.providers).length === 0) delete payload.providers
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`
   fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   fs.chmodSync(tmpPath, 0o600)
