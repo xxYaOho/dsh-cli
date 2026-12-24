@@ -33,7 +33,7 @@ function makeTurn(turnId: string, steps: ProcessStep[], userText = 'request'): P
   }
 }
 
-function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
+function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30, manageAltScreen?: boolean) {
   const mt = new MemoryTerminal(cols, rows, false)
   const state = {
     turns,
@@ -50,8 +50,23 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     onClose: () => {
       state.closeCalls += 1
     },
+    ...(manageAltScreen === undefined ? {} : { manageAltScreen }),
   })
   return { mt, state, controller }
+}
+
+function assertSharedAltScreenFrames(output: string, rows: number, minFrames: number): void {
+  assert.equal(output.includes('\x1b[?1049h'), false, 'must not enter AltScreen')
+  assert.equal(output.includes('\x1b[?1049l'), false, 'must not leave AltScreen')
+  assert.equal(output.includes('\x1b[2J'), false, 'must not emit clear2J')
+  const frames = [...output.matchAll(/\x1b\[\?2026h([\s\S]*?)\x1b\[\?2026l/g)].map((m) => m[1] ?? '')
+  assert.ok(frames.length >= minFrames, `expected >= ${minFrames} DEC 2026 frames, got ${frames.length}`)
+  assert.equal(countOccurrences(output, '\x1b[?2026h'), countOccurrences(output, '\x1b[?2026l'))
+  for (const frame of frames) {
+    for (let row = 1; row <= rows; row += 1) {
+      assert.ok(frame.includes(`\x1b[${row};1H\x1b[2K`), `frame missing overwrite for row ${row}`)
+    }
+  }
 }
 
 function plainLines(controller: ProcessInspectorController): string[] {
@@ -130,6 +145,43 @@ test('dispose is idempotent, restores the terminal once, and does not fire onClo
   const countAfterDispose = h.mt.writes.length
   h.controller.dispose()
   assert.equal(h.mt.writes.length, countAfterDispose)
+})
+
+test('manageAltScreen false shares outer AltScreen while owning full-row DEC 2026 frames, mouse and cursor cleanup', () => {
+  const rows = 22
+  const turns = [makeTurn('shared-turn', [thinking('shared thought'), assistant('shared answer')])]
+
+  const closer = makeHarness(turns, 80, rows, false)
+  closer.controller.open()
+  assert.equal(closer.mt.started, true)
+  assert.equal(closer.controller.active, true)
+  closer.controller.refresh()
+  const openOutput = closer.mt.writes.join('')
+  assert.ok(openOutput.startsWith('\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'), 'hides cursor and enables SGR mouse without 1049h')
+  assertSharedAltScreenFrames(openOutput, rows, 2)
+
+  closer.controller.close()
+  assert.equal(closer.controller.active, false)
+  assert.equal(closer.mt.stopped, true)
+  assert.equal(closer.state.closeCalls, 1)
+  const closeWrites = closer.mt.writes.slice(closer.mt.writes.length - 1).join('')
+  assert.ok(closeWrites.includes('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'), 'disables mouse and shows cursor without 1049l')
+  assertSharedAltScreenFrames(closer.mt.writes.join(''), rows, 2)
+  const afterCloseCount = closer.mt.writes.length
+  closer.controller.close()
+  closer.controller.dispose()
+  assert.equal(closer.mt.writes.length, afterCloseCount)
+  assert.equal(closer.state.closeCalls, 1)
+
+  const disposer = makeHarness(turns, 80, rows, false)
+  disposer.controller.open()
+  disposer.controller.handleInput('\x1b[<65;10;5M')
+  disposer.controller.dispose()
+  assert.equal(disposer.controller.active, false)
+  assert.equal(disposer.mt.stopped, true)
+  assert.equal(disposer.state.closeCalls, 0)
+  assert.ok(disposer.mt.writes.at(-1)?.includes('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'))
+  assertSharedAltScreenFrames(disposer.mt.writes.join(''), rows, 2)
 })
 
 test('empty process history renders a concise empty state', () => {

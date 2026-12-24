@@ -20,6 +20,7 @@ export interface ProcessInspectorOptions {
   isRunning: () => boolean
   onCancelTurn: () => void
   onClose: () => void
+  manageAltScreen?: boolean
 }
 
 interface InspectorNode {
@@ -45,6 +46,8 @@ interface ContentLayout {
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
+const ENTER_SHARED_SCREEN = '\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+const LEAVE_SHARED_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'
 const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
 function sanitize(text: string): string {
@@ -200,7 +203,7 @@ export class ProcessInspectorController {
     this.revealFocus = true
     this.nodes = buildNodes(this.options.getTurns())
     this.focusId = this.nodes[this.nodes.length - 1]?.id
-    this.terminal.write(ENTER_ALT_SCREEN)
+    this.terminal.write(this.options.manageAltScreen === false ? ENTER_SHARED_SCREEN : ENTER_ALT_SCREEN)
     this.terminal.start(
       (data) => this.handleInput(data),
       () => this.render(),
@@ -276,7 +279,7 @@ export class ProcessInspectorController {
     this.frameLines = frame.slice(0, rows).map((line) => truncateToWidth(line, cols, ''))
 
     let buffer = '\x1b[?2026h\x1b[H'
-    for (let row = 0; row < this.frameLines.length; row += 1) {
+    for (let row = 0; row < rows; row += 1) {
       buffer += `\x1b[${row + 1};1H\x1b[2K${this.frameLines[row] ?? ''}`
     }
     buffer += '\x1b[?2026l'
@@ -362,7 +365,7 @@ export class ProcessInspectorController {
 
   private restoreTerminal(): void {
     this.active = false
-    this.terminal.write(LEAVE_ALT_SCREEN)
+    this.terminal.write(this.options.manageAltScreen === false ? LEAVE_SHARED_SCREEN : LEAVE_ALT_SCREEN)
     this.terminal.stop()
   }
 

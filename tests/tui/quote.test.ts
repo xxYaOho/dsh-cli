@@ -661,6 +661,53 @@ test('SidebarController: tabs, responsive overlay on narrow viewports, focus-gat
   assert.equal(backs, 0)
 })
 
+test('SidebarController: manageAltScreen false shares AltScreen with full-row DEC 2026 overwrite and clean mouse/cursor teardown', () => {
+  const rows = 26
+  for (const teardown of ['esc', 'dispose'] as const) {
+    const store = new QuoteStore()
+    store.add('共享引用原文')
+    const mt = new MemoryTerminal(110, rows, false)
+    const sidebar = new SidebarController(mt, store, {
+      history: SAMPLE_HISTORY,
+      manageAltScreen: false,
+    })
+    sidebar.open('quotes')
+    assert.equal(mt.started, true)
+    assert.equal(sidebar.active, true)
+    sidebar.handleInput(']')
+    sidebar.handleInput('[')
+    mt.resize(110, rows)
+    const openOutput = mt.writes.join('')
+    assert.ok(openOutput.startsWith('\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'), 'hides cursor and enables mouse without 1049h')
+    assert.equal(openOutput.includes('\x1b[?1049h'), false)
+    assert.equal(openOutput.includes('\x1b[?1049l'), false)
+    assert.equal(openOutput.includes('\x1b[2J'), false)
+    const frames = [...openOutput.matchAll(/\x1b\[\?2026h([\s\S]*?)\x1b\[\?2026l/g)].map((m) => m[1] ?? '')
+    assert.ok(frames.length >= 4, `expected multiple synced frames, got ${frames.length}`)
+    assert.equal(countOccurrences(openOutput, '\x1b[?2026h'), countOccurrences(openOutput, '\x1b[?2026l'))
+    for (const frame of frames) {
+      for (let row = 1; row <= rows; row += 1) {
+        assert.ok(frame.includes(`\x1b[${row};1H\x1b[2K`), `frame missing overwrite for row ${row}`)
+      }
+    }
+
+    if (teardown === 'esc') sidebar.handleInput('\x1b')
+    else sidebar.dispose()
+    assert.equal(sidebar.active, false)
+    assert.equal(mt.stopped, true)
+    assert.ok(mt.writes.at(-1)?.includes('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'), 'disables mouse and shows cursor without 1049l')
+    const allOutput = mt.writes.join('')
+    assert.equal(allOutput.includes('\x1b[?1049h'), false)
+    assert.equal(allOutput.includes('\x1b[?1049l'), false)
+    assert.equal(allOutput.includes('\x1b[2J'), false)
+    assert.equal(countOccurrences(allOutput, '\x1b[?2026h'), countOccurrences(allOutput, '\x1b[?2026l'))
+
+    const writeCount = mt.writes.length
+    sidebar.dispose()
+    assert.equal(mt.writes.length, writeCount)
+  }
+})
+
 test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, saves to list without sending, and prevents double-Enter', async () => {
   let clip = '这是助手的回复第一行'
   const h = await createAppHarness({

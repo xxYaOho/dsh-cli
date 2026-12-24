@@ -33,6 +33,8 @@ const UNDERLINE = '\x1b[4m'
 const REVERSE = '\x1b[7m'
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
+const ENTER_SHARED_SCREEN = '\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
+const LEAVE_SHARED_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'
 const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
 function fgHex(hex: string): string {
@@ -88,7 +90,10 @@ export interface SidebarOptions {
   onCancelTurn?: () => void
   onBack?: (remainingQuotes: number) => void
   onSendQuotes?: (items: QuoteItem[]) => void
+  manageAltScreen?: boolean
 }
+
+export type SidebarControllerOptions = SidebarOptions
 
 interface LeftVisualLine {
   text: string
@@ -346,7 +351,7 @@ export class SidebarController {
     this.processFocusId = this.processNodes[this.processNodes.length - 1]?.id
     this.clearTimers()
 
-    this.terminal.write(ENTER_ALT_SCREEN)
+    this.terminal.write(this.options.manageAltScreen === false ? ENTER_SHARED_SCREEN : ENTER_ALT_SCREEN)
     this.terminal.start(
       (data) => this.handleInput(data),
       () => this.render(),
@@ -364,7 +369,7 @@ export class SidebarController {
     if (!this.active) return
     this.active = false
     this.editingCard = false
-    this.terminal.write(LEAVE_ALT_SCREEN)
+    this.terminal.write(this.options.manageAltScreen === false ? LEAVE_SHARED_SCREEN : LEAVE_ALT_SCREEN)
     this.terminal.stop()
   }
 
@@ -373,7 +378,7 @@ export class SidebarController {
     this.active = false
     this.editingCard = false
     this.clearTimers()
-    this.terminal.write(LEAVE_ALT_SCREEN)
+    this.terminal.write(this.options.manageAltScreen === false ? LEAVE_SHARED_SCREEN : LEAVE_ALT_SCREEN)
     this.terminal.stop()
     if (kind === 'send' && items) {
       this.options.onSendQuotes?.(items)
