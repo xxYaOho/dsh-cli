@@ -4,6 +4,10 @@
 
 ## [Unreleased]
 
+- （暂无未发布变更）
+
+## [0.1.1] - 2026-12-24
+
 ### Changed
 
 - 主对话屏从 Inline Normal Buffer（`TuiMainScreen`）切换为 `@earendil-works/pi-tui` `TuiAltScreen`（`DshAltScreenTui`）：通过 `VStack` 将视口划分为上方 `ScrollView` 独立滚动区（`follow: 'end'`，上滚自动暂停跟底并显示回底提示）与下方物理固定底栏（活动浪花、审批/问卷卡片、输入框与自适应状态栏），长文上滚阅读时底栏始终固定在视口末行；启动期与运行期均保持零 `2J`/`3J` 清屏、DEC 2026 同步帧严格成对闭合，退出 `dst` 离开 Alternate Screen 且不向原 shell 倾倒对话文本（独立子命令 `dst setting` 与首次启动引导继续保持 Inline Normal Buffer）。
