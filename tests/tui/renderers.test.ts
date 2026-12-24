@@ -12,6 +12,7 @@ import {
   LiveActivityBar,
   computeLineChanges,
   computeMutableBandBudget,
+  renderScrollToEndIndicator,
   FileDiffComponent,
   TranscriptContainer,
   ViewportSpacer,
@@ -136,7 +137,62 @@ test('computeMutableBandBudget exhaustive terminalRows 2..40 across card/editor/
   assert.equal(count, 39 * 2 * 8 * 5)
 })
 
-test('width matrix 20/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox, FileDiff, StatusBar, cards all fit', () => {
+test('renderScrollToEndIndicator returns a compact themed label without hardcoded dark background', () => {
+  const raw = renderScrollToEndIndicator()
+  assert.equal(typeof raw, 'string')
+  assert.ok(!raw.includes('\n') && !raw.includes('\r'), 'indicator is a single-line label')
+  const plain = stripTerminalSequences(raw)
+  assert.ok(plain.includes('↓') && plain.includes('回到最新'), `readable jump-to-end label: ${plain}`)
+  assert.ok(visibleWidth(raw) > 0 && visibleWidth(raw) <= 16, `compact indicator width: ${visibleWidth(raw)}`)
+  assert.ok(raw.includes('\x1b['), 'uses theme semantic/inverse styling')
+  assert.ok(!raw.includes('\x1b[48;'), `no explicit background color block: ${JSON.stringify(raw)}`)
+  assert.ok(
+    !/\x1b\[(?:40|41|42|43|44|45|46|47|100|101|102|103|104|105|106|107)m/.test(raw),
+    `no hardcoded SGR background color: ${JSON.stringify(raw)}`,
+  )
+})
+
+test('AltScreen budget reserves >=1 ScrollView row for rows 2..40 and StatusBar fits 20/32/40/80/120 matrix', () => {
+  const widths = [20, 32, 40, 80, 120]
+  for (let rows = 2; rows <= 40; rows++) {
+    for (const cardActive of [false, true]) {
+      for (const desiredCardRows of [0, 2, 6, 18]) {
+        for (const editorOccupiedRows of [0, 3, 16]) {
+          const b = computeMutableBandBudget(rows, { cardActive, desiredCardRows, editorOccupiedRows })
+          assertBudgetInvariant(b, rows)
+          assert.ok(b.totalMutableRows <= rows - 1, `at least 1 row left for ScrollView at rows=${rows}`)
+          if (rows <= 6) assert.equal(b.mode, 'tiny')
+
+          const bar = new StatusBar({
+            ...status,
+            permission: 'danger-full-access',
+            planPending: true,
+            planMode: true,
+            mode: 'ptc',
+            contextPercent: 85,
+          })
+          bar.setMaxRows(b.statusBarRows)
+          bar.setRunning(true)
+          bar.setHasProcessDetails(true)
+          bar.setQuoteCount(2)
+          for (const w of widths) {
+            for (const compact of [false, true]) {
+              bar.setCompact(compact)
+              bar.setHint('再按一次 Ctrl+C 退出 · 已排队 2 条后续消息')
+              const withHint = bar.render(w)
+              assert.ok(withHint.length <= b.statusBarRows, `rows=${rows} w=${w} compact=${compact} exceeds statusBarRows`)
+              assertWidths(withHint, w, `statusbar rows=${rows} w=${w} compact=${compact}`)
+              bar.setHint(null)
+              assertWidths(bar.render(w), w, `statusbar idle rows=${rows} w=${w}`)
+            }
+          }
+        }
+      }
+    }
+  }
+})
+
+test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox, FileDiff, StatusBar, cards all fit', () => {
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   const toolbox = new WindowedToolBox()
   toolbox.toolStarted('c1', 'edit_工具🔧', '{"path":"很长的中文路径/文件名称/子目录/file-name-with-very-long-token.ts"}')
@@ -163,7 +219,7 @@ test('width matrix 20/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox, F
     { id: 'q1', question: '这是一个包含 emoji 🚀 与较长中文描述的问题标题用来验证多行折行不越界', options: [{ label: '选项 A 中文与 emoji 🧪' }, { label: 'B' }] },
   ], { onSubmit() {}, onCancel() {} })
 
-  for (const w of [20, 40, 80, 120]) {
+  for (const w of [20, 32, 40, 80, 120]) {
     assertWidths(banner.render(w), w, 'banner')
     assertWidths(toolbox.render(w), w, 'toolbox')
     assertWidths(diffComp.render(w), w, 'diff')
@@ -311,7 +367,7 @@ test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar 
     contextPercent: 92,
   })
   narrow.setHint('已排队 3 条后续消息 · 再按一次 Ctrl+C 退出')
-  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+  for (const w of [1, 2, 3, 20, 32, 40, 80, 120]) {
     assertWidths(narrow.render(w), w, `statusbar 2-row w=${w}`)
     assert.equal(narrow.render(w).length, 2)
     narrow.setCompact(true)

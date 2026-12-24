@@ -110,6 +110,10 @@ export function computeMutableBandBudget(
   }
 }
 
+export function renderScrollToEndIndicator(): string {
+  return paint(' ↓ 回到最新 ', { inverse: true, bold: true })
+}
+
 class ImmutableBlock implements Component {
   private readonly rawLines: readonly string[]
   private readonly wrap: boolean
