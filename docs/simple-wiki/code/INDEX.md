@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `84b1f01`（working-tree: clean）
+- 验证快照：revision `4fb36e5`（working-tree: clean）
 - 更新日期：2026-12-24
 - 覆盖范围：`bin/`, `src/`, `scripts/`, `tests/`, `install.sh`, `package.json`, `mise.toml`, `skills/`, `documents/`, `docs/upstream-follow-sop.md`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
