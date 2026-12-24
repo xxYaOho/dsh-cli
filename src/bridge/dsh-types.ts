@@ -427,9 +427,25 @@ export interface DshAssistantChunk {
 export interface DshAssistantStreamEvent {
   readonly agent: DshAgent
   readonly frame:
-    | { readonly type: 'start'; readonly turn: number | string }
-    | { readonly type: 'chunk'; readonly turn?: number | string; readonly chunk: DshAssistantChunk }
-    | { readonly type: 'end'; readonly turn?: number | string }
+    | {
+        readonly type: 'start'
+        readonly turn: number | string
+        readonly attemptId?: string
+        readonly revision?: number
+      }
+    | {
+        readonly type: 'chunk'
+        readonly turn?: number | string
+        readonly chunk: DshAssistantChunk
+        readonly attemptId?: string
+        readonly revision?: number
+      }
+    | {
+        readonly type: 'end'
+        readonly turn?: number | string
+        readonly attemptId?: string
+        readonly revision?: number
+      }
 }
 
 export interface DshContext {

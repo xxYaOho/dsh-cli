@@ -153,6 +153,8 @@ export class DshTuiApp {
   private sawProcessActivityInTurn = false
   private activeAssistantMd: Markdown | null = null
   private activeAssistantSegmentText = ''
+  private readonly uncommittedAssistantBlocks: Markdown[] = []
+  private assistantSegmentBaseText = ''
   private assistantTurnText = ''
   private pendingPlanTarget: boolean | null = null
   private lastCtrlCAt = 0
@@ -424,6 +426,8 @@ export class DshTuiApp {
         this.pendingTurnUserText = null
         this.activeAssistantMd = null
         this.activeAssistantSegmentText = ''
+        this.uncommittedAssistantBlocks.length = 0
+        this.assistantSegmentBaseText = ''
         this.activeHistoryAssistant = null
         this.assistantTurnText = ''
         this.processStore.startTurn(event.turnId, userText)
@@ -446,18 +450,26 @@ export class DshTuiApp {
           this.syncProcessDetailsHint()
           this.scheduleRender()
         } else {
-          this.assistantTurnText += event.text
           if (!this.activeHistoryAssistant) {
+            this.assistantSegmentBaseText = this.assistantTurnText
             const entry: QuoteHistoryMessage = { role: 'assistant', text: '' }
             this.sessionHistory.push(entry)
             this.activeHistoryAssistant = entry
           }
+          this.assistantTurnText += event.text
           this.activeHistoryAssistant.text = this.assistantTurnText
           const blocks = this.processStore.appendAssistantDelta(event.text)
           if (blocks.length > 0) this.flushPendingProcessBlocks(blocks)
           this.toolBox.assistantDelta(event.text)
           this.dispatchMainOp({ kind: 'assistant-delta', text: event.text })
         }
+        break
+      }
+
+      case 'turn.stream-reset': {
+        if (this.turnId === null || event.turnId !== this.turnId) break
+        this.resetActiveStreamAttempt()
+        this.scheduleRender()
         break
       }
 
@@ -1465,6 +1477,8 @@ export class DshTuiApp {
       this.sessionHistory.length = 0
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
+      this.uncommittedAssistantBlocks.length = 0
+      this.assistantSegmentBaseText = ''
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.processStore.clear()
@@ -1542,6 +1556,8 @@ export class DshTuiApp {
       this.sessionHistory.length = 0
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
+      this.uncommittedAssistantBlocks.length = 0
+      this.assistantSegmentBaseText = ''
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.processStore.clear()
@@ -1595,6 +1611,8 @@ export class DshTuiApp {
       this.sessionHistory.length = 0
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
+      this.uncommittedAssistantBlocks.length = 0
+      this.assistantSegmentBaseText = ''
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.quoteStore.clearAll()
@@ -1715,6 +1733,31 @@ export class DshTuiApp {
     this.activeAssistantSegmentText = ''
   }
 
+  private resetActiveStreamAttempt(): void {
+    this.streamCoalescer.clear()
+    for (let index = this.deferredMainOps.length - 1; index >= 0; index -= 1) {
+      if (this.deferredMainOps[index]?.kind === 'assistant-delta') this.deferredMainOps.splice(index, 1)
+    }
+    for (const block of this.uncommittedAssistantBlocks.splice(0)) {
+      this.transcript.removeAssistantMarkdown(block)
+    }
+    this.activeAssistantMd = null
+    this.activeAssistantSegmentText = ''
+    if (this.activeHistoryAssistant !== null) {
+      const index = this.sessionHistory.indexOf(this.activeHistoryAssistant)
+      if (index !== -1) this.sessionHistory.splice(index, 1)
+    }
+    this.activeHistoryAssistant = null
+    this.assistantTurnText = this.assistantSegmentBaseText
+    this.toolBox.discardUnstartedToolDeltas()
+    const committedBlocks = this.processStore.discardCurrentAttemptSegment()
+    if (committedBlocks.length > 0) this.dispatchProcessBlocks(committedBlocks)
+    this.sawProcessActivityInTurn = this.processStore.turns.some((turn) =>
+      turn.steps.some((step) => step.kind === 'thinking' || step.kind === 'tool'),
+    )
+    this.syncProcessDetailsHint()
+  }
+
   private flushPendingAssistantStream(): void {
     this.streamCoalescer.flushNow()
   }
@@ -1722,13 +1765,18 @@ export class DshTuiApp {
   private applyAssistantDeltaText(text: string): void {
     if (text.length === 0) return
     this.activeAssistantSegmentText += text
-    if (!this.activeAssistantMd) this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
+    if (!this.activeAssistantMd) {
+      this.activeAssistantMd = this.transcript.appendAssistantMarkdown('')
+      this.uncommittedAssistantBlocks.push(this.activeAssistantMd)
+    }
     this.activeAssistantMd.setText(this.activeAssistantSegmentText)
   }
 
   private finishAssistantSegment(): void {
     this.flushPendingAssistantStream()
     this.dispatchMainOp({ kind: 'close-assistant' })
+    this.uncommittedAssistantBlocks.length = 0
+    this.assistantSegmentBaseText = ''
     this.assistantTurnText = ''
     this.activeHistoryAssistant = null
   }

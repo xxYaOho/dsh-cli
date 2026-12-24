@@ -196,6 +196,10 @@ function turnIdOf(value: unknown): string | undefined {
   return typeof value === 'number' || typeof value === 'string' ? String(value) : undefined
 }
 
+function nonEmptyIdOf(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
 export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
   const turns = new Map<string, HistoryTurn>()
   const toolCalls = new Map<string, { turnId: string; tool: HistoryToolEntry }>()
@@ -316,6 +320,13 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   const disposers: DshDisposer[] = []
   const liveToolCalls = new Map<string, string>()
   let liveTurn: string | undefined
+  let streamAttemptId: string | undefined
+  let streamAttemptEmittedDelta = false
+
+  const resetStreamAttemptTracking = (): void => {
+    streamAttemptId = undefined
+    streamAttemptEmittedDelta = false
+  }
 
   const requireActive = (sessionId: string): ActiveSession => {
     if (activeSession === undefined || activeSession.sessionId !== sessionId) {
@@ -333,12 +344,14 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     }
     liveToolCalls.clear()
     liveTurn = undefined
+    resetStreamAttemptTracking()
   }
 
   const installActive = (sessionId: string, handle: DshAgentHandle): ActiveSession => {
     const session = handle.agent.session
     const installed: ActiveSession = { sessionId, session, agent: handle.agent, handle }
     activeSession = installed
+    resetStreamAttemptTracking()
     return installed
   }
 
@@ -346,6 +359,14 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     if (activeSession === undefined || event.agent.id !== activeSession.sessionId) return
     if (event.frame.type !== 'chunk') return
     const turnId = turnIdOf(event.frame.turn) ?? liveTurn ?? ''
+    const attemptId = nonEmptyIdOf(event.frame.attemptId)
+    if (attemptId !== undefined && streamAttemptId !== attemptId) {
+      if (streamAttemptId !== undefined && streamAttemptEmittedDelta) {
+        deps.emit({ kind: 'turn.stream-reset', turnId })
+      }
+      streamAttemptId = attemptId
+      streamAttemptEmittedDelta = false
+    }
     const chunk = event.frame.chunk
     if (chunk.type === 'text-delta' || chunk.type === 'reasoning-delta') {
       deps.emit({
@@ -354,6 +375,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         channel: chunk.type === 'reasoning-delta' ? 'thinking' : 'assistant',
         text: chunk.text ?? '',
       })
+      if (attemptId !== undefined) streamAttemptEmittedDelta = true
       return
     }
     if (chunk.type === 'tool-call-delta') {
@@ -364,6 +386,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         ...(chunk.name === undefined ? {} : { name: chunk.name }),
         argumentsDelta: chunk.argumentsDelta ?? '',
       })
+      if (attemptId !== undefined) streamAttemptEmittedDelta = true
     }
   }))
 
@@ -373,6 +396,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     if (event.type === 'turn/start') {
       const turnId = turnIdOf(data?.turn) ?? ''
       liveTurn = turnId
+      resetStreamAttemptTracking()
       deps.emit({ kind: 'turn.started', sessionId: activeSession.sessionId, turnId })
       return
     }
@@ -421,6 +445,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         ...(mapped.error === undefined ? {} : { error: mapped.error }),
       })
       if (liveTurn === turnId) liveTurn = undefined
+      resetStreamAttemptTracking()
     }
   }))
 
@@ -589,6 +614,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         mapAgentError(error)
       }
       if (result === null) return { compacted: false }
+      try {
+        const status = await deps.buildStatus(active.agent, active.session)
+        deps.emit({ kind: 'status.updated', status })
+      } catch {
+        // Status refresh is best-effort after a successful compaction.
+      }
       return {
         compacted: true,
         ...(result.summarySeq === undefined ? {} : { summarySeq: result.summarySeq }),

@@ -151,6 +151,12 @@ export function createImmutableBlock(lines: readonly string[], wrap = true): Com
   return new ImmutableBlock(lines, wrap)
 }
 
+class BlankSeparatorBlock extends ImmutableBlock {
+  constructor() {
+    super([''], false)
+  }
+}
+
 class UserMessageBlock implements Component {
   private readonly lines: readonly string[]
   private cachedWidth = -1
@@ -270,6 +276,7 @@ function formatToolFailure(tool: HistoryToolEntry): string {
 export class TranscriptContainer extends Container {
   private logicalBlocks = 0
   private lastLogicalKind: 'content' | 'process' | null = null
+  private readonly logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
 
   get blockCount(): number {
     return this.logicalBlocks
@@ -277,9 +284,10 @@ export class TranscriptContainer extends Container {
 
   private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
     if (this.logicalBlocks > 0 && !(this.lastLogicalKind === 'process' && kind === 'process')) {
-      this.addChild(new ImmutableBlock([''], false))
+      this.addChild(new BlankSeparatorBlock())
     }
     this.addChild(view)
+    this.logicalEntries.push({ view, kind })
     this.logicalBlocks += 1
     this.lastLogicalKind = kind
   }
@@ -295,8 +303,27 @@ export class TranscriptContainer extends Container {
 
   override clear(): void {
     super.clear()
+    this.logicalEntries.length = 0
     this.logicalBlocks = 0
     this.lastLogicalKind = null
+  }
+
+  removeAssistantMarkdown(block: Component): boolean {
+    const index = this.logicalEntries.findIndex((entry) => entry.view === block)
+    if (index === -1) return false
+    this.logicalEntries.splice(index, 1)
+    super.clear()
+    let lastKind: 'content' | 'process' | null = null
+    for (const entry of this.logicalEntries) {
+      if (lastKind !== null && !(lastKind === 'process' && entry.kind === 'process')) {
+        this.addChild(new BlankSeparatorBlock())
+      }
+      this.addChild(entry.view)
+      lastKind = entry.kind
+    }
+    this.logicalBlocks = this.logicalEntries.length
+    this.lastLogicalKind = lastKind
+    return true
   }
 
   appendView(view: Component): void {
@@ -404,6 +431,7 @@ export interface ToolProgressEntry {
 interface ActiveToolState extends ToolProgressEntry {
   startedAt: number
   seq: number
+  started: boolean
 }
 
 export interface LiveActivityBarOptions {
@@ -446,6 +474,7 @@ export class LiveActivityBar implements Component {
   private running = false
   private turnStartedAt = 0
   private heldActivity: HeldActivity | null = null
+  private heldToolCallId: string | null = null
   private idleSinceMs: number | null = null
   private wavePhase = 0
   private calmMix = 0
@@ -476,11 +505,13 @@ export class LiveActivityBar implements Component {
       argsText: ((prev?.argsText ?? '') + argumentsDelta).slice(0, 4000),
       startedAt: prev ? Math.min(prev.startedAt, nowMs) : nowMs,
       seq: ++this.seqCounter,
+      started: prev?.started ?? false,
     }
     this.active.delete(callId)
     this.active.set(callId, next)
     this.idleSinceMs = null
     this.heldActivity = { ...describeToolActivity(next.name, next.argsText), startRef: next.startedAt }
+    this.heldToolCallId = callId
   }
 
   toolStarted(callId: string, name: string, argumentsJson: string): void {
@@ -493,6 +524,7 @@ export class LiveActivityBar implements Component {
       argsText: argumentsJson !== '' ? argumentsJson.slice(0, 4000) : (prev?.argsText ?? ''),
       startedAt: prev ? Math.min(prev.startedAt, nowMs) : nowMs,
       seq: ++this.seqCounter,
+      started: true,
     }
     this.active.delete(callId)
     this.active.set(callId, next)
@@ -500,6 +532,7 @@ export class LiveActivityBar implements Component {
     this.thinkingText = ''
     this.idleSinceMs = null
     this.heldActivity = { ...describeToolActivity(next.name, next.argsText), startRef: next.startedAt }
+    this.heldToolCallId = callId
   }
 
   toolFinished(callId: string): void {
@@ -508,8 +541,30 @@ export class LiveActivityBar implements Component {
     this.active.delete(callId)
     if (this.active.size === 0) {
       this.heldActivity = { ...describeToolActivity(finished.name, finished.argsText), startRef: finished.startedAt }
+      this.heldToolCallId = callId
       this.idleSinceMs = this.now()
     }
+  }
+
+  discardUnstartedToolDeltas(): void {
+    let removedHeldTool = false
+    for (const [callId, entry] of [...this.active]) {
+      if (entry.started) continue
+      this.active.delete(callId)
+      if (this.heldToolCallId === callId) removedHeldTool = true
+    }
+    if (removedHeldTool) {
+      this.heldActivity = null
+      this.heldToolCallId = null
+    }
+    this.thinkingActive = false
+    this.thinkingText = ''
+    this.thinkingStartedAt = 0
+    if (this.heldActivity?.group === 'thinking') {
+      this.heldActivity = null
+      this.heldToolCallId = null
+    }
+    this.assistantOutputSeen = false
   }
 
   thinkingDelta(text: string): void {
@@ -527,6 +582,7 @@ export class LiveActivityBar implements Component {
       ...(headline !== undefined ? { target: headline } : {}),
       startRef: this.thinkingStartedAt,
     }
+    this.heldToolCallId = null
   }
 
   setThinkingText(text: string): void {
@@ -548,6 +604,7 @@ export class LiveActivityBar implements Component {
       ...(headline !== undefined ? { target: headline } : {}),
       startRef: this.thinkingStartedAt,
     }
+    this.heldToolCallId = null
   }
 
   assistantDelta(text: string): void {
@@ -570,6 +627,7 @@ export class LiveActivityBar implements Component {
       this.running = true
       this.turnStartedAt = this.now()
       this.heldActivity = null
+      this.heldToolCallId = null
       this.idleSinceMs = null
     }
     this.assistantOutputSeen = false
@@ -584,6 +642,7 @@ export class LiveActivityBar implements Component {
     this.running = false
     this.turnStartedAt = 0
     this.heldActivity = null
+    this.heldToolCallId = null
     this.idleSinceMs = null
     this.wavePhase = 0
     this.calmMix = 0

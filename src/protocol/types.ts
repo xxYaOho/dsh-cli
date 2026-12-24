@@ -579,6 +579,7 @@ export const BRIDGE_METHODS = [
 export type BridgeEvent =
   | { kind: 'turn.started'; sessionId: string; turnId: string }
   | { kind: 'text.delta'; turnId: string; channel: 'assistant' | 'thinking'; text: string }
+  | { kind: 'turn.stream-reset'; turnId: string }
   | { kind: 'tool.call.delta'; turnId: string; callId: string; name?: string; argumentsDelta: string }
   | { kind: 'tool.started'; turnId: string; callId: string; name: string; argumentsJson: string }
   | {
