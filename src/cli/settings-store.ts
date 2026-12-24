@@ -38,20 +38,14 @@ export const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 const THINKING_LEVEL_SET = new Set<string>(PI_AI_THINKING_LEVELS)
 
-export const BUILTIN_PI_AI_PROVIDERS: ReadonlyArray<{
-  id: string
-  displayName: string
-  defaultApiKeyEnv: string
-}> = [
-  { id: 'anthropic', displayName: 'Anthropic', defaultApiKeyEnv: 'ANTHROPIC_API_KEY' },
-  { id: 'openai', displayName: 'OpenAI', defaultApiKeyEnv: 'OPENAI_API_KEY' },
-  { id: 'google', displayName: 'Google Gemini', defaultApiKeyEnv: 'GEMINI_API_KEY' },
-  { id: 'moonshotai', displayName: 'Moonshot AI (Kimi)', defaultApiKeyEnv: 'MOONSHOT_API_KEY' },
-  { id: 'zai', displayName: 'Z.AI (GLM)', defaultApiKeyEnv: 'ZAI_API_KEY' },
-  { id: 'openrouter', displayName: 'OpenRouter', defaultApiKeyEnv: 'OPENROUTER_API_KEY' },
-  { id: 'xai', displayName: 'xAI (Grok)', defaultApiKeyEnv: 'XAI_API_KEY' },
-  { id: 'groq', displayName: 'Groq', defaultApiKeyEnv: 'GROQ_API_KEY' },
-]
+export function deriveProviderApiKeyEnv(providerId: string): string {
+  const normalized = providerId
+    .trim()
+    .replace(/[^a-zA-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '')
+    .toUpperCase()
+  return normalized ? `${normalized}_API_KEY` : 'PROVIDER_API_KEY'
+}
 
 export function expandHomePath(raw: string, home = os.homedir()): string {
   if (raw === '~') return home

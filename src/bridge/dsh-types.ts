@@ -1,4 +1,10 @@
-import type { AskUserQuestionAnswer, AskUserQuestionItem, ApprovalOutcome, FileDiff } from '../protocol/types.js'
+import type {
+  AccountSignInPhase,
+  AskUserQuestionAnswer,
+  AskUserQuestionItem,
+  ApprovalOutcome,
+  FileDiff,
+} from '../protocol/types.js'
 
 export type DshDisposer = () => void
 
@@ -152,10 +158,87 @@ export interface DshLlmResolvedModelInfo extends DshLlmModelInfo {
   }
 }
 
+export interface DshLlmDiscoveryRequest {
+  readonly api?: string
+  readonly baseURL?: string
+  readonly apiKey?: string
+  readonly provider?: string
+}
+
+export interface DshLlmDiscoveredModel {
+  readonly id: string
+  readonly name?: string
+  readonly contextWindow?: number
+  readonly maxTokens?: number
+  readonly inputModalities?: readonly string[]
+}
+
 export interface DshLlm {
   listProviders(): readonly DshLlmProviderInfo[]
   listModels(provider: string): Promise<readonly DshLlmModelInfo[]>
   resolveModelInfo(provider: string, model: string, signal?: AbortSignal): Promise<DshLlmResolvedModelInfo>
+  discoverModels?(
+    settingsNs: string,
+    request: DshLlmDiscoveryRequest,
+    signal?: AbortSignal,
+  ): Promise<readonly DshLlmDiscoveredModel[]>
+}
+
+export interface DshAccountClientMetadata {
+  readonly version: string
+  readonly locale: string
+  readonly timezoneOffsetSeconds: number
+}
+
+export interface DshAccountAttemptView {
+  readonly id: string
+  readonly phase: AccountSignInPhase
+  readonly authorizeUrl?: string
+  readonly expiresAt?: number
+  readonly errorCode?: string
+}
+
+export interface DshAccountView {
+  readonly status: 'signed-out' | 'credential-stored'
+  readonly attempt: DshAccountAttemptView | null
+}
+
+export interface DshAccountUpdate {
+  readonly type: 'snapshot' | 'credentials-changed' | string
+  readonly state: DshAccountView
+}
+
+export type DshAccountProfileResult =
+  | {
+      readonly status: 'ready'
+      readonly value: { readonly id?: string | null; readonly name?: string | null; readonly contact?: string | null }
+    }
+  | { readonly status: 'failed' }
+
+export type DshAccountBalanceResult =
+  | {
+      readonly status: 'ready'
+      readonly value: readonly { readonly currency: 'CNY' | 'USD'; readonly balance: string }[]
+      readonly bonusWallets: readonly { readonly currency: 'CNY' | 'USD'; readonly balance: string }[]
+    }
+  | { readonly status: 'failed' }
+
+export interface DshDeepSeekAccount {
+  getState(): Promise<DshAccountView>
+  getProfile(client: DshAccountClientMetadata): Promise<DshAccountProfileResult | null>
+  getBalance(client: DshAccountClientMetadata): Promise<DshAccountBalanceResult | null>
+  startSignIn(
+    client: DshAccountClientMetadata,
+    callbackOrigin: string,
+    loginSource: 'web' | 'desktop',
+  ): Promise<DshAccountView>
+  cancelSignIn(attemptId: string): Promise<DshAccountView>
+  signOut(client: DshAccountClientMetadata): Promise<DshAccountView>
+  watch(signal: AbortSignal): AsyncIterable<DshAccountUpdate>
+}
+
+export interface DshWebServer {
+  getOrigin(): string
 }
 
 export interface DshSkillSummary {
@@ -319,6 +402,8 @@ export interface DshContext {
   readonly compaction?: DshCompaction
   readonly sessionProjections?: DshSessionProjections
   readonly loader?: DshLoader
+  readonly deepseekAccount?: DshDeepSeekAccount
+  readonly webServer?: DshWebServer
 }
 
 export function getOptionalService<T>(ctx: DshContext, key: string): T | undefined {

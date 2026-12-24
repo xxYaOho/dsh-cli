@@ -7,6 +7,7 @@
 
 import {
   decodePrintableKey,
+  isKeyRelease,
   matchesKey,
   ProcessTerminal,
   SelectList,
@@ -17,21 +18,27 @@ import {
   type SelectItem,
   type Terminal,
 } from '@earendil-works/pi-tui'
+import { openUrlInBrowser } from '../cli/browser-open.js'
+import { deriveProviderApiKeyEnv } from '../cli/settings-store.js'
 import {
-  PI_AI_PROTOCOLS,
+  PI_AI_PROTOCOL_OPTIONS,
+  type AccountAttemptSnapshot,
+  type AccountStateResult,
   type ClientEngine,
   type CredentialDescribeItem,
+  type DiscoveredModelEntry,
   type DshCliSettings,
   type McpConfigLayer,
   type McpServerStatus,
-  type PiAiProtocol,
   type PiAiThinkingLevel,
+  type ProviderCatalogEntry,
   type RuntimeInitResult,
   type SettingSection,
   type SettingsDefaults,
+  type SettingsModelEntry,
   type SettingsProviderConfig,
 } from '../protocol/types.js'
-import { paint, selectListTheme, semantic } from './theme.js'
+import { selectListTheme, semantic } from './theme.js'
 
 export interface SettingPathEntry {
   group: string
@@ -41,12 +48,6 @@ export interface SettingPathEntry {
   note?: string
 }
 
-export interface BuiltinProviderPreset {
-  id: string
-  displayName: string
-  defaultApiKeyEnv: string
-}
-
 export interface SettingAppContext {
   version: string
   initialSection: SettingSection
@@ -54,7 +55,7 @@ export interface SettingAppContext {
   homeDir?: string
   settings: DshCliSettings
   projectProviders: Record<string, SettingsProviderConfig>
-  builtinProviders: readonly BuiltinProviderPreset[]
+  openUrl?: (url: string) => Promise<boolean>
   mcpServerSources: Record<string, { layer: McpConfigLayer; filePath: string }>
   pathEntries: readonly SettingPathEntry[]
   initResult?: RuntimeInitResult
@@ -67,7 +68,7 @@ export interface SettingAppContext {
   onRequestExit?: () => Promise<void> | void
 }
 
-type NoticeKind = 'info' | 'success' | 'warning' | 'error'
+export type NoticeKind = 'info' | 'success' | 'warning' | 'error'
 
 interface ProviderViewItem {
   id: string
@@ -79,7 +80,7 @@ interface ProviderViewItem {
   error?: string
 }
 
-interface TextInputPromptState {
+export interface TextInputPromptState {
   title: string
   subtitle?: string
   label: string
@@ -89,17 +90,6 @@ interface TextInputPromptState {
   allowEmpty?: boolean
   onSubmit: (value: string) => Promise<void> | void
   onCancel: () => void
-}
-
-interface CustomProviderDraft {
-  editing: boolean
-  id: string
-  displayName: string
-  api: PiAiProtocol | string
-  baseURL: string
-  apiKeyEnv: string
-  modelsCsv: string
-  reasoningEfforts: PiAiThinkingLevel[] | false
 }
 
 const DEFAULT_KEY_ENV_BY_PROVIDER: Record<string, string> = {
@@ -138,6 +128,14 @@ const REASONING_PRESETS: Array<{ value: string; label: string; description: stri
 const PROVIDER_ID_RE = /^[a-z][a-z0-9-]*$/
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
 
+function resolveInitialReasoningEfforts(existing: SettingsProviderConfig): PiAiThinkingLevel[] | false {
+  const first = existing.models?.[0]
+  if (first && typeof first !== 'string' && first.reasoningEfforts !== undefined) {
+    return first.reasoningEfforts as PiAiThinkingLevel[] | false
+  }
+  return ['low', 'medium', 'high']
+}
+
 function abbreviateHome(fullPath: string, homeDir?: string): string {
   if (!homeDir) return fullPath
   if (fullPath === homeDir) return '~'
@@ -145,13 +143,178 @@ function abbreviateHome(fullPath: string, homeDir?: string): string {
   return fullPath
 }
 
-function defaultEnvForProvider(providerId: string, builtinProviders: readonly BuiltinProviderPreset[]): string {
-  const builtin = builtinProviders.find((b) => b.id === providerId)
-  if (builtin) return builtin.defaultApiKeyEnv
-  const known = DEFAULT_KEY_ENV_BY_PROVIDER[providerId]
-  if (known) return known
-  const norm = providerId.toUpperCase().replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '')
-  return norm ? `${norm}_API_KEY` : 'PROVIDER_API_KEY'
+function defaultEnvForProvider(providerId: string): string {
+  return DEFAULT_KEY_ENV_BY_PROVIDER[providerId] ?? deriveProviderApiKeyEnv(providerId)
+}
+
+export function formatAccountStatusLabel(state: AccountStateResult | null | undefined): string {
+  if (!state || state.status !== 'credential-stored') return '未登录'
+  const name = state.profile?.name ?? ''
+  const contact = state.profile?.contact ?? ''
+  const detail = [name, contact].filter(Boolean).join(' · ')
+  return detail ? `已登录（${detail}）` : '已登录'
+}
+
+export function formatAccountPhaseLabel(phase: AccountAttemptSnapshot['phase'] | undefined): string {
+  switch (phase) {
+    case 'initializing':
+      return '初始化授权流程'
+    case 'waiting-browser':
+      return '等待浏览器授权'
+    case 'exchanging':
+      return '正在交换令牌'
+    case 'committing':
+      return '正在写入凭据'
+    case 'succeeded':
+      return '登录成功'
+    case 'cancelled':
+      return '已取消'
+    case 'expired':
+      return '登录已过期'
+    case 'failed':
+      return '登录失败'
+    default:
+      return '准备中'
+  }
+}
+
+function isTerminalAccountPhase(phase: AccountAttemptSnapshot['phase']): boolean {
+  return phase === 'succeeded' || phase === 'cancelled' || phase === 'expired' || phase === 'failed'
+}
+
+export interface AccountSignInFlowHandle {
+  readonly done: Promise<AccountStateResult>
+  cancel: () => Promise<AccountStateResult | null>
+  dispose: () => void
+}
+
+/**
+ * Subscribe to account.updated BEFORE calling accountSignIn, buffer pre-return events,
+ * then reconcile strictly by the returned attempt.id (ignoring stale terminal events
+ * from a previous attempt and converging immediately on an already-terminal snapshot).
+ */
+export function startAccountSignInFlow(
+  engine: ClientEngine,
+  options: {
+    openUrl?: (url: string) => Promise<boolean>
+    locale?: 'zh' | 'en'
+    onUpdate?: (state: AccountStateResult) => void
+  } = {},
+): AccountSignInFlowHandle {
+  const openUrl = options.openUrl ?? openUrlInBrowser
+  let targetAttemptId: string | null = null
+  const preReturnBuffer: AccountStateResult[] = []
+  let lastRenderKey = ''
+  let openedUrl: string | null = null
+  let settled = false
+  let disposed = false
+  let unsubscribed = false
+  let cancelRequested = false
+  let resolveDone!: (state: AccountStateResult) => void
+  let rejectDone!: (err: unknown) => void
+  let markReturned!: () => void
+  const returnedSignal = new Promise<void>((resolve) => {
+    markReturned = resolve
+  })
+
+  const done = new Promise<AccountStateResult>((resolve, reject) => {
+    resolveDone = resolve
+    rejectDone = reject
+  })
+  void done.catch(() => {})
+
+  const unsubscribe = engine.onEvent((event) => {
+    if (event.kind !== 'account.updated') return
+    const state = event.state
+    if (disposed || settled) return
+    if (targetAttemptId === null) {
+      preReturnBuffer.push(state)
+      return
+    }
+    applyState(state)
+  })
+
+  function cleanupSubscription(): void {
+    if (unsubscribed) return
+    unsubscribed = true
+    unsubscribe()
+  }
+
+  function applyState(state: AccountStateResult): void {
+    const attempt = state.attempt
+    if (!attempt || attempt.id !== targetAttemptId || settled || disposed) return
+    const renderKey = `${attempt.id}:${attempt.phase}:${attempt.authorizeUrl ?? ''}:${attempt.errorCode ?? ''}:${state.status}`
+    if (renderKey !== lastRenderKey) {
+      lastRenderKey = renderKey
+      if (attempt.authorizeUrl && openedUrl !== attempt.authorizeUrl) {
+        openedUrl = attempt.authorizeUrl
+        void Promise.resolve(openUrl(attempt.authorizeUrl)).catch(() => false)
+      }
+      options.onUpdate?.(state)
+    }
+    if (isTerminalAccountPhase(attempt.phase)) {
+      settled = true
+      cleanupSubscription()
+      resolveDone(state)
+    }
+  }
+
+  void (async () => {
+    let returned: AccountStateResult
+    try {
+      returned = await engine.accountSignIn(options.locale ? { locale: options.locale } : {})
+    } catch (err) {
+      settled = true
+      disposed = true
+      cleanupSubscription()
+      markReturned()
+      rejectDone(err)
+      return
+    }
+    markReturned()
+    if (disposed || settled) return
+    targetAttemptId = returned.attempt?.id ?? null
+    if (targetAttemptId === null) {
+      settled = true
+      cleanupSubscription()
+      resolveDone(returned)
+      return
+    }
+    for (const buffered of preReturnBuffer.splice(0)) {
+      if (settled) break
+      if (buffered.attempt?.id === targetAttemptId) applyState(buffered)
+    }
+    if (!settled) applyState(returned)
+  })()
+
+  async function cancelRpc(): Promise<AccountStateResult | null> {
+    if (!targetAttemptId || settled) return null
+    try {
+      return await engine.accountCancelSignIn({ attemptId: targetAttemptId })
+    } catch {
+      return null
+    }
+  }
+
+  return {
+    done,
+    async cancel() {
+      cancelRequested = true
+      if (!targetAttemptId) {
+        void returnedSignal.then(() => {
+          if (cancelRequested && !settled && targetAttemptId) void cancelRpc()
+        })
+        return null
+      }
+      if (settled) return null
+      return cancelRpc()
+    },
+    dispose() {
+      if (disposed) return
+      disposed = true
+      cleanupSubscription()
+    },
+  }
 }
 
 function formatCredentialBadge(info: CredentialDescribeItem | undefined, apiKeyEnv: string | undefined): string {
@@ -182,10 +345,10 @@ function formatLayerLabel(layer: McpConfigLayer | undefined): string {
 type ScreenView =
   | { kind: 'home' }
   | { kind: 'provider-list' }
+  | { kind: 'provider-account' }
+  | { kind: 'provider-account-signin' }
   | { kind: 'provider-detail'; providerId: string }
-  | { kind: 'provider-add-builtin' }
-  | { kind: 'provider-custom-protocol'; draft: CustomProviderDraft }
-  | { kind: 'provider-custom-reasoning'; draft: CustomProviderDraft }
+  | { kind: 'custom-wizard' }
   | { kind: 'default-list' }
   | { kind: 'default-model' }
   | { kind: 'default-effort' }
@@ -195,7 +358,7 @@ type ScreenView =
   | { kind: 'path-list' }
   | { kind: 'text-input'; prompt: TextInputPromptState }
 
-class SettingScreenView implements Component, Focusable {
+export class SettingScreenView implements Component, Focusable {
   focused = false
   private list: SelectList | null = null
   private staticLines: string[] = []
@@ -270,6 +433,7 @@ class SettingScreenView implements Component, Focusable {
   }
 
   handleInput(data: string): void {
+    if (isKeyRelease(data)) return
     if (matchesKey(data, 'ctrl+c')) {
       this.onQuitAction?.()
       return
@@ -383,20 +547,476 @@ class SettingScreenView implements Component, Focusable {
   }
 }
 
+export interface WizardViewPort {
+  showTextPrompt(prompt: TextInputPromptState): void
+  showMenu(opts: {
+    title: string
+    subtitle?: string
+    items: SelectItem[]
+    preselectValue?: string
+    maxVisible?: number
+    footerHint?: string
+    onSelect: (item: SelectItem) => void
+  }): void
+  showStatic(opts: { title: string; subtitle?: string; lines: string[]; footerHint?: string }): void
+  setNotice(kind: NoticeKind, text: string): void
+  clearNotice(): void
+}
+
+export interface CustomProviderWizardDraft {
+  editing: boolean
+  id: string
+  displayName: string
+  api: string
+  baseURL: string
+  apiKey: string
+  apiKeyEnv: string
+  models: SettingsModelEntry[]
+  modelsCsv: string
+  reasoningEfforts: PiAiThinkingLevel[] | false
+}
+
+type WizardStep =
+  | 'id'
+  | 'protocol'
+  | 'baseUrl'
+  | 'apiKey'
+  | 'discovering'
+  | 'models'
+  | 'models-manual'
+  | 'reasoning'
+
+export interface CustomProviderWizardHooks {
+  engine?: ClientEngine
+  titlePrefix?: string
+  view: WizardViewPort
+  render: () => void
+  onCancelWizard: () => void
+  onCommitted: (result: { providerId: string; modelId: string }) => Promise<void> | void
+  persistProvider: (
+    providerId: string,
+    config: SettingsProviderConfig,
+  ) => Promise<DshCliSettings | void> | DshCliSettings | void
+}
+
+const WIZARD_FOOTER_MENU = '↑↓ 选择 · Enter 确认 · Esc 返回上一步 · Ctrl+C 退出'
+
+export class CustomProviderWizard {
+  private draft: CustomProviderWizardDraft
+  private step: WizardStep = 'id'
+  private generation = 0
+  private disposed = false
+  private committing = false
+  private discovered: DiscoveredModelEntry[] = []
+  private selectedIds = new Set<string>()
+
+  constructor(private readonly hooks: CustomProviderWizardHooks, draft?: CustomProviderWizardDraft) {
+    this.draft = draft ?? {
+      editing: false,
+      id: '',
+      displayName: '',
+      api: 'openai-completions',
+      baseURL: '',
+      apiKey: '',
+      apiKeyEnv: '',
+      models: [],
+      modelsCsv: '',
+      reasoningEfforts: ['low', 'medium', 'high'],
+    }
+  }
+
+  start(existingId?: string, existing?: SettingsProviderConfig): void {
+    if (existingId !== undefined && existing) {
+      this.draft = {
+        editing: true,
+        id: existingId,
+        displayName: existing.displayName ?? existingId,
+        api: existing.api ?? 'openai-completions',
+        baseURL: existing.baseURL ?? '',
+        apiKey: '',
+        apiKeyEnv: deriveProviderApiKeyEnv(existingId),
+        models: (existing.models ?? []).map((m) => (typeof m === 'string' ? { id: m } : { ...m })),
+        modelsCsv: (existing.models ?? [])
+          .map((m) => (typeof m === 'string' ? m : m.id))
+          .join(', '),
+        reasoningEfforts: resolveInitialReasoningEfforts(existing),
+      }
+      this.showProtocol()
+      return
+    }
+    this.promptId()
+  }
+
+  dispose(): void {
+    this.disposed = true
+    this.generation += 1
+  }
+
+  back(): void {
+    if (this.disposed) return
+    this.hooks.view.clearNotice()
+    switch (this.step) {
+      case 'id':
+        this.dispose()
+        this.hooks.onCancelWizard()
+        return
+      case 'protocol':
+        if (this.draft.editing) {
+          this.dispose()
+          this.hooks.onCancelWizard()
+        } else {
+          this.promptId()
+        }
+        return
+      case 'baseUrl':
+        this.showProtocol()
+        return
+      case 'apiKey':
+        this.promptBaseUrl()
+        return
+      case 'discovering':
+      case 'models':
+      case 'models-manual':
+        this.promptApiKey()
+        return
+      case 'reasoning':
+        if (this.discovered.length > 0) this.showDiscoveredModels()
+        else this.promptManualModels()
+        return
+    }
+  }
+
+  private title(suffix: string): string {
+    return `${this.hooks.titlePrefix ?? 'dst setting'} · Custom Provider (${this.draft.id || 'new'}) · ${suffix}`
+  }
+
+  private promptId(): void {
+    this.step = 'id'
+    this.hooks.view.showTextPrompt({
+      title: `${this.hooks.titlePrefix ?? 'dst setting'} · Add Custom API`,
+      subtitle: '步骤 1/6：输入小写 Provider ID（小写字母/数字/连字符，如 my-gw）',
+      label: 'Provider ID',
+      value: this.draft.id,
+      placeholder: 'my-gw',
+      onSubmit: (id) => {
+        if (!PROVIDER_ID_RE.test(id)) {
+          this.hooks.view.setNotice('error', 'Provider ID 须以小写字母开头，仅含小写字母、数字和连字符')
+          this.hooks.render()
+          return
+        }
+        this.draft.id = id
+        this.draft.apiKeyEnv = deriveProviderApiKeyEnv(id)
+        this.hooks.view.clearNotice()
+        this.showProtocol()
+      },
+      onCancel: () => this.back(),
+    })
+    this.hooks.render()
+  }
+
+  private showProtocol(): void {
+    this.step = 'protocol'
+    this.hooks.view.showMenu({
+      title: this.title('Protocol'),
+      subtitle: `步骤 2/6：选择消息类型（Provider: ${this.draft.id}）`,
+      items: PI_AI_PROTOCOL_OPTIONS.map((o) => ({
+        value: o.id,
+        label: o.label,
+        description: o.id,
+      })),
+      preselectValue: this.draft.api,
+      footerHint: WIZARD_FOOTER_MENU,
+      onSelect: (item) => {
+        this.draft.api = item.value
+        this.hooks.view.clearNotice()
+        this.promptBaseUrl()
+      },
+    })
+    this.hooks.render()
+  }
+
+  private promptBaseUrl(): void {
+    this.step = 'baseUrl'
+    this.hooks.view.showTextPrompt({
+      title: this.title('Base URL'),
+      subtitle: `步骤 3/6：输入网关地址（协议: ${this.draft.api}）`,
+      label: 'Base URL',
+      value: this.draft.baseURL,
+      placeholder: 'https://api.example.com/v1',
+      onSubmit: (url) => {
+        if (!/^https?:\/\/\S+$/i.test(url)) {
+          this.hooks.view.setNotice('error', 'Base URL 须以 http:// 或 https:// 开头')
+          this.hooks.render()
+          return
+        }
+        this.draft.baseURL = url
+        this.hooks.view.clearNotice()
+        this.promptApiKey()
+      },
+      onCancel: () => this.back(),
+    })
+    this.hooks.render()
+  }
+
+  private promptApiKey(): void {
+    this.step = 'apiKey'
+    this.draft.apiKeyEnv = deriveProviderApiKeyEnv(this.draft.id)
+    this.hooks.view.showTextPrompt({
+      title: this.title('API Key'),
+      subtitle: `步骤 4/6：输入 API Key（引用名 ${this.draft.apiKeyEnv}，仅存内存草稿，完成向导才写入凭据文件，可留空跳过）`,
+      label: `${this.draft.apiKeyEnv} value`,
+      value: this.draft.apiKey,
+      placeholder: '留空跳过，直接 Enter',
+      masked: true,
+      allowEmpty: true,
+      onSubmit: (secret) => {
+        this.draft.apiKey = secret
+        this.hooks.view.clearNotice()
+        void this.discoverModels()
+      },
+      onCancel: () => this.back(),
+    })
+    this.hooks.render()
+  }
+
+  private async discoverModels(): Promise<void> {
+    this.step = 'discovering'
+    const token = ++this.generation
+    this.hooks.view.showStatic({
+      title: this.title('Models'),
+      subtitle: `步骤 5/6：正在自动发现模型（${this.draft.baseURL}）…`,
+      lines: [semantic.muted('正在拉取模型列表，请稍候…'), semantic.muted('Esc 返回上一步 · Ctrl+C 退出')],
+      footerHint: WIZARD_FOOTER_MENU,
+    })
+    this.hooks.render()
+
+    let failure: string | null = null
+    let models: DiscoveredModelEntry[] = []
+    if (!this.hooks.engine) {
+      failure = '未连接模型服务'
+    } else {
+      try {
+        const res = await this.hooks.engine.discoverModels({
+          api: this.draft.api,
+          baseURL: this.draft.baseURL,
+          ...(this.draft.apiKey ? { apiKey: this.draft.apiKey } : {}),
+        })
+        models = res.models ?? []
+      } catch (err) {
+        failure = err instanceof Error ? err.message : String(err)
+      }
+    }
+
+    if (this.disposed || token !== this.generation) return
+    this.discovered = models
+    this.selectedIds = new Set(models.map((m) => m.id))
+    if (failure !== null || models.length === 0) {
+      this.hooks.view.setNotice(
+        'warning',
+        failure ? `模型自动发现失败：${failure}，请手动输入模型列表` : '网关未返回可用模型，请手动输入模型列表',
+      )
+      this.promptManualModels(false)
+      return
+    }
+    this.showDiscoveredModels('__confirm__')
+  }
+
+  private showDiscoveredModels(preselectValue = '__confirm__'): void {
+    this.step = 'models'
+    const entriesById = new Map(this.discovered.map((m) => [m.id, m]))
+    const items: SelectItem[] = [
+      {
+        value: '__confirm__',
+        label: `使用已选模型（已选 ${this.selectedIds.size}/${this.discovered.length} 个）`,
+        description: this.selectedIds.size === this.discovered.length ? '一键采用全部发现的模型' : '采用当前勾选的模型',
+      },
+      ...this.discovered.map((m) => {
+        const descParts = [
+          m.name && m.name !== m.id ? m.name : '',
+          m.contextWindow ? `ctx=${m.contextWindow}` : '',
+        ].filter(Boolean)
+        return {
+          value: `model:${m.id}`,
+          label: `${this.selectedIds.has(m.id) ? '[x]' : '[ ]'} ${m.id}`,
+          description: descParts.join(' · ') || '点击切换勾选',
+        }
+      }),
+      {
+        value: '__manual__',
+        label: '手动输入模型列表',
+        description: '使用逗号分隔自定义模型 ID',
+      },
+    ]
+    this.hooks.view.showMenu({
+      title: this.title('Models'),
+      subtitle: `步骤 5/6：已发现 ${this.discovered.length} 个模型，可全选/勾选或手动输入`,
+      items,
+      preselectValue,
+      maxVisible: 12,
+      footerHint: WIZARD_FOOTER_MENU,
+      onSelect: (item) => {
+        if (item.value === '__confirm__') {
+          if (this.selectedIds.size === 0) {
+            this.hooks.view.setNotice('error', '请至少勾选 1 个模型，或使用手动输入')
+            this.hooks.render()
+            return
+          }
+          this.draft.models = this.discovered
+            .filter((m) => this.selectedIds.has(m.id))
+            .map((m) => {
+              const extra: SettingsModelEntry = { id: m.id }
+              if (m.name !== undefined) extra.name = m.name
+              if (m.contextWindow !== undefined) extra.contextWindow = m.contextWindow
+              if (m.maxTokens !== undefined) extra.maxTokens = m.maxTokens
+              if (m.inputModalities !== undefined) extra.input = m.inputModalities
+              return extra
+            })
+          this.draft.modelsCsv = this.draft.models.map((m) => m.id).join(', ')
+          this.hooks.view.clearNotice()
+          this.showReasoning()
+          return
+        }
+        if (item.value === '__manual__') {
+          this.draft.modelsCsv = [...this.selectedIds].join(', ') || this.draft.modelsCsv
+          this.promptManualModels(true)
+          return
+        }
+        if (item.value.startsWith('model:')) {
+          const id = item.value.slice('model:'.length)
+          if (entriesById.has(id)) {
+            if (this.selectedIds.has(id)) this.selectedIds.delete(id)
+            else this.selectedIds.add(id)
+          }
+          this.showDiscoveredModels(item.value)
+        }
+      },
+    })
+    this.hooks.render()
+  }
+
+  private promptManualModels(clearNotice = true): void {
+    this.step = 'models-manual'
+    const prefill = this.draft.modelsCsv || this.draft.models.map((m) => m.id).join(', ') || [...this.selectedIds].join(', ')
+    this.hooks.view.showTextPrompt({
+      title: this.title('Models'),
+      subtitle: '步骤 5/6：输入模型 ID（多个用逗号分隔）',
+      label: 'Models',
+      value: prefill,
+      placeholder: 'gpt-4o, deepseek-chat',
+      allowEmpty: false,
+      onSubmit: (csv) => {
+        const ids = csv.split(',').map((s) => s.trim()).filter(Boolean)
+        if (ids.length === 0) {
+          this.hooks.view.setNotice('error', '至少需要填写 1 个模型 ID')
+          this.hooks.render()
+          return
+        }
+        const discoveredMap = new Map(this.discovered.map((m) => [m.id, m]))
+        this.draft.models = ids.map((id) => {
+          const found = discoveredMap.get(id)
+          const entry: SettingsModelEntry = { id }
+          if (found?.name !== undefined) entry.name = found.name
+          if (found?.contextWindow !== undefined) entry.contextWindow = found.contextWindow
+          if (found?.maxTokens !== undefined) entry.maxTokens = found.maxTokens
+          if (found?.inputModalities !== undefined) entry.input = found.inputModalities
+          return entry
+        })
+        this.draft.modelsCsv = ids.join(', ')
+        this.hooks.view.clearNotice()
+        this.showReasoning()
+      },
+      onCancel: () => this.back(),
+    })
+    if (clearNotice) this.hooks.view.clearNotice()
+    this.hooks.render()
+  }
+
+  private showReasoning(): void {
+    this.step = 'reasoning'
+    this.hooks.view.showMenu({
+      title: this.title('Reasoning'),
+      subtitle: '步骤 6/6：选择模型推理强度配置（确认后保存服务商与凭据）',
+      items: REASONING_PRESETS.map((p) => ({
+        value: p.value,
+        label: p.label,
+        description: p.description,
+      })),
+      footerHint: WIZARD_FOOTER_MENU,
+      onSelect: (item) => {
+        const preset = REASONING_PRESETS.find((p) => p.value === item.value)
+        this.draft.reasoningEfforts = preset ? preset.efforts : ['low', 'medium', 'high']
+        void this.commit()
+      },
+    })
+    this.hooks.render()
+  }
+
+  private async commit(): Promise<void> {
+    if (this.committing || this.disposed) return
+    this.committing = true
+    const apiKeyEnv = deriveProviderApiKeyEnv(this.draft.id)
+    this.draft.apiKeyEnv = apiKeyEnv
+
+    if (this.draft.apiKey && this.hooks.engine) {
+      try {
+        await this.hooks.engine.setCredential({ ref: apiKeyEnv, value: this.draft.apiKey })
+      } catch (err) {
+        this.committing = false
+        this.hooks.view.setNotice('error', `保存凭据失败: ${(err as Error).message}`)
+        this.hooks.render()
+        return
+      }
+    }
+
+    const providerConfig: SettingsProviderConfig = {
+      displayName: this.draft.displayName || this.draft.id,
+      api: this.draft.api,
+      baseURL: this.draft.baseURL,
+      apiKeyEnv,
+      models: this.draft.models.map((m) => ({
+        ...m,
+        reasoningEfforts: this.draft.reasoningEfforts,
+      })),
+    }
+
+    try {
+      await this.hooks.persistProvider(this.draft.id, providerConfig)
+    } catch (err) {
+      this.committing = false
+      this.hooks.view.setNotice('error', `保存服务商失败: ${(err as Error).message}`)
+      this.hooks.render()
+      return
+    }
+
+    const modelId = this.draft.models[0]?.id ?? ''
+    this.dispose()
+    await this.hooks.onCommitted({ providerId: this.draft.id, modelId })
+  }
+}
+
 export class DshSettingApp {
   readonly tui: TuiMainScreen
   private readonly view: SettingScreenView
   private readonly ctx: SettingAppContext
+  private readonly openUrl: (url: string) => Promise<boolean>
   private settings: DshCliSettings
+  private providers: ProviderCatalogEntry[]
+  private accountState: AccountStateResult | null = null
+  private accountSignInState: AccountStateResult | null = null
   private mcpServers: McpServerStatus[]
   private credentialInfos = new Map<string, CredentialDescribeItem>()
   private stack: ScreenView[] = []
+  private activeWizard: CustomProviderWizard | null = null
+  private activeSignInFlow: AccountSignInFlowHandle | null = null
   private started = false
   private disposed = false
+  private exiting = false
 
   constructor(ctx: SettingAppContext) {
     this.ctx = ctx
+    this.openUrl = ctx.openUrl ?? openUrlInBrowser
     this.settings = structuredClone(ctx.settings)
+    this.providers = (ctx.initResult?.providers ?? []).map((p) => structuredClone(p))
     this.mcpServers = (ctx.initResult?.mcpServers ?? []).map((s) => ({ ...s }))
 
     const terminal = ctx.terminal ?? new ProcessTerminal()
@@ -417,6 +1037,8 @@ export class DshSettingApp {
     if (this.started || this.disposed) return
     this.started = true
     await this.refreshCredentials()
+    await this.refreshAccountState()
+    if (this.disposed) return
     this.openInitialSection(this.ctx.initialSection)
     this.tui.start()
     this.tui.requestRender()
@@ -425,12 +1047,21 @@ export class DshSettingApp {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.activeSignInFlow?.dispose()
+    this.activeSignInFlow = null
+    this.activeWizard?.dispose()
+    this.activeWizard = null
     if (this.started) {
       this.tui.stop()
     }
   }
 
   private async requestExit(): Promise<void> {
+    if (this.exiting || this.disposed) return
+    this.exiting = true
+    const flow = this.activeSignInFlow
+    this.activeSignInFlow = null
+    if (flow) await flow.cancel()
     await this.dispose()
     await this.ctx.onRequestExit?.()
   }
@@ -468,7 +1099,20 @@ export class DshSettingApp {
   }
 
   private goBack(): void {
+    if (this.disposed || this.exiting) return
     this.view.clearNotice()
+    if (this.activeWizard) {
+      this.activeWizard.back()
+      return
+    }
+    const top = this.stack[this.stack.length - 1]
+    if (top?.kind === 'provider-account-signin') {
+      const flow = this.activeSignInFlow
+      this.activeSignInFlow = null
+      if (flow) void flow.cancel()
+      this.replaceTopView({ kind: 'provider-account' })
+      return
+    }
     if (this.stack.length <= 1) {
       void this.requestExit()
       return
@@ -479,12 +1123,13 @@ export class DshSettingApp {
 
   private collectProviders(): ProviderViewItem[] {
     const map = new Map<string, ProviderViewItem>()
-    for (const p of this.ctx.initResult?.providers ?? []) {
+    for (const p of this.providers) {
+      if (p.id === 'deepseek-account') continue
       map.set(p.id, {
         id: p.id,
         displayName: p.displayName ?? p.id,
         source: 'dsh',
-        apiKeyEnv: DEFAULT_KEY_ENV_BY_PROVIDER[p.id],
+        apiKeyEnv: defaultEnvForProvider(p.id),
         modelCount: p.models.length,
         ...(p.error ? { error: p.error } : {}),
       })
@@ -495,7 +1140,7 @@ export class DshSettingApp {
         id,
         displayName: spec.displayName ?? existing?.displayName ?? id,
         source: 'project',
-        apiKeyEnv: spec.apiKeyEnv ?? existing?.apiKeyEnv ?? defaultEnvForProvider(id, this.ctx.builtinProviders),
+        apiKeyEnv: spec.apiKeyEnv ?? existing?.apiKeyEnv ?? defaultEnvForProvider(id),
         config: spec,
         modelCount: existing?.modelCount ?? spec.models?.length ?? 0,
         ...(existing?.error ? { error: existing.error } : {}),
@@ -507,13 +1152,22 @@ export class DshSettingApp {
         id,
         displayName: spec.displayName ?? existing?.displayName ?? id,
         source: 'settings',
-        apiKeyEnv: spec.apiKeyEnv ?? existing?.apiKeyEnv ?? defaultEnvForProvider(id, this.ctx.builtinProviders),
+        apiKeyEnv: spec.apiKeyEnv ?? existing?.apiKeyEnv ?? defaultEnvForProvider(id),
         config: spec,
         modelCount: existing?.modelCount ?? spec.models?.length ?? 0,
         ...(existing?.error ? { error: existing.error } : {}),
       })
     }
     return [...map.values()].sort((a, b) => a.id.localeCompare(b.id))
+  }
+
+  private async refreshAccountState(): Promise<void> {
+    if (!this.ctx.engine) return
+    try {
+      this.accountState = await this.ctx.engine.accountState({ includeDetails: true })
+    } catch {
+      // Non-fatal: keep last known account status
+    }
   }
 
   private async refreshCredentials(extraRefs: string[] = []): Promise<void> {
@@ -536,6 +1190,7 @@ export class DshSettingApp {
   }
 
   private renderCurrentScreen(): void {
+    if (this.disposed) return
     const top = this.stack[this.stack.length - 1] ?? { kind: 'home' as const }
     const settingsDisplay = abbreviateHome(this.ctx.settingsPath, this.ctx.homeDir)
 
@@ -552,7 +1207,7 @@ export class DshSettingApp {
           {
             value: 'provider',
             label: 'Providers',
-            description: `${providers.length} 个提供商 · 管理内置/自定义模型 API 与密钥`,
+            description: `DeepSeek 账号（${formatAccountStatusLabel(this.accountState)}）或自定义服务商`,
           },
           {
             value: 'default',
@@ -599,14 +1254,14 @@ export class DshSettingApp {
         const providers = this.collectProviders()
         const items: SelectItem[] = [
           {
-            value: '__add_builtin__',
-            label: '+ Add built-in provider',
-            description: '添加 DSH 内置目录厂商（anthropic / openai / google / moonshotai / zai 等）',
+            value: '__deepseek_account__',
+            label: 'DeepSeek 账号',
+            description: formatAccountStatusLabel(this.accountState),
           },
           {
             value: '__add_custom__',
             label: '+ Add custom API',
-            description: '添加自定义 OpenAI / Anthropic / Gemini 兼容网关',
+            description: '添加自定义服务商（4 种显式协议 · 自动发现模型）',
           },
           ...providers.map((p): SelectItem => {
             const cred = p.apiKeyEnv ? this.credentialInfos.get(p.apiKeyEnv) : undefined
@@ -629,8 +1284,8 @@ export class DshSettingApp {
           items,
           onSelect: (item) => {
             this.view.clearNotice()
-            if (item.value === '__add_builtin__') {
-              this.pushView({ kind: 'provider-add-builtin' })
+            if (item.value === '__deepseek_account__') {
+              this.pushView({ kind: 'provider-account' })
               return
             }
             if (item.value === '__add_custom__') {
@@ -643,23 +1298,57 @@ export class DshSettingApp {
         break
       }
 
-      case 'provider-add-builtin': {
-        const configured = new Set(Object.keys(this.settings.providers ?? {}))
-        const items: SelectItem[] = this.ctx.builtinProviders.map((b) => ({
-          value: b.id,
-          label: `${b.id} (${b.displayName})`,
-          description: `${b.defaultApiKeyEnv}${configured.has(b.id) ? ' · 已配置' : ''}`,
-        }))
+      case 'provider-account': {
+        const signedIn = this.accountState?.status === 'credential-stored'
+        const statusLabel = formatAccountStatusLabel(this.accountState)
+        const items: SelectItem[] = signedIn
+          ? [
+              {
+                value: 'account-logout',
+                label: '登出 DeepSeek 账号',
+                description: '清除本地账号凭据并返回未登录状态',
+              },
+            ]
+          : [
+              {
+                value: 'account-login',
+                label: '登录 DeepSeek 账号',
+                description: '通过浏览器 OAuth 授权登录，成功后自动刷新模型目录',
+              },
+            ]
+        items.push({
+          value: 'back',
+          label: 'Back',
+          description: '返回提供商列表',
+        })
         this.view.showMenu({
-          title: 'dst setting · Providers · Add Built-in',
-          subtitle: '内置提供商自动复用 DSH pi-ai 模型目录，无需手填 URL 与模型',
+          title: 'dst setting · Providers · DeepSeek 账号',
+          subtitle: `当前状态：${statusLabel}`,
           items,
           onSelect: (item) => {
-            const preset = this.ctx.builtinProviders.find((b) => b.id === item.value)
-            if (!preset) return
-            this.promptBuiltinProvider(preset)
+            this.view.clearNotice()
+            if (item.value === 'back') {
+              this.goBack()
+              return
+            }
+            if (item.value === 'account-login') {
+              this.beginDeepSeekSignIn()
+              return
+            }
+            if (item.value === 'account-logout') {
+              void this.handleAccountSignOut()
+            }
           },
         })
+        break
+      }
+
+      case 'provider-account-signin': {
+        this.renderAccountSignInProgress(this.accountSignInState)
+        break
+      }
+
+      case 'custom-wizard': {
         break
       }
 
@@ -669,7 +1358,7 @@ export class DshSettingApp {
           this.goBack()
           return
         }
-        const keyRef = target.apiKeyEnv ?? defaultEnvForProvider(target.id, this.ctx.builtinProviders)
+        const keyRef = target.apiKeyEnv ?? defaultEnvForProvider(target.id)
         const cred = this.credentialInfos.get(keyRef)
         const items: SelectItem[] = [
           {
@@ -737,53 +1426,6 @@ export class DshSettingApp {
         break
       }
 
-      case 'provider-custom-protocol': {
-        const draft = top.draft
-        const items: SelectItem[] = PI_AI_PROTOCOLS.map((proto) => ({
-          value: proto,
-          label: proto,
-          description:
-            proto === 'openai-completions'
-              ? 'OpenAI Chat Completions（兼容大多数网关）'
-              : proto === 'openai-responses'
-                ? 'OpenAI Responses API'
-                : proto === 'anthropic-messages'
-                  ? 'Anthropic Messages API'
-                  : 'Google Gemini API（baseURL 需含 /v1beta 等版本段）',
-        }))
-        this.view.showMenu({
-          title: `dst setting · Custom Provider (${draft.id}) · Protocol`,
-          subtitle: '步骤 2/5：选择网关使用的 API 协议',
-          items,
-          preselectValue: draft.api,
-          onSelect: (item) => {
-            draft.api = item.value
-            this.promptCustomBaseUrl(draft)
-          },
-        })
-        break
-      }
-
-      case 'provider-custom-reasoning': {
-        const draft = top.draft
-        const items: SelectItem[] = REASONING_PRESETS.map((p) => ({
-          value: p.value,
-          label: p.label,
-          description: p.description,
-        }))
-        this.view.showMenu({
-          title: `dst setting · Custom Provider (${draft.id}) · Reasoning`,
-          subtitle: '步骤 5/5：选择模型推理强度配置',
-          items,
-          onSelect: (item) => {
-            const preset = REASONING_PRESETS.find((p) => p.value === item.value)
-            draft.reasoningEfforts = preset ? preset.efforts : ['low', 'medium', 'high']
-            this.finishCustomProviderDraft(draft)
-          },
-        })
-        break
-      }
-
       case 'default-list': {
         const defs = this.settings.defaults ?? {}
         const modelDisplay =
@@ -817,7 +1459,7 @@ export class DshSettingApp {
         const items: SelectItem[] = [
           { value: '__reset__', label: '(Reset to DSH default)', description: '移除默认模型覆盖' },
         ]
-        for (const p of this.ctx.initResult?.providers ?? []) {
+        for (const p of this.providers) {
           for (const m of p.models) {
             const idx = pairs.length
             pairs.push({ provider: p.id, model: m.id })
@@ -856,7 +1498,7 @@ export class DshSettingApp {
 
       case 'default-effort': {
         const defs = this.settings.defaults ?? {}
-        const matchedProvider = this.ctx.initResult?.providers.find((p) => p.id === defs.provider)
+        const matchedProvider = this.providers.find((p) => p.id === defs.provider)
         const matchedModel = matchedProvider?.models.find((m) => m.id === defs.model)
         const modelEfforts = matchedModel?.reasoning?.efforts ?? []
         const fallbackEfforts = ['off', 'low', 'medium', 'high', 'max']
@@ -1021,224 +1663,142 @@ export class DshSettingApp {
     this.tui.requestRender()
   }
 
-  private promptBuiltinProvider(preset: BuiltinProviderPreset): void {
-    const existing = this.settings.providers?.[preset.id]
-    this.pushView({
-      kind: 'text-input',
-      prompt: {
-        title: `dst setting · Add ${preset.id} (${preset.displayName})`,
-        subtitle: '步骤 1/2：配置 API Key 引用的环境变量名（仅存引用名，不存明文密钥）',
-        label: 'apiKeyEnv',
-        value: existing?.apiKeyEnv ?? preset.defaultApiKeyEnv,
-        placeholder: preset.defaultApiKeyEnv,
-        onSubmit: (apiKeyEnv) => {
-          if (!ENV_VAR_RE.test(apiKeyEnv)) {
-            this.view.setNotice('error', `非法环境变量名 "${apiKeyEnv}"（仅允许字母/数字/下划线）`)
-            this.tui.requestRender()
-            return
-          }
-          this.settings = this.ctx.onUpsertProvider(preset.id, {
-            ...existing,
-            displayName: preset.displayName,
-            apiKeyEnv,
-          })
-          this.view.setNotice('success', `已写入 provider "${preset.id}"（apiKeyEnv=${apiKeyEnv}）`)
-          // Step 2: optional secret input into ~/.dsh/.credentials.yaml
-          this.replaceTopView({
-            kind: 'text-input',
-            prompt: {
-              title: `dst setting · ${preset.id} API Key`,
-              subtitle: `步骤 2/2：可选直接保存密钥到 ~/.dsh/.credentials.yaml (${apiKeyEnv})，留空则使用环境变量`,
-              label: `${apiKeyEnv} value`,
-              value: '',
-              placeholder: '留空跳过，直接 Enter',
-              masked: true,
-              allowEmpty: true,
-              onSubmit: async (secret) => {
-                if (secret) {
-                  await this.saveCredentialValue(apiKeyEnv, secret)
-                } else {
-                  await this.refreshCredentials([apiKeyEnv])
-                }
-                // Return to provider list
-                this.stack = this.stack.filter((s) => s.kind === 'home' || s.kind === 'provider-list')
-                if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
-                this.renderCurrentScreen()
-              },
-              onCancel: () => {
-                this.stack = this.stack.filter((s) => s.kind === 'home' || s.kind === 'provider-list')
-                if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
-                this.renderCurrentScreen()
-              },
-            },
-          })
-        },
-        onCancel: () => this.goBack(),
+  private renderAccountSignInProgress(state: AccountStateResult | null): void {
+    if (this.disposed) return
+    const attempt = state?.attempt
+    const lines = [
+      `当前阶段：${formatAccountPhaseLabel(attempt?.phase)}${attempt?.phase ? ` (${attempt.phase})` : ''}`,
+    ]
+    if (attempt?.authorizeUrl) {
+      lines.push(`授权链接：${attempt.authorizeUrl}`)
+      lines.push(semantic.muted('浏览器未自动打开时，请手动复制上方链接完成授权'))
+    }
+    if (attempt?.expiresAt) {
+      lines.push(semantic.muted(`链接有效期至：${new Date(attempt.expiresAt).toLocaleTimeString()}`))
+    }
+    if (attempt?.errorCode) {
+      lines.push(semantic.error(`错误码：${attempt.errorCode}`))
+    }
+    this.view.showStatic({
+      title: 'dst setting · DeepSeek 账号登录',
+      subtitle: '登录成功后将自动刷新 deepseek-account 模型目录',
+      lines,
+      footerHint: 'Esc 取消登录并返回 · Ctrl+C 取消并退出',
+    })
+    this.tui.requestRender()
+  }
+
+  private beginDeepSeekSignIn(): void {
+    const engine = this.ctx.engine
+    if (!engine) {
+      this.view.setNotice('error', '未连接 DSH 账号服务，无法登录（离线模式）')
+      this.tui.requestRender()
+      return
+    }
+    this.activeSignInFlow?.dispose()
+    this.accountSignInState = null
+    this.replaceTopView({ kind: 'provider-account-signin' })
+    const flow = startAccountSignInFlow(engine, {
+      openUrl: this.openUrl,
+      onUpdate: (state) => {
+        if (this.disposed || this.activeSignInFlow !== flow) return
+        this.accountSignInState = state
+        this.renderAccountSignInProgress(state)
       },
     })
+    this.activeSignInFlow = flow
+    this.renderAccountSignInProgress(null)
+
+    void flow.done
+      .then(async (finalState) => {
+        if (this.disposed || this.activeSignInFlow !== flow) return
+        this.activeSignInFlow = null
+        const phase = finalState.attempt?.phase
+        await this.refreshAccountState()
+        if (phase === 'succeeded') {
+          try {
+            const refreshed = await engine.refreshProviders()
+            this.providers = refreshed.providers
+          } catch (err) {
+            this.view.setNotice('warning', `登录成功，但刷新模型目录失败：${(err as Error).message}`)
+          }
+          if (this.disposed) return
+          this.replaceTopView({ kind: 'provider-account' })
+          this.view.setNotice('success', 'DeepSeek 账号登录成功，模型目录已刷新')
+          this.renderCurrentScreen()
+          return
+        }
+        if (this.disposed) return
+        this.replaceTopView({ kind: 'provider-account' })
+        if (phase === 'cancelled') {
+          this.view.setNotice('info', '已取消 DeepSeek 登录，可重新发起或返回')
+        } else if (phase === 'expired') {
+          this.view.setNotice('warning', 'DeepSeek 登录链接已过期，请重新登录')
+        } else {
+          this.view.setNotice('error', `DeepSeek 登录失败：${finalState.attempt?.errorCode ?? '未知错误'}`)
+        }
+        this.renderCurrentScreen()
+      })
+      .catch((err: unknown) => {
+        if (this.disposed || this.activeSignInFlow !== flow) return
+        this.activeSignInFlow = null
+        this.replaceTopView({ kind: 'provider-account' })
+        this.view.setNotice('error', `DeepSeek 登录失败：${(err as Error).message}`)
+        this.renderCurrentScreen()
+      })
+  }
+
+  private async handleAccountSignOut(): Promise<void> {
+    if (!this.ctx.engine) {
+      this.view.setNotice('error', '未连接 DSH 账号服务，无法登出（离线模式）')
+      this.tui.requestRender()
+      return
+    }
+    try {
+      await this.ctx.engine.accountSignOut({})
+      await this.refreshAccountState()
+      if (this.disposed) return
+      this.renderCurrentScreen()
+      this.view.setNotice('success', '已登出 DeepSeek 账号')
+      this.tui.requestRender()
+    } catch (err) {
+      if (this.disposed) return
+      this.view.setNotice('error', `登出失败：${(err as Error).message}`)
+      this.tui.requestRender()
+    }
   }
 
   private startCustomProviderWizard(existingId?: string, existing?: SettingsProviderConfig): void {
-    const modelsCsv = (existing?.models ?? [])
-      .map((m) => (typeof m === 'string' ? m : m.id))
-      .join(', ')
-    const draft: CustomProviderDraft = {
-      editing: existingId !== undefined,
-      id: existingId ?? '',
-      displayName: existing?.displayName ?? '',
-      api: existing?.api ?? 'openai-completions',
-      baseURL: existing?.baseURL ?? '',
-      apiKeyEnv: existing?.apiKeyEnv ?? '',
-      modelsCsv,
-      reasoningEfforts: ['low', 'medium', 'high'],
-    }
-
-    if (draft.editing) {
-      this.pushView({ kind: 'provider-custom-protocol', draft })
-      return
-    }
-
-    this.pushView({
-      kind: 'text-input',
-      prompt: {
-        title: 'dst setting · Add Custom API',
-        subtitle: '步骤 1/5：输入小写 Provider ID（如 my-gateway）',
-        label: 'Provider ID',
-        value: draft.id,
-        placeholder: 'my-gateway',
-        onSubmit: (id) => {
-          if (!PROVIDER_ID_RE.test(id)) {
-            this.view.setNotice('error', 'Provider ID 须以小写字母开头，仅含小写字母、数字和连字符')
-            this.tui.requestRender()
-            return
-          }
-          draft.id = id
-          if (!draft.apiKeyEnv) draft.apiKeyEnv = defaultEnvForProvider(id, this.ctx.builtinProviders)
-          this.view.clearNotice()
-          this.replaceTopView({ kind: 'provider-custom-protocol', draft })
-        },
-        onCancel: () => this.goBack(),
+    this.pushView({ kind: 'custom-wizard' })
+    const wizard = new CustomProviderWizard({
+      ...(this.ctx.engine ? { engine: this.ctx.engine } : {}),
+      view: this.view,
+      render: () => {
+        if (!this.disposed) this.tui.requestRender()
+      },
+      onCancelWizard: () => {
+        this.activeWizard = null
+        this.stack = this.stack.filter((s) => s.kind !== 'custom-wizard')
+        if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
+        this.renderCurrentScreen()
+      },
+      onCommitted: async (result) => {
+        this.activeWizard = null
+        await this.refreshCredentials([deriveProviderApiKeyEnv(result.providerId)])
+        if (this.disposed) return
+        this.stack = this.stack.filter((s) => s.kind !== 'custom-wizard')
+        if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
+        this.renderCurrentScreen()
+        this.view.setNotice('success', `已保存自定义 provider "${result.providerId}"，下次启动 dst 生效`)
+        this.tui.requestRender()
+      },
+      persistProvider: (providerId, config) => {
+        this.settings = this.ctx.onUpsertProvider(providerId, config)
+        return this.settings
       },
     })
-  }
-
-  private promptCustomBaseUrl(draft: CustomProviderDraft): void {
-    this.replaceTopView({
-      kind: 'text-input',
-      prompt: {
-        title: `dst setting · Custom Provider (${draft.id}) · Base URL`,
-        subtitle: `步骤 3/5：输入网关地址（协议: ${draft.api}）`,
-        label: 'Base URL',
-        value: draft.baseURL,
-        placeholder: 'https://api.example.com/v1',
-        onSubmit: (url) => {
-          if (!/^https?:\/\/\S+$/i.test(url)) {
-            this.view.setNotice('error', 'Base URL 须以 http:// 或 https:// 开头')
-            this.tui.requestRender()
-            return
-          }
-          draft.baseURL = url
-          this.view.clearNotice()
-          this.promptCustomApiKeyEnv(draft)
-        },
-        onCancel: () => this.goBack(),
-      },
-    })
-  }
-
-  private promptCustomApiKeyEnv(draft: CustomProviderDraft): void {
-    const suggested = draft.apiKeyEnv || defaultEnvForProvider(draft.id, this.ctx.builtinProviders)
-    this.replaceTopView({
-      kind: 'text-input',
-      prompt: {
-        title: `dst setting · Custom Provider (${draft.id}) · API Key Ref`,
-        subtitle: '步骤 4/5：输入凭据引用环境变量名（不存明文）',
-        label: 'apiKeyEnv',
-        value: suggested,
-        placeholder: suggested,
-        onSubmit: (ref) => {
-          if (!ENV_VAR_RE.test(ref)) {
-            this.view.setNotice('error', `非法环境变量名 "${ref}"`)
-            this.tui.requestRender()
-            return
-          }
-          draft.apiKeyEnv = ref
-          this.view.clearNotice()
-          this.promptCustomModels(draft)
-        },
-        onCancel: () => this.goBack(),
-      },
-    })
-  }
-
-  private promptCustomModels(draft: CustomProviderDraft): void {
-    this.replaceTopView({
-      kind: 'text-input',
-      prompt: {
-        title: `dst setting · Custom Provider (${draft.id}) · Models`,
-        subtitle: '步骤 4.5/5：输入模型 ID（多个用逗号分隔）',
-        label: 'Models',
-        value: draft.modelsCsv,
-        placeholder: 'gpt-4o, deepseek-chat',
-        onSubmit: (csv) => {
-          const models = csv.split(',').map((s) => s.trim()).filter(Boolean)
-          if (models.length === 0) {
-            this.view.setNotice('error', '至少需要填写 1 个模型 ID')
-            this.tui.requestRender()
-            return
-          }
-          draft.modelsCsv = models.join(', ')
-          this.view.clearNotice()
-          this.replaceTopView({ kind: 'provider-custom-reasoning', draft })
-        },
-        onCancel: () => this.goBack(),
-      },
-    })
-  }
-
-  private finishCustomProviderDraft(draft: CustomProviderDraft): void {
-    const modelIds = draft.modelsCsv.split(',').map((s) => s.trim()).filter(Boolean)
-    const providerConfig: SettingsProviderConfig = {
-      displayName: draft.displayName || draft.id,
-      api: draft.api,
-      baseURL: draft.baseURL,
-      apiKeyEnv: draft.apiKeyEnv,
-      models: modelIds.map((id) => ({
-        id,
-        reasoningEfforts: draft.reasoningEfforts,
-      })),
-    }
-    this.settings = this.ctx.onUpsertProvider(draft.id, providerConfig)
-    this.view.setNotice('success', `已保存自定义 provider "${draft.id}"，下次启动 dst 生效`)
-
-    // Offer immediate API key storage into ~/.dsh/.credentials.yaml
-    this.replaceTopView({
-      kind: 'text-input',
-      prompt: {
-        title: `dst setting · ${draft.id} API Key`,
-        subtitle: `可选：立即保存密钥到 ~/.dsh/.credentials.yaml (${draft.apiKeyEnv})，留空走环境变量`,
-        label: `${draft.apiKeyEnv} value`,
-        value: '',
-        placeholder: '留空跳过，直接 Enter',
-        masked: true,
-        allowEmpty: true,
-        onSubmit: async (secret) => {
-          if (secret) {
-            await this.saveCredentialValue(draft.apiKeyEnv, secret)
-          } else {
-            await this.refreshCredentials([draft.apiKeyEnv])
-          }
-          this.stack = this.stack.filter((s) => s.kind === 'home' || s.kind === 'provider-list')
-          if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
-          this.renderCurrentScreen()
-        },
-        onCancel: () => {
-          this.stack = this.stack.filter((s) => s.kind === 'home' || s.kind === 'provider-list')
-          if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
-          this.renderCurrentScreen()
-        },
-      },
-    })
+    this.activeWizard = wizard
+    wizard.start(existingId, existing)
   }
 
   private promptCredentialSecret(ref: string, providerId: string): void {
@@ -1283,9 +1843,11 @@ export class DshSettingApp {
     try {
       const res = await this.ctx.engine.setCredential({ ref, value: null })
       this.credentialInfos.set(ref, res.info)
+      if (this.disposed) return
       this.view.setNotice('success', `已清除 ${ref} 的存储凭据（已回退环境变量）`)
       this.renderCurrentScreen()
     } catch (err) {
+      if (this.disposed) return
       this.view.setNotice('error', `清除凭据失败: ${(err as Error).message}`)
       this.tui.requestRender()
     }
@@ -1302,6 +1864,7 @@ export class DshSettingApp {
     try {
       const res = await this.ctx.engine.getMcpStatus({ restart: name })
       this.mcpServers = res.servers.map((s) => ({ ...s }))
+      if (this.disposed) return
       const target = this.mcpServers.find((s) => s.name === name)
       this.view.setNotice(
         target?.status === 'failed' ? 'error' : 'success',
@@ -1309,6 +1872,7 @@ export class DshSettingApp {
       )
       this.renderCurrentScreen()
     } catch (err) {
+      if (this.disposed) return
       this.view.setNotice('error', `重启 MCP "${name}" 失败: ${(err as Error).message}`)
       this.tui.requestRender()
     }

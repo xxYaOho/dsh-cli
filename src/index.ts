@@ -1,7 +1,8 @@
 /**
  * Top-level entrypoint wiring CLI args, multi-layer MCP compilation,
- * standalone `dst setting` inline TUI, DSH POSIX process-group supervisor,
- * and @earendil-works/pi-tui inline chat app.
+ * standalone `dst login`/`logout` auth commands, `dst setting` inline TUI,
+ * DSH POSIX process-group supervisor, deterministic provider fallback,
+ * first-run onboarding, and @earendil-works/pi-tui inline chat app.
  *
  * Never enters TTY raw mode until argument validation, MCP compilation,
  * backend handshake, and initial session creation/resume all succeed.
@@ -20,7 +21,6 @@ import {
 import { compileProjectMcp } from './cli/mcp-compiler.js'
 import { DSH_CLI_PROFILE_NAME } from './cli/profile-bootstrap.js'
 import {
-  BUILTIN_PI_AI_PROVIDERS,
   loadProjectConfig,
   loadUserSettings,
   removeUserProvider,
@@ -31,15 +31,25 @@ import {
 import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
 import { detectTerminalLocale } from './protocol/locale.js'
 import {
+  type AccountStateResult,
   type DshCliSettings,
   type LaunchConfig,
   type ModelSelectionOverride,
+  type ProviderCatalogEntry,
   type SessionCreateResult,
   type SessionResumeResult,
   type SettingsDefaults,
+  type SettingsProviderConfig,
 } from './protocol/types.js'
 import { DshTuiApp } from './tui/app.js'
-import { DshSettingApp, buildSettingPathEntries } from './tui/setting-app.js'
+import { DshOnboardingApp } from './tui/onboarding.js'
+import {
+  DshSettingApp,
+  buildSettingPathEntries,
+  formatAccountPhaseLabel,
+  startAccountSignInFlow,
+  type AccountSignInFlowHandle,
+} from './tui/setting-app.js'
 
 export interface RunCliOptions {
   cwd?: string
@@ -52,6 +62,10 @@ export interface RunCliOptions {
   attachProcessHandlers?: boolean
   keepLogsOnExit?: boolean
   presetFiles?: string[]
+  /** Browser opener override (used by `dst login`, `dst setting`, and onboarding). */
+  openUrl?: (url: string) => Promise<boolean>
+  /** Explicit TTY decision for first-run onboarding (default: options.terminal present or real stdio TTY). */
+  isTty?: boolean
 }
 
 export interface RunCliResult {
@@ -69,6 +83,112 @@ export interface RunCliResult {
 
 function hasAnySelection(sel: ModelSelectionOverride): boolean {
   return sel.provider !== undefined || sel.model !== undefined || sel.effort !== undefined
+}
+
+function readRepeatedFlagValue(argv: readonly string[], flag: string): string | undefined {
+  let found: string | undefined
+  for (let i = 0; i < argv.length; i += 1) {
+    if (argv[i] === flag) {
+      const next = argv[i + 1]
+      if (next !== undefined && !next.startsWith('-')) found = next
+    }
+  }
+  return found
+}
+
+export interface ProviderResolutionInput {
+  providers: readonly ProviderCatalogEntry[]
+  cliOverride: ModelSelectionOverride
+  projectDefaults: SettingsDefaults
+  userDefaults: SettingsDefaults
+  providerConfigs: Record<string, SettingsProviderConfig>
+  accountStatus: AccountStateResult['status']
+  configuredRefs: ReadonlySet<string>
+}
+
+export type ProviderResolution =
+  | { kind: 'selection'; selection: ModelSelectionOverride }
+  | { kind: 'onboarding' }
+
+/**
+ * Decisions 2 deterministic order:
+ * CLI/Env override > project config > last defaults.provider (usable) >
+ * deepseek-account (credential-stored) > first usable custom provider by sorted ID > onboarding.
+ */
+export function resolveDefaultProviderSelection(input: ProviderResolutionInput): ProviderResolution {
+  const byId = new Map(input.providers.map((entry) => [entry.id, entry]))
+  const effortPatch = input.cliOverride.effort !== undefined ? { effort: input.cliOverride.effort } : {}
+
+  const customUsable = (providerId: string): boolean => {
+    if (providerId === 'deepseek-account' || providerId === 'deepseek-official') return false
+    const entry = byId.get(providerId)
+    if (!entry || entry.error !== undefined || entry.models.length === 0) return false
+    const apiKeyEnv = input.providerConfigs[providerId]?.apiKeyEnv
+    if (apiKeyEnv && !input.configuredRefs.has(apiKeyEnv)) return false
+    return true
+  }
+
+  const generalUsable = (providerId: string): boolean => {
+    if (providerId === 'deepseek-account') return input.accountStatus === 'credential-stored'
+    if (providerId === 'deepseek-official') return false
+    return customUsable(providerId)
+  }
+
+  const modelFor = (providerId: string, preferred?: string): string | undefined => {
+    if (preferred) return preferred
+    const first = byId.get(providerId)?.models[0]?.id
+    if (first) return first
+    return providerId === 'deepseek-account' ? 'deepseek-flash' : undefined
+  }
+
+  if (input.cliOverride.provider !== undefined) {
+    const model = modelFor(input.cliOverride.provider, input.cliOverride.model)
+    return {
+      kind: 'selection',
+      selection: {
+        provider: input.cliOverride.provider,
+        ...(model !== undefined ? { model } : {}),
+        ...effortPatch,
+      },
+    }
+  }
+
+  const projectProvider = input.projectDefaults.provider
+  if (projectProvider && generalUsable(projectProvider)) {
+    const model = modelFor(projectProvider, input.projectDefaults.model)
+    if (model !== undefined) {
+      return { kind: 'selection', selection: { provider: projectProvider, model, ...effortPatch } }
+    }
+  }
+
+  const userProvider = input.userDefaults.provider
+  if (userProvider && generalUsable(userProvider)) {
+    const model = modelFor(userProvider, input.userDefaults.model)
+    if (model !== undefined) {
+      return { kind: 'selection', selection: { provider: userProvider, model, ...effortPatch } }
+    }
+  }
+
+  if (input.accountStatus === 'credential-stored') {
+    return {
+      kind: 'selection',
+      selection: { provider: 'deepseek-account', model: modelFor('deepseek-account') ?? 'deepseek-flash', ...effortPatch },
+    }
+  }
+
+  const firstCustom = input.providers
+    .map((entry) => entry.id)
+    .filter((id) => customUsable(id))
+    .sort()
+    .at(0)
+  if (firstCustom) {
+    const model = modelFor(firstCustom)
+    if (model !== undefined) {
+      return { kind: 'selection', selection: { provider: firstCustom, model, ...effortPatch } }
+    }
+  }
+
+  return { kind: 'onboarding' }
 }
 
 async function initializeSession(
@@ -144,6 +264,141 @@ async function initializeSession(
   return session
 }
 
+function formatAuthFailureReason(state: AccountStateResult): string {
+  const phase = state.attempt?.phase
+  switch (phase) {
+    case 'cancelled':
+      return '本次授权已取消，可重新执行 dst login 重试。'
+    case 'expired':
+      return '授权链接已过期或登录超时，可重新执行 dst login 重试。'
+    case 'failed':
+      return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dst login 重试。`
+    default:
+      return state.status === 'signed-out'
+        ? '未获取到有效登录凭据，请重新执行 dst login 重试。'
+        : `登录未处于成功状态（${phase ?? '无进行中授权'}）。`
+  }
+}
+
+async function runAuthMode(
+  config: LaunchConfig,
+  options: RunCliOptions,
+  writeOut: (text: string) => void,
+  writeErr: (text: string) => void,
+  attachHandlers: boolean,
+  locale: 'zh' | 'en',
+): Promise<RunCliResult> {
+  const command = config.authCommand ?? 'login'
+  const needsWebServer = command === 'login'
+  const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
+  const supervisor = new DshSupervisor({
+    config: { ...config, enableWebServer: needsWebServer },
+    mcpServers: compiledMcp.servers,
+    env: options.env,
+    keepLogsOnExit: options.keepLogsOnExit,
+    enableWebServer: needsWebServer,
+  })
+  const backend = await supervisor.start()
+
+  let closed = false
+  const shutdownOnce = async (): Promise<void> => {
+    if (closed) return
+    closed = true
+    await backend.shutdown()
+  }
+
+  let activeFlow: AccountSignInFlowHandle | null = null
+  const removeSignalHandlers = (): void => {
+    if (!attachHandlers) return
+    process.off('SIGINT', onSignal)
+    process.off('SIGTERM', onSignal)
+    process.off('SIGHUP', onSignal)
+  }
+  const onSignal = (): void => {
+    void (async () => {
+      if (activeFlow) await activeFlow.cancel().catch(() => null)
+      removeSignalHandlers()
+      await shutdownOnce()
+    })().finally(() => {
+      process.exitCode = 1
+    })
+  }
+  if (attachHandlers) {
+    process.once('SIGINT', onSignal)
+    process.once('SIGTERM', onSignal)
+    process.once('SIGHUP', onSignal)
+  }
+
+  const finishEarly = async (
+    exitCode: number,
+    shutdownFirst: boolean,
+  ): Promise<RunCliResult> => {
+    removeSignalHandlers()
+    if (shutdownFirst) await shutdownOnce().catch(() => undefined)
+    return {
+      exitCode,
+      earlyExit: true,
+      config,
+      done: Promise.resolve(),
+      close: shutdownOnce,
+    }
+  }
+
+  try {
+    const engine = backend.engine
+    if (command === 'logout') {
+      await engine.accountSignOut({ locale })
+      writeOut('已退出 DeepSeek 账号登录：本机账号凭据已清除，并已尽力通知平台撤销。\n')
+      return await finishEarly(0, true)
+    }
+
+    const initialState = await engine.accountState({ includeDetails: true, locale })
+    if (initialState.status === 'credential-stored') {
+      const contact = initialState.profile?.contact || initialState.profile?.name || ''
+      writeOut(
+        `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dst logout 可退出登录。\n`,
+      )
+      return await finishEarly(0, true)
+    }
+
+    writeOut('正在发起 DeepSeek 账号登录授权…\n')
+    let lastLine = ''
+    const flow = startAccountSignInFlow(engine, {
+      ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+      locale,
+      onUpdate: (state) => {
+        const attempt = state.attempt
+        if (!attempt) return
+        const line = `${attempt.phase}:${attempt.authorizeUrl ?? ''}:${attempt.errorCode ?? ''}`
+        if (line === lastLine) return
+        lastLine = line
+        writeOut(`登录进度：${formatAccountPhaseLabel(attempt.phase)} (${attempt.phase})\n`)
+        if (attempt.authorizeUrl) {
+          writeOut(`授权链接：${attempt.authorizeUrl}\n若浏览器未自动打开，请复制上方链接在浏览器中完成授权。\n`)
+        }
+      },
+    })
+    activeFlow = flow
+    const finalState = await flow.done
+    activeFlow = null
+    flow.dispose()
+
+    if (finalState.status === 'credential-stored' || finalState.attempt?.phase === 'succeeded') {
+      writeOut('DeepSeek 账号登录成功，凭据已写入本机凭据库。\n')
+      return await finishEarly(0, true)
+    }
+
+    writeErr(`登录未完成：${formatAuthFailureReason(finalState)}\n`)
+    return await finishEarly(1, true)
+  } catch (err) {
+    activeFlow?.dispose()
+    activeFlow = null
+    const msg = err instanceof Error ? err.message : String(err)
+    writeErr(`dst ${command} 失败：${msg}\n`)
+    return await finishEarly(1, true)
+  }
+}
+
 async function runSettingMode(
   config: LaunchConfig,
   options: RunCliOptions,
@@ -182,10 +437,11 @@ async function runSettingMode(
   let backend: RunningBackend | undefined
   if (needsBackend) {
     const supervisor = new DshSupervisor({
-      config,
+      config: { ...config, enableWebServer: true },
       mcpServers: compiledMcp.servers,
       env: options.env,
       keepLogsOnExit: options.keepLogsOnExit,
+      enableWebServer: true,
     })
     backend = await supervisor.start()
   }
@@ -285,7 +541,7 @@ async function runSettingMode(
     homeDir: home,
     settings: loadedUser.settings,
     projectProviders: loadedProject.settings.providers ?? {},
-    builtinProviders: BUILTIN_PI_AI_PROVIDERS,
+    ...(options.openUrl ? { openUrl: options.openUrl } : {}),
     mcpServerSources: compiledMcp.serverSources,
     pathEntries,
     ...(backend ? { initResult: backend.initResult, engine: backend.engine } : {}),
@@ -326,8 +582,8 @@ export async function runCli(
     env: options.env,
     homedir: options.homedir,
   })
-
-  const locale = detectTerminalLocale(options.env)
+  const parseEnv = options.env ?? process.env
+  const locale = detectTerminalLocale(parseEnv)
 
   if (config.showHelp) {
     writeOut(`${formatHelpText(locale)}\n`)
@@ -339,20 +595,53 @@ export async function runCli(
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
+  if (config.authCommand) {
+    return runAuthMode(config, options, writeOut, writeErr, attachHandlers, locale)
+  }
+
   if (config.settingCommand) {
     return runSettingMode(config, options, writeErr, attachHandlers)
   }
 
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
+  const legacyPrefsPath = config.legacyPrefsPath ?? resolveLegacyPrefsPath(options.homedir ?? os.homedir())
+  const loadedProject = loadProjectConfig(config.resolvedCwd)
+  const cliProvider =
+    readRepeatedFlagValue(argv, '--provider') ?? (parseEnv.DSH_CLI_PROVIDER?.trim() || undefined)
+  const cliModel =
+    readRepeatedFlagValue(argv, '--model') ??
+    readRepeatedFlagValue(argv, '-m') ??
+    (parseEnv.DSH_CLI_MODEL?.trim() || undefined)
+  const cliEffort =
+    readRepeatedFlagValue(argv, '--effort') ??
+    readRepeatedFlagValue(argv, '-e') ??
+    (parseEnv.DSH_CLI_EFFORT?.trim() || undefined)
+  const cliOverride: ModelSelectionOverride = {
+    ...(cliProvider !== undefined ? { provider: cliProvider } : {}),
+    ...(cliModel !== undefined ? { model: cliModel } : {}),
+    ...(cliEffort !== undefined ? { effort: cliEffort } : {}),
+  }
 
-  const supervisor = new DshSupervisor({
-    config,
-    mcpServers: compiledMcp.servers,
-    env: options.env,
-    keepLogsOnExit: options.keepLogsOnExit,
-  })
+  const credentialsPath = path.join(config.dshHome, '.credentials.yaml')
+  const preemptiveWebServer =
+    Object.keys(config.providers ?? {}).length === 0 &&
+    !config.customRoute &&
+    cliProvider === undefined &&
+    !fs.existsSync(credentialsPath)
 
-  const backend = await supervisor.start()
+  const startBackend = async (enableWebServer: boolean): Promise<RunningBackend> => {
+    const supervisor = new DshSupervisor({
+      config: { ...config, enableWebServer },
+      mcpServers: compiledMcp.servers,
+      env: options.env,
+      keepLogsOnExit: options.keepLogsOnExit,
+      enableWebServer,
+    })
+    return supervisor.start()
+  }
+
+  let activeBackend = await startBackend(preemptiveWebServer)
+  let activeConfig: LaunchConfig = config
 
   let resolveDone!: () => void
   const done = new Promise<void>((r) => {
@@ -363,6 +652,7 @@ export async function runCli(
   let fatalReported = false
   let fatalMessage: string | null = null
   let appRef: DshTuiApp | null = null
+  let onboardingAppRef: DshOnboardingApp | null = null
 
   const removeSignalHandlers = (): void => {
     if (!attachHandlers) return
@@ -378,11 +668,14 @@ export async function runCli(
     closingPromise = (async () => {
       removeSignalHandlers()
       try {
+        if (onboardingAppRef) {
+          await onboardingAppRef.dispose()
+        }
         if (appRef) {
           await appRef.dispose()
         }
       } finally {
-        await backend.shutdown()
+        await activeBackend.shutdown()
       }
     })().finally(() => {
       if (fatalMessage !== null) {
@@ -417,51 +710,178 @@ export async function runCli(
     process.once('unhandledRejection', onFatal)
   }
 
-  let initialSession: SessionCreateResult | SessionResumeResult
+  let sessionConfig: LaunchConfig
   try {
-    initialSession = await initializeSession(backend, config)
-  } catch (err) {
-    removeSignalHandlers()
-    await backend.shutdown()
-    throw err
-  }
-
-  const app = new DshTuiApp(backend.engine, backend.initResult, initialSession, {
-    version: readCliVersion(),
-    terminal: options.terminal,
-    locale,
-    ephemeral: config.ephemeral,
-    homeDir: options.homedir,
-    presetFiles: options.presetFiles,
-    onSavePrefs: (prefs) => {
-      saveUserPrefs(config.configDir, prefs, {
-        ephemeral: config.ephemeral,
-        legacyPrefsPath: config.legacyPrefsPath,
-      })
-    },
-    onRequestExit: async () => {
-      await closeAll()
-    },
-  })
-  appRef = app
-
-  // Only take over TTY once every startup check, handshake and session init succeeded
-  app.start()
-
-  if (backend.warnings.length > 0) {
-    for (const warning of backend.warnings) {
-      app.transcript.appendNotice(`[warn] ${warning}`)
+    let accountState: AccountStateResult
+    try {
+      accountState = await activeBackend.engine.accountState({ includeDetails: false })
+    } catch {
+      accountState = { status: 'signed-out', attempt: null, webServerReady: false }
     }
-    app.tui.requestRender()
-  }
 
-  return {
-    exitCode: 0,
-    earlyExit: false,
-    config,
-    backend,
-    app,
-    done,
-    close: closeAll,
+    const providers = activeBackend.initResult.providers
+    const providerConfigs = activeConfig.providers ?? {}
+    const refs = new Set<string>()
+    for (const entry of providers) {
+      if (entry.id === 'deepseek-account' || entry.id === 'deepseek-official') continue
+      if (entry.models.length === 0 || entry.error !== undefined) continue
+      const apiKeyEnv = providerConfigs[entry.id]?.apiKeyEnv
+      if (apiKeyEnv) refs.add(apiKeyEnv)
+    }
+    const configuredRefs = new Set<string>()
+    if (refs.size > 0) {
+      try {
+        const described = await activeBackend.engine.describeCredentials({ refs: [...refs].sort() })
+        for (const [ref, info] of Object.entries(described.items)) {
+          if (info.configured) configuredRefs.add(ref)
+        }
+      } catch {
+        // Leave configuredRefs empty so key-requiring providers are not treated as ready.
+      }
+    }
+
+    const loadedUser = loadUserSettings(activeConfig.configDir, { legacyPrefsPath })
+    const resolution = resolveDefaultProviderSelection({
+      providers,
+      cliOverride,
+      projectDefaults: loadedProject.settings.defaults ?? {},
+      userDefaults: loadedUser.settings.defaults ?? {},
+      providerConfigs,
+      accountStatus: accountState.status,
+      configuredRefs,
+    })
+
+    if (resolution.kind === 'selection') {
+      sessionConfig = { ...activeConfig, selection: resolution.selection }
+    } else {
+      const isTty =
+        options.isTty ??
+        (options.terminal !== undefined || Boolean(process.stdin.isTTY && process.stdout.isTTY))
+      if (!isTty) {
+        writeOut(
+          [
+            '当前尚未配置可用的模型服务，请先完成初始化：',
+            '  1. 登录 DeepSeek 账号：dst login',
+            '  2. 或添加自定义模型服务商：dst setting provider',
+            '',
+          ].join('\n'),
+        )
+        removeSignalHandlers()
+        await activeBackend.shutdown()
+        return { exitCode: 1, earlyExit: true, config: activeConfig, done: Promise.resolve(), close: async () => {} }
+      }
+
+      if (!accountState.webServerReady) {
+        await activeBackend.shutdown()
+        activeBackend = await startBackend(true)
+      }
+
+      const onboardingApp = new DshOnboardingApp({
+        engine: activeBackend.engine,
+        configDir: activeConfig.configDir,
+        version: readCliVersion(),
+        locale,
+        ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+        ...(options.terminal ? { terminal: options.terminal } : {}),
+        onUpsertProvider: (id, spec) =>
+          upsertUserProvider(activeConfig.configDir, id, spec, { legacyPrefsPath }),
+      })
+      onboardingAppRef = onboardingApp
+      const outcome = await onboardingApp.run()
+      onboardingAppRef = null
+
+      if (outcome.outcome === 'cancelled') {
+        await closeAll()
+        return {
+          exitCode: 0,
+          earlyExit: true,
+          config: activeConfig,
+          done: Promise.resolve(),
+          close: closeAll,
+        }
+      }
+
+      if (outcome.outcome === 'deepseek-account') {
+        const refreshed = await activeBackend.engine.refreshProviders()
+        activeBackend = {
+          ...activeBackend,
+          initResult: { ...activeBackend.initResult, providers: refreshed.providers },
+        }
+        const accountModel =
+          refreshed.providers.find((p) => p.id === 'deepseek-account')?.models[0]?.id ?? 'deepseek-flash'
+        sessionConfig = {
+          ...activeConfig,
+          selection: { ...activeConfig.selection, provider: 'deepseek-account', model: accountModel },
+        }
+      } else {
+        const current = loadUserSettings(activeConfig.configDir, { legacyPrefsPath }).settings
+        saveUserSettings(activeConfig.configDir, {
+          ...current,
+          defaults: {
+            ...(current.defaults ?? {}),
+            provider: outcome.providerId,
+            model: outcome.modelId,
+          },
+        })
+        await activeBackend.shutdown()
+        activeConfig = parseCliArgs(argv, {
+          cwd: options.cwd,
+          env: options.env,
+          homedir: options.homedir,
+        })
+        activeBackend = await startBackend(false)
+        sessionConfig = {
+          ...activeConfig,
+          selection: {
+            ...activeConfig.selection,
+            provider: outcome.providerId,
+            model: outcome.modelId,
+          },
+        }
+      }
+    }
+
+    const initialSession = await initializeSession(activeBackend, sessionConfig)
+    const app = new DshTuiApp(activeBackend.engine, activeBackend.initResult, initialSession, {
+      version: readCliVersion(),
+      terminal: options.terminal,
+      locale,
+      ephemeral: activeConfig.ephemeral,
+      homeDir: options.homedir,
+      presetFiles: options.presetFiles,
+      onSavePrefs: (prefs) => {
+        saveUserPrefs(activeConfig.configDir, prefs, {
+          ephemeral: activeConfig.ephemeral,
+          legacyPrefsPath: activeConfig.legacyPrefsPath,
+        })
+      },
+      onRequestExit: async () => {
+        await closeAll()
+      },
+    })
+    appRef = app
+
+    // Only take over TTY once every startup check, handshake and session init succeeded
+    app.start()
+
+    if (activeBackend.warnings.length > 0) {
+      for (const warning of activeBackend.warnings) {
+        app.transcript.appendNotice(`[warn] ${warning}`)
+      }
+      app.tui.requestRender()
+    }
+
+    return {
+      exitCode: 0,
+      earlyExit: false,
+      config: activeConfig,
+      backend: activeBackend,
+      app,
+      done,
+      close: closeAll,
+    }
+  } catch (err) {
+    await closeAll().catch(() => undefined)
+    throw err
   }
 }

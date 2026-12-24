@@ -51,6 +51,7 @@ export interface SupervisorOptions {
   keepLogsOnExit?: boolean
   gracefulExitTimeoutMs?: number
   sigtermGraceMs?: number
+  enableWebServer?: boolean
 }
 
 export interface RunningBackend {
@@ -261,6 +262,7 @@ export class DshSupervisor {
       bridgeModulePath,
       config,
       mcpServers,
+      enableWebServer: this.options.enableWebServer ?? config.enableWebServer,
     })
 
     const logFd = fs.openSync(logPath, 'a', 0o600)

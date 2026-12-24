@@ -7,6 +7,13 @@ import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
+  type AccountAttemptSnapshot,
+  type AccountCancelSignInParams,
+  type AccountSignInParams,
+  type AccountSignInPhase,
+  type AccountSignOutParams,
+  type AccountStateParams,
+  type AccountStateResult,
   type AgentModeEntry,
   type ApprovalOutcome,
   type AskUserQuestionAnswer,
@@ -25,14 +32,19 @@ import {
   type CredentialsDescribeResult,
   type CredentialsSetParams,
   type CredentialsSetResult,
+  type DiscoveredModelEntry,
   type McpServerStatus,
   type McpStatusParams,
   type McpStatusResult,
+  type ModelInputModality,
   type PermissionCatalogEntry,
   type ProviderCatalogEntry,
+  type ProviderDiscoverModelsParams,
+  type ProviderDiscoverModelsResult,
   type ProviderModelEntry,
   type RuntimeCapabilities,
   type RuntimeInitResult,
+  type RuntimeRefreshProvidersResult,
   type SkillCatalogEntry,
   type StatusSnapshot,
   type WorktreeActionParams,
@@ -42,12 +54,16 @@ import {
   type WorktreeListResult,
 } from '../protocol/types.js'
 import type {
+  DshAccountClientMetadata,
+  DshAccountView,
   DshAgent,
   DshAgentPresets,
   DshApprovalRequest,
   DshCompaction,
   DshContext,
+  DshDeepSeekAccount,
   DshDisposer,
+  DshLlmProviderInfo,
   DshLlmResolvedModelInfo,
   DshMcpManager,
   DshMcpServerView,
@@ -57,6 +73,7 @@ import type {
   DshSessionEvent,
   DshTokenMeter,
   DshUserQuestionRequest,
+  DshWebServer,
   DshWorktrees,
 } from './dsh-types.js'
 import type { ActiveSession, SessionAdapter } from './session-adapter.js'
@@ -87,6 +104,9 @@ export interface ControlAdapterDeps {
   readonly emit: (event: BridgeEvent) => void
   readonly routeSource: string
   readonly dshVersion: string
+  readonly logoutGraceMs?: number
+  readonly accountDetailsTimeoutMs?: number
+  readonly providerCatalogTimeoutMs?: number
 }
 
 export interface ControlAdapter {
@@ -104,6 +124,12 @@ export interface ControlAdapter {
   mcpStatus(params: McpStatusParams): Promise<McpStatusResult>
   describeCredentials(params: CredentialsDescribeParams): Promise<CredentialsDescribeResult>
   setCredential(params: CredentialsSetParams): Promise<CredentialsSetResult>
+  accountState(params?: AccountStateParams): Promise<AccountStateResult>
+  accountSignIn(params?: AccountSignInParams): Promise<AccountStateResult>
+  accountCancelSignIn(params: AccountCancelSignInParams): Promise<AccountStateResult>
+  accountSignOut(params?: AccountSignOutParams): Promise<AccountStateResult>
+  discoverModels(params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult>
+  refreshProviders(): Promise<RuntimeRefreshProvidersResult>
   clearPending(sessionId?: string): void
   dispose(): void
 }
@@ -165,6 +191,89 @@ function mapModel(model: DshLlmResolvedModelInfo): ProviderModelEntry {
     entry.reasoning = reasoning
   }
   return entry
+}
+
+const TERMINAL_ACCOUNT_PHASES: ReadonlySet<AccountSignInPhase> = new Set([
+  'succeeded',
+  'cancelled',
+  'expired',
+  'failed',
+])
+
+function isTerminalAccountPhase(phase: AccountSignInPhase): boolean {
+  return TERMINAL_ACCOUNT_PHASES.has(phase)
+}
+
+export function buildAccountClientMeta(
+  dshVersion: string,
+  locale: 'zh' | 'en' = detectTerminalLocale(),
+): DshAccountClientMetadata {
+  return {
+    version: dshVersion,
+    locale: locale === 'zh' ? 'zh-CN' : 'en-US',
+    timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
+  }
+}
+
+function mapAccountAttempt(attempt: DshAccountView['attempt']): AccountAttemptSnapshot | null {
+  if (attempt === null) return null
+  return {
+    id: attempt.id,
+    phase: attempt.phase,
+    ...(attempt.authorizeUrl === undefined ? {} : { authorizeUrl: attempt.authorizeUrl }),
+    ...(attempt.expiresAt === undefined ? {} : { expiresAt: attempt.expiresAt }),
+    ...(attempt.errorCode === undefined ? {} : { errorCode: attempt.errorCode }),
+  }
+}
+
+function mapAccountState(view: DshAccountView, webServerReady: boolean): AccountStateResult {
+  return {
+    status: view.status,
+    attempt: mapAccountAttempt(view.attempt),
+    webServerReady,
+  }
+}
+
+function abortableDelay(ms: number, signal: AbortSignal): Promise<void> {
+  if (ms <= 0 || signal.aborted) return Promise.resolve()
+  return new Promise((resolve) => {
+    const done = (): void => {
+      signal.removeEventListener('abort', done)
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener('abort', done, { once: true })
+  })
+}
+
+async function settleAccountDetail<T>(
+  task: () => Promise<T | null>,
+  timeoutMs: number,
+): Promise<T | null> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<null>((resolve) => {
+    timer = setTimeout(() => resolve(null), timeoutMs)
+  })
+  try {
+    return await Promise.race([
+      Promise.resolve().then(task).catch(() => null),
+      timeout,
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
+}
+
+function toProtocolError(error: unknown, fallbackCode: string): ProtocolError {
+  if (error instanceof ProtocolError) return error
+  const message = error instanceof Error && error.message !== '' ? error.message : String(error)
+  return new ProtocolError(fallbackCode, message)
+}
+
+function redactSecret(text: string, secret: string | undefined): string {
+  if (secret === undefined || secret === '') return text
+  return text.split(secret).join('[redacted]')
 }
 
 function copyQuestions(questions: readonly AskUserQuestionItem[]): AskUserQuestionItem[] {
@@ -258,6 +367,20 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
   const disposers: DshDisposer[] = []
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
+  const lifecycle = new AbortController()
+  let accountWatchController: AbortController | null = null
+
+  const accountService = (): DshDeepSeekAccount | undefined =>
+    ctx.get !== undefined ? getOptionalService<DshDeepSeekAccount>(ctx, 'deepseekAccount') : ctx.deepseekAccount
+  const webServerService = (): DshWebServer | undefined =>
+    ctx.get !== undefined ? getOptionalService<DshWebServer>(ctx, 'webServer') : ctx.webServer
+  const requireAccountService = (): DshDeepSeekAccount => {
+    const account = accountService()
+    if (account === undefined) {
+      throw new ProtocolError('ACCOUNT_UNAVAILABLE', 'deepseekAccount service is not available')
+    }
+    return account
+  }
 
   const permissionService = (): DshPermissionPresets | undefined => getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
   const mcpService = (): DshMcpManager | undefined => getOptionalService<DshMcpManager>(ctx, 'mcpManager')
@@ -494,38 +617,251 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     deps.emit({ kind: 'mcp.updated', servers: mcpServers() })
   }))
 
+  const collectProvidersCatalog = async (): Promise<ProviderCatalogEntry[]> => {
+    const timeoutMs = deps.providerCatalogTimeoutMs ?? 10_000
+    const deadline = new AbortController()
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const timeoutPromise = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => {
+        deadline.abort()
+        reject(new Error(`Provider catalog refresh timed out after ${timeoutMs}ms`))
+      }, timeoutMs)
+    })
+    const collectOne = async (provider: DshLlmProviderInfo): Promise<ProviderCatalogEntry> => {
+      const catalog: ProviderCatalogEntry = {
+        id: provider.id,
+        ...(provider.name === undefined ? {} : { displayName: provider.name }),
+        models: [],
+      }
+      try {
+        const models = await Promise.race([ctx.llm.listModels(provider.id), timeoutPromise])
+        const entries = await Promise.all(models.map(async (model) => {
+          try {
+            const resolved = await Promise.race([
+              ctx.llm.resolveModelInfo(provider.id, model.id, deadline.signal),
+              timeoutPromise,
+            ])
+            return mapModel(resolved)
+          } catch (error) {
+            if (deadline.signal.aborted) throw error
+            return { id: model.id, name: model.name || model.id } satisfies ProviderModelEntry
+          }
+        }))
+        catalog.models = entries
+      } catch (error) {
+        catalog.error = error instanceof Error ? error.message : String(error)
+      }
+      return catalog
+    }
+    try {
+      return await Promise.all(ctx.llm.listProviders().map(collectOne))
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+      deadline.abort()
+    }
+  }
+
+  const accountState = async (params: AccountStateParams = {}): Promise<AccountStateResult> => {
+    const account = requireAccountService()
+    let initial: DshAccountView
+    try {
+      initial = await account.getState()
+    } catch (error) {
+      throw toProtocolError(error, 'ACCOUNT_STATE_FAILED')
+    }
+    const result: AccountStateResult = {
+      ...mapAccountState(initial, webServerService() !== undefined),
+    }
+    if (params.includeDetails === true && initial.status === 'credential-stored') {
+      const meta = buildAccountClientMeta(deps.dshVersion, params.locale)
+      const timeoutMs = deps.accountDetailsTimeoutMs ?? 3_000
+      const [profile, balance] = await Promise.all([
+        settleAccountDetail(() => account.getProfile(meta), timeoutMs),
+        settleAccountDetail(() => account.getBalance(meta), timeoutMs),
+      ])
+      let latest = initial
+      try {
+        latest = await account.getState()
+      } catch {
+        // Keep the pre-detail local snapshot if the follow-up read fails.
+      }
+      result.status = latest.status
+      result.attempt = mapAccountAttempt(latest.attempt)
+      if (latest.status === 'credential-stored') {
+        if (profile?.status === 'ready') {
+          result.profile = {
+            id: profile.value.id ?? null,
+            name: profile.value.name ?? null,
+            contact: profile.value.contact ?? null,
+          }
+        }
+        if (balance?.status === 'ready') {
+          result.balance = {
+            wallets: balance.value.map((wallet) => ({ currency: wallet.currency, balance: wallet.balance })),
+            bonusWallets: balance.bonusWallets.map((wallet) => ({ currency: wallet.currency, balance: wallet.balance })),
+          }
+        }
+      }
+    }
+    return result
+  }
+
+  const accountSignIn = async (params: AccountSignInParams = {}): Promise<AccountStateResult> => {
+    const account = requireAccountService()
+    const webServer = webServerService()
+    if (webServer === undefined) {
+      throw new ProtocolError('WEBSERVER_UNAVAILABLE', 'webServer service is not available')
+    }
+    let origin: string
+    try {
+      origin = webServer.getOrigin()
+    } catch {
+      throw new ProtocolError('WEBSERVER_UNAVAILABLE', 'webServer origin is not ready')
+    }
+
+    accountWatchController?.abort()
+    const controller = new AbortController()
+    accountWatchController = controller
+    const signal = AbortSignal.any([controller.signal, lifecycle.signal])
+    const meta = buildAccountClientMeta(deps.dshVersion, params.locale)
+
+    let targetAttemptId: string | undefined
+    let terminalReached = false
+    const buffered: DshAccountView[] = []
+
+    const handleView = (view: DshAccountView): void => {
+      if (signal.aborted) return
+      if (targetAttemptId === undefined) {
+        buffered.push(view)
+        return
+      }
+      const attempt = view.attempt
+      if (attempt === null || attempt.id !== targetAttemptId) return
+      deps.emit({ kind: 'account.updated', state: mapAccountState(view, webServerService() !== undefined) })
+      if (isTerminalAccountPhase(attempt.phase)) {
+        terminalReached = true
+        controller.abort()
+      }
+    }
+
+    const watchRun = (async () => {
+      try {
+        for await (const update of account.watch(signal)) {
+          if (signal.aborted) break
+          handleView(update.state)
+          if (terminalReached) break
+        }
+      } catch {
+        // Aborted by a newer attempt, terminal state, or bridge disposal.
+      } finally {
+        if (accountWatchController === controller) accountWatchController = null
+      }
+    })()
+
+    let started: DshAccountView
+    try {
+      started = await account.startSignIn(meta, origin, 'web')
+    } catch (error) {
+      controller.abort()
+      await watchRun
+      throw toProtocolError(error, 'ACCOUNT_SIGN_IN_FAILED')
+    }
+
+    targetAttemptId = started.attempt?.id
+    for (const view of buffered.splice(0)) {
+      handleView(view)
+      if (terminalReached) break
+    }
+    if (!terminalReached && started.attempt !== null && isTerminalAccountPhase(started.attempt.phase)) {
+      controller.abort()
+    }
+    return mapAccountState(started, webServerService() !== undefined)
+  }
+
+  const accountCancelSignIn = async (params: AccountCancelSignInParams): Promise<AccountStateResult> => {
+    const account = requireAccountService()
+    if (typeof params.attemptId !== 'string' || params.attemptId.length === 0) {
+      throw new ProtocolError('INVALID_ATTEMPT_ID', 'attemptId must be a non-empty string')
+    }
+    try {
+      const view = await account.cancelSignIn(params.attemptId)
+      return mapAccountState(view, webServerService() !== undefined)
+    } catch (error) {
+      throw toProtocolError(error, 'ACCOUNT_CANCEL_FAILED')
+    }
+  }
+
+  const accountSignOut = async (params: AccountSignOutParams = {}): Promise<AccountStateResult> => {
+    const account = requireAccountService()
+    try {
+      await account.signOut(buildAccountClientMeta(deps.dshVersion, params.locale))
+    } catch (error) {
+      throw toProtocolError(error, 'ACCOUNT_SIGN_OUT_FAILED')
+    }
+    await abortableDelay(deps.logoutGraceMs ?? 800, lifecycle.signal)
+    try {
+      const latest = await account.getState()
+      return mapAccountState(latest, webServerService() !== undefined)
+    } catch (error) {
+      throw toProtocolError(error, 'ACCOUNT_STATE_FAILED')
+    }
+  }
+
+  const discoverModels = async (params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult> => {
+    if (typeof ctx.llm?.discoverModels !== 'function') {
+      throw new ProtocolError('MODEL_DISCOVERY_FAILED', 'Model discovery is not available in llm service')
+    }
+    const apiKey = typeof params.apiKey === 'string' && params.apiKey !== '' ? params.apiKey : undefined
+    try {
+      const discovered = await ctx.llm.discoverModels('llm-pi-ai', {
+        api: params.api,
+        baseURL: params.baseURL,
+        ...(apiKey === undefined ? {} : { apiKey: params.apiKey }),
+        ...(params.provider === undefined ? {} : { provider: params.provider }),
+      }, AbortSignal.timeout(12_000))
+      const models: DiscoveredModelEntry[] = discovered.map((model) => {
+        const entry: DiscoveredModelEntry = { id: model.id }
+        if (model.name !== undefined) entry.name = model.name
+        if (model.contextWindow !== undefined) entry.contextWindow = model.contextWindow
+        if (model.maxTokens !== undefined) entry.maxTokens = model.maxTokens
+        if (model.inputModalities !== undefined) {
+          entry.inputModalities = model.inputModalities.filter(
+            (modality): modality is ModelInputModality => modality === 'text' || modality === 'image',
+          )
+        }
+        return entry
+      })
+      return { models }
+    } catch (error) {
+      const raw = error instanceof Error && error.message !== '' ? error.message : 'Model discovery failed'
+      throw new ProtocolError('MODEL_DISCOVERY_FAILED', redactSecret(raw, apiKey))
+    }
+  }
+
+  const refreshProviders = async (): Promise<RuntimeRefreshProvidersResult> => ({
+    providers: await collectProvidersCatalog(),
+  })
+
   return {
     buildStatus,
     listSkillsFor,
     clearPending,
+    accountState,
+    accountSignIn,
+    accountCancelSignIn,
+    accountSignOut,
+    discoverModels,
+    refreshProviders,
     dispose() {
+      lifecycle.abort()
+      accountWatchController?.abort()
+      accountWatchController = null
       clearPending()
       for (const dispose of disposers.splice(0)) dispose()
     },
 
     async collectRuntimeCatalog() {
-      const providers: ProviderCatalogEntry[] = []
-      for (const provider of ctx.llm.listProviders()) {
-        const catalog: ProviderCatalogEntry = {
-          id: provider.id,
-          ...(provider.name === undefined ? {} : { displayName: provider.name }),
-          models: [],
-        }
-        try {
-          const models = await ctx.llm.listModels(provider.id)
-          const entries = await Promise.all(models.map(async (model) => {
-            try {
-              return mapModel(await ctx.llm.resolveModelInfo(provider.id, model.id, AbortSignal.timeout(5_000)))
-            } catch {
-              return { id: model.id, name: model.name || model.id } satisfies ProviderModelEntry
-            }
-          }))
-          catalog.models = entries
-        } catch (error) {
-          catalog.error = error instanceof Error ? error.message : String(error)
-        }
-        providers.push(catalog)
-      }
+      const providers = await collectProvidersCatalog()
       return {
         dshVersion: deps.dshVersion,
         routeSource: deps.routeSource,

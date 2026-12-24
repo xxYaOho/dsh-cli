@@ -267,6 +267,18 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
         return await control.describeCredentials(params as BridgeMethodMap['credentials.describe']['params']) as BridgeMethodMap[M]['result']
       case 'credentials.set':
         return await control.setCredential(params as BridgeMethodMap['credentials.set']['params']) as BridgeMethodMap[M]['result']
+      case 'account.state':
+        return await control.accountState(params as BridgeMethodMap['account.state']['params']) as BridgeMethodMap[M]['result']
+      case 'account.signIn':
+        return await control.accountSignIn(params as BridgeMethodMap['account.signIn']['params']) as BridgeMethodMap[M]['result']
+      case 'account.cancelSignIn':
+        return await control.accountCancelSignIn(params as BridgeMethodMap['account.cancelSignIn']['params']) as BridgeMethodMap[M]['result']
+      case 'account.signOut':
+        return await control.accountSignOut(params as BridgeMethodMap['account.signOut']['params']) as BridgeMethodMap[M]['result']
+      case 'provider.discoverModels':
+        return await control.discoverModels(params as BridgeMethodMap['provider.discoverModels']['params']) as BridgeMethodMap[M]['result']
+      case 'runtime.refreshProviders':
+        return await control.refreshProviders() as BridgeMethodMap[M]['result']
       default: {
         const unreachable: never = method
         throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)

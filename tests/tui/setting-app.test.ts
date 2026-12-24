@@ -5,7 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { stripTerminalSequences } from '@earendil-works/pi-tui'
 import {
-  BUILTIN_PI_AI_PROVIDERS,
+  deriveProviderApiKeyEnv,
   loadUserSettings,
   removeUserProvider,
   saveUserSettings,
@@ -13,12 +13,25 @@ import {
 } from '../../dist/cli/settings-store.js'
 import { runCli } from '../../dist/index.js'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
-import type { DshCliSettings, SettingsDefaults } from '../../dist/protocol/types.js'
+import {
+  PI_AI_PROTOCOL_OPTIONS,
+  type AccountStateResult,
+  type DshCliSettings,
+  type SettingsDefaults,
+} from '../../dist/protocol/types.js'
 import { DshSettingApp, buildSettingPathEntries } from '../../dist/tui/setting-app.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
 const wait = (ms: number) => new Promise((r) => setTimeout(r, ms))
+
+async function waitFor(cond: () => boolean, timeoutMs = 3000, label = 'condition'): Promise<void> {
+  const deadline = Date.now() + timeoutMs
+  while (!cond()) {
+    if (Date.now() > deadline) throw new Error(`Timed out waiting for ${label}`)
+    await wait(10)
+  }
+}
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -35,93 +48,594 @@ function sendKeys(mt: MemoryTerminal, text: string): void {
   for (const ch of text) mt.emitInput(ch)
 }
 
-test('DshSettingApp: adds built-in provider, writes masked credential via RPC, updates defaults, and stays zero-flicker', async () => {
-  const tmp = makeTempDir('dsh-setting-tui-')
+function trackEventSubscriptions(engine: MockEngine): { active: () => number } {
+  let count = 0
+  const orig = engine.onEvent.bind(engine)
+  engine.onEvent = (listener) => {
+    count += 1
+    const unsub = orig(listener)
+    let closed = false
+    return () => {
+      if (!closed) {
+        closed = true
+        count -= 1
+      }
+      unsub()
+    }
+  }
+  return { active: () => count }
+}
+
+function makeSettingContext(opts: {
+  tmp: string
+  mt: MemoryTerminal
+  engine: MockEngine
+  initResult: Awaited<ReturnType<MockEngine['init']>>
+  initialSection?: 'home' | 'provider' | 'default' | 'mcp' | 'path'
+  openUrls?: string[]
+  onExit?: () => void
+  onUpsert?: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => DshCliSettings
+}) {
+  const { tmp, mt, engine, initResult } = opts
   const configDir = path.join(tmp, 'config', 'dsh-cli')
   const settingsPath = path.join(configDir, 'settings.json')
-  const mt = new MemoryTerminal(100, 30)
-  const engine = new MockEngine({
-    mcpServers: [{ name: 'sketch', status: 'connected', toolCount: 12 }],
-  })
-  const initResult = await engine.init()
-
-  let exited = false
-  const app = new DshSettingApp({
-    version: '0.1.0',
-    initialSection: 'provider',
+  const openUrls = opts.openUrls ?? []
+  return {
     settingsPath,
-    homeDir: tmp,
-    settings: { version: 1 },
-    projectProviders: {},
-    builtinProviders: BUILTIN_PI_AI_PROVIDERS,
-    mcpServerSources: {
-      sketch: { layer: 'project-agents', filePath: path.join(tmp, '.agents', 'mcp_config.json') },
+    configDir,
+    ctx: {
+      version: '0.1.0',
+      initialSection: opts.initialSection ?? ('provider' as const),
+      settingsPath,
+      homeDir: tmp,
+      settings: { version: 1 as const },
+      projectProviders: {},
+      openUrl: async (url: string) => {
+        openUrls.push(url)
+        return true
+      },
+      mcpServerSources: {
+        sketch: { layer: 'project-agents' as const, filePath: path.join(tmp, '.agents', 'mcp_config.json') },
+      },
+      pathEntries: [],
+      initResult,
+      engine,
+      terminal: mt,
+      onSaveDefaults: (patch: SettingsDefaults) => {
+        const cur = loadUserSettings(configDir).settings
+        const next: DshCliSettings = { ...cur, defaults: { ...(cur.defaults ?? {}), ...patch } }
+        saveUserSettings(configDir, next)
+        return next
+      },
+      onResetDefaults: (key: keyof SettingsDefaults) => {
+        const cur = loadUserSettings(configDir).settings
+        const defs = { ...(cur.defaults ?? {}) }
+        delete defs[key]
+        const next: DshCliSettings = { ...cur, defaults: defs }
+        saveUserSettings(configDir, next)
+        return next
+      },
+      onUpsertProvider: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => {
+        return opts.onUpsert
+          ? opts.onUpsert(id, spec)
+          : upsertUserProvider(configDir, id, spec)
+      },
+      onRemoveProvider: (id: string) => removeUserProvider(configDir, id),
+      onRequestExit: () => {
+        opts.onExit?.()
+      },
     },
-    pathEntries: [],
-    initResult,
-    engine,
-    terminal: mt,
-    onSaveDefaults: (patch: SettingsDefaults) => {
-      const cur = loadUserSettings(configDir).settings
-      const next: DshCliSettings = { ...cur, defaults: { ...(cur.defaults ?? {}), ...patch } }
-      saveUserSettings(configDir, next)
-      return next
-    },
-    onResetDefaults: (key) => {
-      const cur = loadUserSettings(configDir).settings
-      const defs = { ...(cur.defaults ?? {}) }
-      delete defs[key]
-      const next: DshCliSettings = { ...cur, defaults: defs }
-      saveUserSettings(configDir, next)
-      return next
-    },
-    onUpsertProvider: (id, spec) => upsertUserProvider(configDir, id, spec),
-    onRemoveProvider: (id) => removeUserProvider(configDir, id),
-    onRequestExit: () => {
-      exited = true
-    },
-  })
+  }
+}
+
+test('DshSettingApp: provider list is binary (DeepSeek account + custom API), no builtin menu, inline zero clear', async () => {
+  const tmp = makeTempDir('dsh-setting-binary-')
+  const mt = new MemoryTerminal(100, 30)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  const subs = trackEventSubscriptions(engine)
+  let exited = false
+  const { ctx } = makeSettingContext({ tmp, mt, engine, initResult, onExit: () => { exited = true } })
+  // Deliberately omit builtinProviders to verify the deprecated field is optional.
+  const app = new DshSettingApp(ctx)
 
   try {
     await app.start()
-    await wait(20)
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('DeepSeek 账号'), 2000, 'provider list render')
+    const plain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(plain.includes('DeepSeek 账号'), plain)
+    assert.ok(plain.includes('未登录'), plain)
+    assert.ok(plain.includes('+ Add custom API'), plain)
+    assert.equal(plain.includes('Add built-in provider'), false)
+    assert.equal(plain.includes('Add Built-in'), false)
 
-    // 1. Select "+ Add built-in provider" (first item) -> Enter -> select "anthropic" (first item) -> Enter
+    // Top item is DeepSeek 账号 -> detail shows login option
     mt.emitInput('\r')
-    await wait(20)
-    mt.emitInput('\r')
-    await wait(20)
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('登录 DeepSeek 账号'), 2000, 'account detail')
+    mt.emitInput('\x1b')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('+ Add custom API'), 2000, 'back to list')
 
-    // Step 1/2: apiKeyEnv prefilled as ANTHROPIC_API_KEY -> Enter
-    mt.emitInput('\r')
-    await wait(20)
-
-    // Step 2/2: enter secret value -> Enter (never written into settings.json, only stored via engine.setCredential)
-    const secretVal = 'sk-ant-secret-never-on-settings-9999'
-    sendKeys(mt, secretVal)
-    await wait(10)
-    // Verify masked rendering (secret never echoed verbatim)
-    const rendered = stripTerminalSequences(mt.peekWrites())
-    assert.equal(rendered.includes(secretVal), false, 'API key secret must be masked on terminal')
-
-    mt.emitInput('\r')
-    await wait(30)
-
-    // Verify settings.json contains anthropic provider reference without plaintext secret
-    const rawSettings = fs.readFileSync(settingsPath, 'utf8')
-    assert.equal(rawSettings.includes(secretVal), false, 'plaintext secret leaked into settings.json')
-    const parsed = JSON.parse(rawSettings) as DshCliSettings
-    assert.equal(parsed.providers?.anthropic?.apiKeyEnv, 'ANTHROPIC_API_KEY')
-
-    // Verify credential was stored in DSH credentials service
-    const desc = await engine.describeCredentials({ refs: ['ANTHROPIC_API_KEY'] })
-    assert.equal(desc.items.ANTHROPIC_API_KEY?.configured, true)
-    assert.equal(desc.items.ANTHROPIC_API_KEY?.source, 'file')
-
-    // Exit cleanly with 'q' and confirm zero clear2J / clear3J
     mt.emitInput('q')
+    await waitFor(() => exited, 2000, 'app exit')
+    assert.equal(mt.stopped, true)
+    assert.equal(subs.active(), 0, 'all engine.onEvent subscriptions released on dispose')
+    const clears = countClearSequences(mt.peekWrites())
+    assert.equal(clears.clear2J, 0)
+    assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: 4-protocol custom wizard masks key, defers setCredential until final commit, discovers models', async () => {
+  for (let i = 0; i < PI_AI_PROTOCOL_OPTIONS.length; i += 1) {
+    const proto = PI_AI_PROTOCOL_OPTIONS[i]!
+    const tmp = makeTempDir(`dsh-setting-proto-${i}-`)
+    const mt = new MemoryTerminal(120, 32)
+    const engine = new MockEngine({
+      discoverModelsResult: [
+        { id: 'auto-model-a', name: 'Auto Model A', contextWindow: 128_000, maxTokens: 8192, inputModalities: ['text'] },
+        { id: 'auto-model-b', name: 'Auto Model B', contextWindow: 64_000 },
+      ],
+    })
+    const initResult = await engine.init()
+    const setCredCalls: string[] = []
+    const origSetCred = engine.setCredential.bind(engine)
+    engine.setCredential = async (params) => {
+      setCredCalls.push(params.ref)
+      return origSetCred(params)
+    }
+    const { settingsPath, ctx } = makeSettingContext({ tmp, mt, engine, initResult })
+    const app = new DshSettingApp(ctx)
+    const id = `gw-${i}`
+    const envRef = deriveProviderApiKeyEnv(id)
+    const secret = `sk-live-secret-${i}-never-plain-123456`
+
+    try {
+      await app.start()
+      await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤') || stripTerminalSequences(mt.peekWrites()).includes('+ Add custom API'), 2000, 'provider list')
+
+      // Down to "+ Add custom API" -> Enter
+      mt.emitInput('\x1b[B')
+      await wait(15)
+      mt.emitInput('\r')
+      await wait(15)
+
+      // Step 1: Provider ID
+      sendKeys(mt, id)
+      mt.emitInput('\r')
+      await wait(20)
+
+      // Step 2: Protocol menu must render 4 explicit labels
+      let plain = stripTerminalSequences(mt.peekWrites())
+      for (const opt of PI_AI_PROTOCOL_OPTIONS) {
+        assert.ok(plain.includes(opt.label), `expected protocol label ${opt.label} in wizard`)
+      }
+      for (let step = 0; step < i; step += 1) {
+        mt.emitInput('\x1b[B')
+        await wait(5)
+      }
+      mt.emitInput('\r')
+      await wait(20)
+
+      // Step 3: Base URL
+      sendKeys(mt, 'https://gateway.example.com/v1')
+      mt.emitInput('\r')
+      await wait(20)
+
+      // Step 4: API Key (masked)
+      sendKeys(mt, secret)
+      await wait(15)
+      plain = stripTerminalSequences(mt.peekWrites())
+      assert.equal(plain.includes(secret), false, 'API key must be masked in terminal output')
+      assert.equal(setCredCalls.length, 0, 'setCredential must not run on step 4 input')
+
+      // Submit API Key -> triggers discoverModels
+      mt.emitInput('\r')
+      await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('已发现 2 个模型'), 3000, 'discovered models menu')
+      assert.equal(engine.discoverModelCalls.length, 1)
+      assert.equal(engine.discoverModelCalls[0]?.api, proto.id)
+      assert.equal(engine.discoverModelCalls[0]?.baseURL, 'https://gateway.example.com/v1')
+      assert.equal(engine.discoverModelCalls[0]?.apiKey, secret)
+      assert.equal(setCredCalls.length, 0, 'still zero credential writes after discovery success')
+      assert.equal(fs.existsSync(settingsPath), false, 'settings.json not written before final commit')
+
+      // Step 5: Enter on first item adopts all discovered models -> Step 6: Enter on preset 1 commits
+      mt.emitInput('\r')
+      await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤 6/6'), 2000, 'reasoning step')
+      assert.equal(setCredCalls.length, 0, 'credential still untouched at reasoning screen before select')
+      mt.emitInput('\r')
+      await waitFor(() => fs.existsSync(settingsPath) && setCredCalls.length === 1, 2000, 'provider commit')
+
+      const rawSettings = fs.readFileSync(settingsPath, 'utf8')
+      assert.equal(rawSettings.includes(secret), false)
+      const saved = JSON.parse(rawSettings) as DshCliSettings
+      const provider = saved.providers?.[id]
+      assert.equal(provider?.api, proto.id)
+      assert.equal(provider?.apiKeyEnv, envRef)
+      assert.equal(provider?.models?.length, 2)
+      assert.equal((provider?.models?.[0] as { id: string }).id, 'auto-model-a')
+
+      const desc = await engine.describeCredentials({ refs: [envRef] })
+      assert.equal(desc.items[envRef]?.configured, true)
+      assert.equal(desc.items[envRef]?.source, 'file')
+
+      mt.emitInput('q')
+      await waitFor(() => mt.stopped, 2000, 'app stopped')
+      const clears = countClearSequences(mt.peekWrites())
+      assert.equal(clears.clear2J, 0)
+      assert.equal(clears.clear3J, 0)
+    } finally {
+      await app.dispose()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+})
+
+test('DshSettingApp: wizard cancel at API key step or Ctrl+C at final step has zero file/credential side effects (MINOR-R2-1)', async () => {
+  const tmp = makeTempDir('dsh-setting-cancel-zero-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  const setCredCalls: unknown[] = []
+  const origSetCred = engine.setCredential.bind(engine)
+  engine.setCredential = async (params) => {
+    setCredCalls.push(params)
+    return origSetCred(params)
+  }
+  let exited = false
+  const { settingsPath, ctx } = makeSettingContext({
+    tmp, mt, engine, initResult, onExit: () => { exited = true },
+  })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    // Start custom wizard (index 1)
+    mt.emitInput('\x1b[B')
+    await wait(10)
+    mt.emitInput('\r')
+    await wait(15)
+    sendKeys(mt, 'cancel-gw')
+    mt.emitInput('\r')
+    await wait(15)
+    mt.emitInput('\r') // protocol 0
+    await wait(15)
+    sendKeys(mt, 'https://cancel.example.com/v1')
+    mt.emitInput('\r')
+    await wait(15)
+
+    const secret = 'sk-cancel-secret-never-persisted-77'
+    sendKeys(mt, secret)
+    await wait(15)
+    // Esc at API key prompt -> back to Base URL step
+    mt.emitInput('\x1b')
     await wait(20)
-    assert.equal(exited, true)
+    assert.equal(setCredCalls.length, 0)
+    assert.equal(fs.existsSync(settingsPath), false)
+
+    // Continue again to reasoning step (step 6) and press Ctrl+C to quit app
+    mt.emitInput('\r') // Base URL prefilled submit -> API key step
+    await wait(15)
+    mt.emitInput('\r') // API key prefilled (retained in memory draft) submit -> discoverModels
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('已发现'), 2000, 'models menu')
+    mt.emitInput('\r') // adopt all -> reasoning
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤 6/6'), 2000, 'reasoning menu')
+    mt.emitInput('\x03') // Ctrl+C -> requestExit
+    await waitFor(() => exited, 2000, 'exit after Ctrl+C')
+
+    assert.equal(setCredCalls.length, 0, 'cancelled wizard must never write credentials')
+    assert.equal(fs.existsSync(settingsPath), false, 'cancelled wizard must never write settings.json')
+    const desc = await engine.describeCredentials({ refs: ['CANCEL_GW_API_KEY'] })
+    assert.equal(desc.items.CANCEL_GW_API_KEY?.configured, false)
+    const clears = countClearSequences(mt.peekWrites())
+    assert.equal(clears.clear2J, 0)
+    assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: discoverModels failure falls back non-blockingly to manual CSV and empty API key skips credential', async () => {
+  const tmp = makeTempDir('dsh-setting-discover-fail-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine({ discoverModelsError: 'gateway 401 invalid token' })
+  const initResult = await engine.init()
+  const { settingsPath, ctx } = makeSettingContext({ tmp, mt, engine, initResult })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    mt.emitInput('\x1b[B')
+    await wait(10)
+    mt.emitInput('\r')
+    await wait(15)
+    sendKeys(mt, 'fallback-gw')
+    mt.emitInput('\r')
+    await wait(15)
+    mt.emitInput('\r') // protocol 0
+    await wait(15)
+    sendKeys(mt, 'https://fallback.example.com/v1')
+    mt.emitInput('\r')
+    await wait(15)
+    mt.emitInput('\r') // leave API key empty -> skip
+
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('模型自动发现失败'), 3000, 'discovery fallback warning')
+    await wait(20)
+    // Ctrl+U clears any prefilled value, then type custom CSV
+    mt.emitInput('\x15')
+    sendKeys(mt, 'custom-alpha, custom-beta')
+    mt.emitInput('\r')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤 6/6'), 2000, 'reasoning step after manual models')
+    mt.emitInput('\r')
+    await waitFor(() => fs.existsSync(settingsPath), 2000, 'settings saved')
+
+    assert.equal(engine.discoverModelCalls.length, 1)
+    assert.equal(engine.discoverModelCalls[0]?.apiKey, undefined, 'empty API key omitted from discoverModels')
+    const saved = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as DshCliSettings
+    const models = saved.providers?.['fallback-gw']?.models ?? []
+    assert.deepEqual(models.map((m) => (typeof m === 'string' ? m : m.id)), ['custom-alpha', 'custom-beta'])
+    assert.equal(saved.providers?.['fallback-gw']?.apiKeyEnv, 'FALLBACK_GW_API_KEY')
+    const desc = await engine.describeCredentials({ refs: ['FALLBACK_GW_API_KEY'] })
+    assert.equal(desc.items.FALLBACK_GW_API_KEY?.configured, false)
+
+    mt.emitInput('q')
+    await waitFor(() => mt.stopped, 2000, 'app stopped')
+    const clears = countClearSequences(mt.peekWrites())
+    assert.equal(clears.clear2J, 0)
+    assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: DeepSeek login opens injected URL, refreshes provider catalog on succeeded and exposes model in Defaults', async () => {
+  const tmp = makeTempDir('dsh-setting-login-refresh-')
+  const mt = new MemoryTerminal(120, 32)
+  const baseProviders = [
+    {
+      id: 'existing-gw',
+      displayName: 'Existing GW',
+      models: [{ id: 'old-model', name: 'Old Model' }],
+    },
+  ]
+  const refreshedProviders = [
+    ...baseProviders,
+    {
+      id: 'deepseek-account',
+      displayName: 'deepseek-account',
+      models: [
+        {
+          id: 'deepseek-flash',
+          name: 'DeepSeek Flash',
+          reasoning: { efforts: [{ id: 'low', name: 'Low' }, { id: 'high', name: 'High' }], defaultEffort: 'low' },
+        },
+      ],
+    },
+  ]
+  const engine = new MockEngine({
+    providers: baseProviders,
+    signInStepDelayMs: 10,
+    onRefreshProviders: () => refreshedProviders,
+  })
+  const initResult = await engine.init()
+  let refreshCount = 0
+  const origRefresh = engine.refreshProviders.bind(engine)
+  engine.refreshProviders = async () => {
+    refreshCount += 1
+    return origRefresh()
+  }
+  const openUrls: string[] = []
+  const { settingsPath, ctx } = makeSettingContext({
+    tmp, mt, engine, initResult, initialSection: 'home', openUrls,
+  })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    // Home: Providers (index 0) -> provider-list: DeepSeek 账号 (index 0) -> account detail: 登录 (index 0)
+    mt.emitInput('\r')
+    await wait(20)
+    mt.emitInput('\r')
+    await wait(20)
+    mt.emitInput('\r')
+    await wait(20)
+
+    await waitFor(() => openUrls.length === 1, 2000, 'openUrl called once')
+    assert.ok(openUrls[0]?.includes('authorize'), openUrls[0])
+    await waitFor(() => refreshCount >= 1, 3000, 'refreshProviders after succeeded')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('模型目录已刷新'), 2000, 'login success notice')
+    const loginPlain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(loginPlain.includes(openUrls[0]!), 'authorize URL displayed on screen')
+    assert.ok(loginPlain.includes('已登录'), 'account detail refreshed to signed-in state')
+
+    // Back to home: account-detail -> provider-list (Esc) -> home (Esc)
+    mt.emitInput('\x1b')
+    await wait(15)
+    mt.emitInput('\x1b')
+    await wait(15)
+    // Home -> Defaults (index 1) -> Model (index 0)
+    mt.emitInput('\x1b[B')
+    await wait(10)
+    mt.emitInput('\r')
+    await wait(20)
+    mt.emitInput('\r')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('dst setting · Defaults · Model'), 2000, 'default model view')
+
+    const modelViewPlain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(modelViewPlain.includes('deepseek-flash'), modelViewPlain)
+
+    // items: __reset__ (0), existing-gw/old-model (1), deepseek-account/deepseek-flash (2)
+    mt.emitInput('\x1b[B')
+    await wait(5)
+    mt.emitInput('\x1b[B')
+    await wait(5)
+    mt.emitInput('\r')
+    await waitFor(() => fs.existsSync(settingsPath) && Boolean(loadUserSettings(path.dirname(settingsPath)).settings.defaults?.model), 2000, 'default model saved')
+    const saved = loadUserSettings(path.dirname(settingsPath)).settings
+    assert.deepEqual(saved.defaults, { provider: 'deepseek-account', model: 'deepseek-flash' })
+
+    const clears = countClearSequences(mt.peekWrites())
+    assert.equal(clears.clear2J, 0)
+    assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: MAJOR-R2-1 ignores stale old-attempt terminal before/after signIn return and succeeds on retry', async () => {
+  const tmp = makeTempDir('dsh-setting-stale-attempt-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine({
+    onRefreshProviders: () => [
+      { id: 'deepseek-account', displayName: 'deepseek-account', models: [{ id: 'deepseek-flash', name: 'Flash' }] },
+    ],
+  })
+  const initResult = await engine.init()
+  const subs = trackEventSubscriptions(engine)
+
+  const oldFailed: AccountStateResult = {
+    status: 'signed-out',
+    attempt: { id: 'attempt-old', phase: 'failed', errorCode: 'STALE_OLD_FAILURE' },
+    webServerReady: true,
+  }
+  let signInCalls = 0
+  engine.accountSignIn = async () => {
+    signInCalls += 1
+    if (signInCalls === 1) {
+      const first: AccountStateResult = {
+        status: 'signed-out',
+        attempt: { id: 'attempt-old', phase: 'failed', errorCode: 'FIRST_FAIL' },
+        webServerReady: true,
+      }
+      engine.emit({ kind: 'account.updated', state: first })
+      return first
+    }
+    // Second attempt: stale old-attempt terminal arrives BEFORE accountSignIn returns (buffered)
+    engine.emit({ kind: 'account.updated', state: oldFailed })
+    const progress: AccountStateResult = {
+      status: 'signed-out',
+      attempt: { id: 'attempt-new', phase: 'waiting-browser', authorizeUrl: 'https://platform.deepseek.com/auth/new-attempt' },
+      webServerReady: true,
+    }
+    engine.emit({ kind: 'account.updated', state: progress })
+    // Stale terminal arrives AFTER accountSignIn would return too
+    setTimeout(() => engine.emit({ kind: 'account.updated', state: oldFailed }), 25)
+    setTimeout(() => {
+      engine.emit({
+        kind: 'account.updated',
+        state: {
+          status: 'credential-stored',
+          attempt: { id: 'attempt-new', phase: 'succeeded' },
+          webServerReady: true,
+        },
+      })
+    }, 60)
+    return progress
+  }
+
+  const openUrls: string[] = []
+  const { ctx } = makeSettingContext({ tmp, mt, engine, initResult, openUrls })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    mt.emitInput('\r') // DeepSeek 账号 detail
+    await wait(20)
+    mt.emitInput('\r') // attempt 1 -> fails immediately
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('FIRST_FAIL'), 2000, 'first failure reason shown')
+    mt.consumeWrites()
+
+    // Retry: select 登录 DeepSeek 账号 again
+    mt.emitInput('\r')
+    await wait(25)
+    // During attempt-new pending, old-attempt stale failure at t=25ms must NOT surface as login failure.
+    await wait(35)
+    const midPlain = stripTerminalSequences(mt.peekWrites())
+    assert.equal(midPlain.includes('STALE_OLD_FAILURE'), false, 'stale old attempt failure ignored')
+    assert.equal(midPlain.includes('已取消 DeepSeek 登录'), false)
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('模型目录已刷新'), 2000, 'retry succeeded')
+    assert.deepEqual(openUrls, ['https://platform.deepseek.com/auth/new-attempt'], 'openUrl only for current attempt url, once')
+
+  } finally {
+    await app.dispose()
+    assert.equal(subs.active(), 0)
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: immediate terminal sign-in converges without hanging and opens url once', async () => {
+  const tmp = makeTempDir('dsh-setting-immediate-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine({ signInMode: 'immediate', signInTerminalPhase: 'succeeded' })
+  const initResult = await engine.init()
+  const openUrls: string[] = []
+  const { ctx } = makeSettingContext({ tmp, mt, engine, initResult, openUrls })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    mt.emitInput('\r') // account detail
+    await wait(20)
+    mt.emitInput('\r') // login -> immediate succeeded
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('模型目录已刷新'), 2000, 'immediate success notice')
+    assert.equal((await engine.accountState()).status, 'credential-stored')
+    assert.equal(openUrls.length, 1, 'authorizeUrl from immediate attempt also opened once')
+    assert.equal(mt.stopped, false)
+    const clears = countClearSequences(mt.peekWrites())
+    assert.equal(clears.clear2J, 0)
+    assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: Esc during active sign-in calls accountCancelSignIn before returning and Ctrl+C cancels then exits', async () => {
+  const tmp = makeTempDir('dsh-setting-esc-cancel-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine({ signInStepDelayMs: 60_000 })
+  const initResult = await engine.init()
+  const subs = trackEventSubscriptions(engine)
+  const cancelParams: string[] = []
+  const origCancel = engine.accountCancelSignIn.bind(engine)
+  engine.accountCancelSignIn = async (params) => {
+    cancelParams.push(params.attemptId)
+    return origCancel(params)
+  }
+  let exited = false
+  const { ctx } = makeSettingContext({ tmp, mt, engine, initResult, onExit: () => { exited = true } })
+  const app = new DshSettingApp(ctx)
+
+  try {
+    await app.start()
+    await wait(30)
+    mt.emitInput('\r') // account detail
+    await wait(20)
+    mt.emitInput('\r') // login -> waiting-browser emitted synchronously
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('等待浏览器授权'), 2000, 'waiting phase visible')
+
+    mt.emitInput('\x1b') // Esc -> cancelSignIn + back to detail (no TTY release)
+    await waitFor(() => cancelParams.length === 1, 2000, 'accountCancelSignIn called on Esc')
+    assert.deepEqual(cancelParams, ['mock-attempt-1'])
+    assert.equal(mt.stopped, false)
+
+    // Second login -> Ctrl+C exits app after accountCancelSignIn
+    mt.emitInput('\r') // login again -> mock-attempt-2
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('mock-attempt-2'), 2000, 'second attempt url')
+    mt.emitInput('\x03') // Ctrl+C -> cancel active attempt then release TTY
+    await waitFor(() => exited && mt.stopped, 2000, 'exit after Ctrl+C')
+    assert.deepEqual(cancelParams, ['mock-attempt-1', 'mock-attempt-2'])
+    assert.equal(subs.active(), 0, 'onEvent unsubscribed after exit')
     const clears = countClearSequences(mt.peekWrites())
     assert.equal(clears.clear2J, 0)
     assert.equal(clears.clear3J, 0)

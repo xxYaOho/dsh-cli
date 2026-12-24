@@ -25,6 +25,7 @@ export interface BuildRuntimePatchOptions {
   mcpServers: Record<string, McpServerSpec>
   enableAutoReview?: boolean
   enableWorktree?: boolean
+  enableWebServer?: boolean
 }
 
 export interface BuiltRuntimePatch {
@@ -134,6 +135,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
   const { runDir, socketPath, bridgeModulePath, config, mcpServers } = options
   const enableAutoReview = options.enableAutoReview ?? true
   const enableWorktree = options.enableWorktree ?? true
+  const enableWebServer = options.enableWebServer ?? false
 
   fs.mkdirSync(runDir, { recursive: true, mode: 0o700 })
   fs.chmodSync(runDir, 0o700)
@@ -141,6 +143,11 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
   const patchDocument: unknown[] = [
     { id: 'sdk-jsonrpc-server', disabled: true },
     { id: 'preset-cordis', disabled: true },
+    { id: 'llm-deepseek', disabled: true },
+    {
+      id: 'agent-default-model',
+      config: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    },
   ]
   let ephemeralCredentialsPath: string | null = null
 
@@ -176,6 +183,14 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
         name: '@deepseek-ai/dsh-experimental-tool-worktree',
       },
     )
+  }
+
+  if (enableWebServer) {
+    inserts.push({
+      id: 'web-server',
+      name: '@deepseek-ai/dsh-host-webserver',
+      config: { host: '127.0.0.1', port: 0 },
+    })
   }
 
   // Persisted providers (user settings.json + project config), skipping any id overridden by CLI customRoute

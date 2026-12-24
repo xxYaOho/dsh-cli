@@ -1,5 +1,5 @@
 /**
- * CLI argument parser, subcommand dispatcher (`dst setting [section]`),
+ * CLI argument parser, subcommand dispatcher (`dst setting [section]`, `dst login`, `dst logout`),
  * 5-level priority resolver, and ephemeral preference guard.
  *
  * Priority:
@@ -77,6 +77,8 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
       '',
       '用法:',
       '  dst [options]                   启动交互会话',
+      '  dst login                       登录 DeepSeek 账号（自动拉起浏览器授权）',
+      '  dst logout                      退出 DeepSeek 账号登录',
       '  dst setting [section] [options] 打开独立 Inline TUI 设置面板',
       '',
       '设置分区:',
@@ -115,6 +117,8 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '',
     'Usage:',
     '  dst [options]                   Start interactive session',
+    '  dst login                       Sign in to DeepSeek account (opens browser)',
+    '  dst logout                      Sign out of DeepSeek account',
     '  dst setting [section] [options] Open inline TUI settings manager',
     '',
     'Setting Sections:',
@@ -222,6 +226,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let showHelp = false
   let showVersion = false
   let settingCommand: { section: SettingSection } | undefined
+  let authCommand: 'login' | 'logout' | undefined
   let cliProvider: string | undefined
   let cliModel: string | undefined
   let cliEffort: string | undefined
@@ -252,7 +257,10 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
 
   let startIdx = 0
   const firstArg = argv[0]
-  if (firstArg === 'setting' || firstArg === 'settings') {
+  if (firstArg === 'login' || firstArg === 'logout') {
+    authCommand = firstArg
+    startIdx = 1
+  } else if (firstArg === 'setting' || firstArg === 'settings') {
     startIdx = 1
     let section: SettingSection = 'home'
     const secondArg = argv[1]
@@ -374,6 +382,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       providerSources: {},
       continueLatest: false,
       ...(settingCommand ? { settingCommand } : {}),
+      ...(authCommand ? { authCommand } : {}),
       showHelp,
       showVersion,
     }
@@ -589,6 +598,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     resumeSessionId,
     worktreeName,
     ...(settingCommand ? { settingCommand } : {}),
+    ...(authCommand ? { authCommand } : {}),
     showHelp,
     showVersion,
   }

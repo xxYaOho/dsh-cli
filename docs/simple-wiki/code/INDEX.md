@@ -1,7 +1,7 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `1784a1d`（working-tree: clean）
-- 更新日期：2026-12-23
+- 验证快照：revision `2dfa8d0`（working-tree: clean）
+- 更新日期：2026-12-24
 - 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
 ## protocol
@@ -18,10 +18,10 @@
 
 ### cli-entry-and-settings
 
-- **覆盖路径**：`bin/dst.js`, `src/index.ts`, `src/cli/args.ts`, `src/cli/settings-store.ts`, `tests/cli/args.test.ts`
-- **F（职责）**：CLI 主入口、参数解析与五级优先级裁决、统一 `settings.json` / legacy prefs 读写与 `dst setting` 子命令分流；不直接渲染对话 TUI。
-- **R（关系）**：编排 `mcp-compiler`、`supervisor`、`DshTuiApp` 与 `DshSettingApp`；版本号仅从 `package.json` 动态读取。
-- **A（动作与入口）**：`runCli()`、`parseCliArgs()`、`readCliVersion()`、`loadUserSettings()`、`saveUserSettings()`、`upsertUserProvider()`、`removeUserProvider()`。
+- **覆盖路径**：`bin/dst.js`, `src/index.ts`, `src/cli/args.ts`, `src/cli/settings-store.ts`, `src/cli/browser-open.ts`, `tests/cli/args.test.ts`, `tests/cli/browser-open.test.ts`
+- **F（职责）**：CLI 主入口、参数解析与五级优先级裁决、统一 `settings.json` / legacy prefs 读写、`dst login`/`dst logout`/`dst setting` 子命令分流、默认上一次 Provider 记忆与确定性回退、首次无可用 Provider 引导编排及跨平台无 shell 浏览器拉起；不直接渲染对话 TUI。
+- **R（关系）**：编排 `mcp-compiler`、`supervisor`、`DshTuiApp`、`DshSettingApp` 与 `DshOnboardingApp`；版本号仅从 `package.json` 动态读取。
+- **A（动作与入口）**：`runCli()`、`parseCliArgs()`、`readCliVersion()`、`loadUserSettings()`、`saveUserSettings()`、`upsertUserProvider()`、`removeUserProvider()`、`deriveProviderApiKeyEnv()`、`openUrlInBrowser()`。
 - **S（约束与状态）**：参数校验、MCP 编译、后端握手与会话建立全部成功后才进入 TTY raw mode；`ephemeral` 单次覆写禁止回写用户配置。
 
 ### cli-mcp-and-supervisor
@@ -37,7 +37,7 @@
 ### bridge-cordis-anticorruption
 
 - **覆盖路径**：`src/bridge/index.ts`, `src/bridge/session-adapter.ts`, `src/bridge/control-adapter.ts`, `src/bridge/dsh-types.ts`, `tests/bridge/history-steps.test.ts`, `tests/bridge/control-adapter.test.ts`, `tests/smoke/bridge-smoke.test.ts`
-- **F（职责）**：唯一允许引用 `@deepseek-ai/*` 的防腐层 Cordis 插件，隔离 DSH 内部服务（sessions、approval、userQuestions、llm、skills、credentials、MCP），对外暴露 NDJSON RPC；`foldHistory()` 保留 `tool/call` 入参与事件交替顺序（`steps`），`normalizeLocalizedText()` 归一化审批多语言 `displayReason`。
+- **F（职责）**：唯一允许引用 `@deepseek-ai/*` 的防腐层 Cordis 插件，隔离 DSH 内部服务（sessions、approval、userQuestions、llm、deepseekAccount、webServer、skills、credentials、MCP），对外暴露 NDJSON RPC（含 `account.*` OAuth PKCE 适配与 `logoutGraceMs` 宽限、`provider.discoverModels`、`runtime.refreshProviders` 并行共享超时）；`foldHistory()` 保留 `tool/call` 入参与事件交替顺序（`steps`），`normalizeLocalizedText()` 归一化审批多语言 `displayReason`。
 - **R（关系）**：仅依赖 `src/protocol/` 契约与 DSH 运行时服务；严禁被 `src/cli/`、`src/tui/`、`src/protocol/` 或 `bin/` 直接导入。
 - **A（动作与入口）**：Cordis 插件 `dsh-cli-bridge`（`Config` / `inject`）、`createSessionAdapter()`、`createControlAdapter()`。
 - **S（约束与状态）**：所有内部异常与断连须转换为强类型 `ProtocolError`；禁止在 `package.json` 声明 `@deepseek-ai/*` 依赖。
@@ -62,10 +62,10 @@
 
 ### tui-setting-app
 
-- **覆盖路径**：`src/tui/setting-app.ts`, `tests/tui/setting-app.test.ts`
-- **F（职责）**：独立 `dst setting` Inline 配置管理 TUI（内置/自定义 provider、凭据掩码写入、默认模型与路径巡检）。
-- **R（关系）**：由 `src/index.ts` 在 `dst setting` 子命令下启动，读写复用 `src/cli/settings-store.ts` 与 `src/protocol/locale.ts`。
-- **A（动作与入口）**：`DshSettingApp`、`buildSettingPathEntries()`。
+- **覆盖路径**：`src/tui/setting-app.ts`, `src/tui/onboarding.ts`, `tests/tui/setting-app.test.ts`, `tests/tui/onboarding.test.ts`
+- **F（职责）**：独立 `dst setting` Inline 配置管理 TUI（DeepSeek OAuth 账号 + 自定义 4 协议服务商二元管理、自动派生 `apiKeyEnv`、模型自动发现与降级手填、提交期原子写凭据）与首次启动无可用 Provider 的 Inline 引导工作流（`DshOnboardingApp`）。
+- **R（关系）**：由 `src/index.ts` 在 `dst setting` 与首次启动引导下启动，读写复用 `src/cli/settings-store.ts`、`src/cli/browser-open.ts` 与 `src/protocol/locale.ts`。
+- **A（动作与入口）**：`DshSettingApp`、`DshOnboardingApp`、`runOnboarding()`、`startAccountSignInFlow()`、`buildSettingPathEntries()`。
 - **S（约束与状态）**：保持零闪烁 Inline 渲染；`dst setting path` 不得拉起后端 `dsh` 进程。
 
 ## guardrails

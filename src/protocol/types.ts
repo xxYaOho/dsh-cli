@@ -25,6 +25,13 @@ export const PI_AI_PROTOCOLS = [
 
 export type PiAiProtocol = (typeof PI_AI_PROTOCOLS)[number]
 
+export const PI_AI_PROTOCOL_OPTIONS = [
+  { id: 'openai-completions', label: 'OpenAI (Completions)' },
+  { id: 'openai-responses', label: 'OpenAI (Responses)' },
+  { id: 'anthropic-messages', label: 'Anthropic (Messages)' },
+  { id: 'google-generative-ai', label: 'Google (Gemini)' },
+] as const
+
 export type ModelInputModality = 'text' | 'image'
 
 export interface SettingsModelEntry {
@@ -442,6 +449,75 @@ export interface McpStatusResult {
   servers: McpServerStatus[]
 }
 
+export type AccountSignInPhase =
+  | 'initializing' | 'waiting-browser' | 'exchanging' | 'committing'
+  | 'succeeded' | 'cancelled' | 'expired' | 'failed'
+
+export interface AccountAttemptSnapshot {
+  id: string
+  phase: AccountSignInPhase
+  authorizeUrl?: string
+  expiresAt?: number
+  errorCode?: string
+}
+
+export interface AccountWalletEntry {
+  currency: 'CNY' | 'USD'
+  balance: string
+}
+
+export interface AccountProfileSummary {
+  id: string | null
+  name: string | null
+  contact: string | null
+}
+
+export interface AccountBalanceSummary {
+  wallets: AccountWalletEntry[]
+  bonusWallets: AccountWalletEntry[]
+}
+
+export interface AccountStateParams {
+  /** 默认 false（零网络 I/O，仅读本地状态）；true 时尝试拉取 profile/balance */
+  includeDetails?: boolean
+  locale?: 'zh' | 'en'
+}
+
+export interface AccountStateResult {
+  status: 'signed-out' | 'credential-stored'
+  attempt: AccountAttemptSnapshot | null
+  profile?: AccountProfileSummary
+  balance?: AccountBalanceSummary
+  webServerReady: boolean
+}
+
+export interface AccountSignInParams { locale?: 'zh' | 'en' }
+export interface AccountCancelSignInParams { attemptId: string }
+export interface AccountSignOutParams { locale?: 'zh' | 'en' }
+
+export interface ProviderDiscoverModelsParams {
+  api: PiAiProtocol | string
+  baseURL: string
+  apiKey?: string
+  provider?: string
+}
+
+export interface DiscoveredModelEntry {
+  id: string
+  name?: string
+  contextWindow?: number
+  maxTokens?: number
+  inputModalities?: ModelInputModality[]
+}
+
+export interface ProviderDiscoverModelsResult {
+  models: DiscoveredModelEntry[]
+}
+
+export interface RuntimeRefreshProvidersResult {
+  providers: ProviderCatalogEntry[]
+}
+
 export interface BridgeMethodMap {
   'runtime.init': { params: RuntimeInitParams; result: RuntimeInitResult }
   'runtime.shutdown': { params: Record<string, never>; result: RuntimeShutdownResult }
@@ -462,6 +538,12 @@ export interface BridgeMethodMap {
   'mcp.status': { params: McpStatusParams; result: McpStatusResult }
   'credentials.describe': { params: CredentialsDescribeParams; result: CredentialsDescribeResult }
   'credentials.set': { params: CredentialsSetParams; result: CredentialsSetResult }
+  'account.state': { params: AccountStateParams; result: AccountStateResult }
+  'account.signIn': { params: AccountSignInParams; result: AccountStateResult }
+  'account.cancelSignIn': { params: AccountCancelSignInParams; result: AccountStateResult }
+  'account.signOut': { params: AccountSignOutParams; result: AccountStateResult }
+  'provider.discoverModels': { params: ProviderDiscoverModelsParams; result: ProviderDiscoverModelsResult }
+  'runtime.refreshProviders': { params: Record<string, never>; result: RuntimeRefreshProvidersResult }
 }
 
 export type BridgeMethod = keyof BridgeMethodMap
@@ -486,6 +568,12 @@ export const BRIDGE_METHODS = [
   'mcp.status',
   'credentials.describe',
   'credentials.set',
+  'account.state',
+  'account.signIn',
+  'account.cancelSignIn',
+  'account.signOut',
+  'provider.discoverModels',
+  'runtime.refreshProviders',
 ] as const satisfies readonly BridgeMethod[]
 
 export type BridgeEvent =
@@ -515,6 +603,7 @@ export type BridgeEvent =
   | { kind: 'mcp.updated'; servers: McpServerStatus[] }
   | { kind: 'status.updated'; status: StatusSnapshot }
   | { kind: 'turn.finished'; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string }
+  | { kind: 'account.updated'; state: AccountStateResult }
 
 export interface WireError {
   code: string
@@ -564,6 +653,12 @@ export interface ClientEngine {
   getMcpStatus(params?: McpStatusParams): Promise<McpStatusResult>
   describeCredentials(params: CredentialsDescribeParams): Promise<CredentialsDescribeResult>
   setCredential(params: CredentialsSetParams): Promise<CredentialsSetResult>
+  accountState(params?: AccountStateParams): Promise<AccountStateResult>
+  accountSignIn(params?: AccountSignInParams): Promise<AccountStateResult>
+  accountCancelSignIn(params: AccountCancelSignInParams): Promise<AccountStateResult>
+  accountSignOut(params?: AccountSignOutParams): Promise<AccountStateResult>
+  discoverModels(params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult>
+  refreshProviders(): Promise<RuntimeRefreshProvidersResult>
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void
   onDisconnect(listener: (info: DisconnectInfo) => void): () => void
   close(): void
@@ -629,6 +724,8 @@ export interface LaunchConfig {
   resumeSessionId?: string
   worktreeName?: string | true
   settingCommand?: { section: SettingSection }
+  authCommand?: 'login' | 'logout'
+  enableWebServer?: boolean
   showHelp: boolean
   showVersion: boolean
 }
