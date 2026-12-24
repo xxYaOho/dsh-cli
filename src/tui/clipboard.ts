@@ -50,6 +50,44 @@ export function readSystemClipboard(): string {
   return ''
 }
 
+export type ClipboardExecFn = (cmd: string, args: readonly string[], input: string) => boolean
+
+const defaultClipboardExec: ClipboardExecFn = (cmd, args, input) => {
+  try {
+    execFileSync(cmd, [...args], {
+      input,
+      timeout: CLIPBOARD_TIMEOUT_MS,
+      stdio: ['pipe', 'ignore', 'ignore'],
+    })
+    return true
+  } catch {
+    return false
+  }
+}
+
+export function writeSystemClipboard(text: string, execImpl?: ClipboardExecFn): boolean {
+  if (text.length === 0) return false
+  const candidates: readonly (readonly [string, readonly string[]])[] =
+    process.platform === 'darwin'
+      ? [['pbcopy', []]]
+      : process.platform === 'linux'
+        ? [
+            ['wl-copy', []],
+            ['xclip', ['-selection', 'clipboard']],
+            ['xsel', ['--clipboard', '--input']],
+          ]
+        : []
+  const run = execImpl ?? defaultClipboardExec
+  for (const [cmd, args] of candidates) {
+    try {
+      if (run(cmd, args, text)) return true
+    } catch {
+      // Try the next clipboard tool on failure.
+    }
+  }
+  return false
+}
+
 function normalizeForMatch(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
