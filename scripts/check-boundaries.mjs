@@ -6,6 +6,7 @@
  * 1. package.json must not declare any @deepseek-ai/* dependency.
  * 2. Frontend/shared directories (src/cli, src/protocol, src/tui, src/index.ts, bin)
  *    must never import/export/require any @deepseek-ai/* package or any module inside src/bridge.
+ * 3. src/ and bin/ must not contain lowercase "dst" remnants (legacy rename residue; uppercase DST_* env vars are exempt).
  */
 
 import fs from 'node:fs'
@@ -123,6 +124,24 @@ export function checkBoundaries(rootDir) {
             })
           }
         }
+      }
+    }
+  }
+
+  // 3. Reject lowercase legacy command name `dst` in src/ and bin/ (case-sensitive: `DST_*` env names do not match)
+  for (const target of [path.join(rootDir, 'src'), path.join(rootDir, 'bin')]) {
+    for (const filePath of collectFiles(target)) {
+      const raw = fs.readFileSync(filePath, 'utf8')
+      let from = 0
+      while (true) {
+        const idx = raw.indexOf('dst', from)
+        if (idx === -1) break
+        violations.push({
+          file: path.relative(rootDir, filePath),
+          line: lineNumberAt(raw, idx),
+          reason: 'Forbidden lowercase legacy command name "dst" (use "dsc")',
+        })
+        from = idx + 3
       }
     }
   }

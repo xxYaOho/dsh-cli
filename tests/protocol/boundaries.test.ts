@@ -119,6 +119,42 @@ test('check-integration fails loud when dsh binary is unavailable', () => {
   assert.match(stderr, /unavailable/)
 })
 
+test('check-boundaries rejects lowercase dst remnants in src/bin while allowing DST_ env names', () => {
+  const cleanDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'ok', dependencies: { '@earendil-works/pi-tui': '1.10.0' } }),
+    'src/cli/update.ts': "export const ref = process.env.DSC_REF || process.env.DST_REF\nexport const name = 'dsc'\n",
+    'bin/dsc.js': "console.log('dsc')\n",
+  })
+  try {
+    const out = execFileSync(process.execPath, [SCRIPT, cleanDir], { encoding: 'utf8' })
+    assert.match(out, /check-boundaries: OK/)
+  } finally {
+    fs.rmSync(cleanDir, { recursive: true, force: true })
+  }
+
+  const badDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'bad-dst' }),
+    'src/cli/bad.ts': "export const ok = 1\nconst legacy = 'dst login'\nexport { legacy }\n",
+    'bin/legacy.js': "// 旧的 dst 命令\nconsole.log('dsc')\n",
+  })
+  try {
+    let failed = false
+    let stderr = ''
+    try {
+      execFileSync(process.execPath, [SCRIPT, badDir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      failed = true
+      stderr = String((err as { stderr?: string }).stderr ?? '')
+    }
+    assert.equal(failed, true, 'expected lowercase dst remnants to fail check-boundaries')
+    assert.match(stderr, /src\/cli\/bad\.ts:2/)
+    assert.match(stderr, /bin\/legacy\.js:1/)
+    assert.match(stderr, /dst/)
+  } finally {
+    fs.rmSync(badDir, { recursive: true, force: true })
+  }
+})
+
 test('check-changelog enforces ASD-STE100 Unreleased bullet format and placeholder exception', () => {
   const dir = makeFixture({
     'valid.md': '# Changelog\n\n## [Unreleased]\n\n### 问题修复\n\n- 修复 MCP 连接超时与 `/mode` 显示。\n\n## v0.1.2 (2026-12-25)\n\n- 历史版本条目可以很长甚至超过五十字也不检查因为它已经发布归档了不需要再改写历史\n',
