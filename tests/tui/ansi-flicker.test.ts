@@ -1781,3 +1781,23 @@ test('prefs save failure surfaces visible notice instead of silent catch (MINOR)
     await h.close()
   }
 })
+
+test('prefs save synchronous throw also surfaces save-failure notice (gate NON-BLOCKING polish)', async () => {
+  const h = await createHarness({
+    cols: 100,
+    rows: 30,
+    appOptions: {
+      onSavePrefs: () => {
+        throw new Error('sync disk read-only')
+      },
+    },
+  })
+  try {
+    await h.app.submitPrompt('/effort low')
+    await waitFor(() => transcriptPlain(h.app, 200).includes('保存偏好失败'), 1000, 'sync prefs failure notice')
+    const plain = transcriptPlain(h.app, 200)
+    assert.ok(plain.includes('sync disk read-only'), plain)
+  } finally {
+    await h.close()
+  }
+})
