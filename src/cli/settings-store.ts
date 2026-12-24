@@ -38,25 +38,6 @@ export const ENV_VAR_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/
 
 const THINKING_LEVEL_SET = new Set<string>(PI_AI_THINKING_LEVELS)
 
-/**
- * @deprecated Transitional export retained for src/index.ts until Milestone-5 removes
- * the builtin pi-ai preset list in favor of dynamic provider discovery.
- */
-export const BUILTIN_PI_AI_PROVIDERS: ReadonlyArray<{
-  id: string
-  displayName: string
-  defaultApiKeyEnv: string
-}> = [
-  { id: 'anthropic', displayName: 'Anthropic', defaultApiKeyEnv: 'ANTHROPIC_API_KEY' },
-  { id: 'openai', displayName: 'OpenAI', defaultApiKeyEnv: 'OPENAI_API_KEY' },
-  { id: 'google', displayName: 'Google Gemini', defaultApiKeyEnv: 'GEMINI_API_KEY' },
-  { id: 'moonshotai', displayName: 'Moonshot AI (Kimi)', defaultApiKeyEnv: 'MOONSHOT_API_KEY' },
-  { id: 'zai', displayName: 'Z.AI (GLM)', defaultApiKeyEnv: 'ZAI_API_KEY' },
-  { id: 'openrouter', displayName: 'OpenRouter', defaultApiKeyEnv: 'OPENROUTER_API_KEY' },
-  { id: 'xai', displayName: 'xAI (Grok)', defaultApiKeyEnv: 'XAI_API_KEY' },
-  { id: 'groq', displayName: 'Groq', defaultApiKeyEnv: 'GROQ_API_KEY' },
-]
-
 export function deriveProviderApiKeyEnv(providerId: string): string {
   const normalized = providerId
     .trim()

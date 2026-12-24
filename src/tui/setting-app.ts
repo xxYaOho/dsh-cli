@@ -48,12 +48,6 @@ export interface SettingPathEntry {
   note?: string
 }
 
-export interface BuiltinProviderPreset {
-  id: string
-  displayName: string
-  defaultApiKeyEnv: string
-}
-
 export interface SettingAppContext {
   version: string
   initialSection: SettingSection
@@ -61,8 +55,6 @@ export interface SettingAppContext {
   homeDir?: string
   settings: DshCliSettings
   projectProviders: Record<string, SettingsProviderConfig>
-  /** @deprecated Unused since Milestone-4 binary provider settings; removed in Milestone-5. */
-  builtinProviders?: readonly BuiltinProviderPreset[]
   openUrl?: (url: string) => Promise<boolean>
   mcpServerSources: Record<string, { layer: McpConfigLayer; filePath: string }>
   pathEntries: readonly SettingPathEntry[]

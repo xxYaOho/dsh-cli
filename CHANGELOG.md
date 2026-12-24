@@ -6,6 +6,8 @@
 
 ### Added
 
+- 独立 `dst login` / `dst logout` 账号命令：`dst login` 以 `enableWebServer: true` 启动后端，先订阅 `account.updated` 缓冲再发起 `accountSignIn` 并按 `attemptId` 对账，自动打印授权链接并通过可注入 `openUrl` 拉起浏览器；已登录直接提示账号状态退出 0，成功、失败、取消或过期均输出清晰中文原因并干净回收进程组。`dst logout` 立即清除本机账号凭据、经 Bridge 内置宽限窗口尽力通知平台撤销后干净退出。
+- 首次无可用 Provider 时的原地 Inline 引导（「登录 DeepSeek 账号」/「添加模型服务商」）：创建 `DshOnboardingApp` 前确保 `webServer` 就绪（必要时先干净 `shutdown` 旧后端再以 `enableWebServer: true` 重启，信号处理始终指向最新活跃后端引用）；登录成功后调用 `refreshProviders` 刷新目录并以 `deepseek-account` 直接进入对话，添加自定义服务商成功后写入 `defaults.provider` 与默认模型、重载新后端进入对话，取消则回收后端退出 0。非 TTY 环境直接输出 `dst login` / `dst setting provider` 指引并以退出码 1 干净退出。
 - Codex 风格过程流 TUI：主屏 1 行阶段汇总（`Thought for Xs` / `Worked for Xs · N commands · M reads · J skills`）、单行文件编辑 Diff 摘要与失败报错显露、过程块内部零空行，以及 2 行自适应底栏（模型/分支/路径 + 权限/Plan/Mode，第 2 行左动态显隐 `ctrl+t 展开过程`/瞬时提示、右自适应 `context`/`ctx` 10 格 `U+25AE`/`U+25AF` 进度条，矮屏自动降级 1 行）。
 - `Ctrl+T` 过程详单工作台（Alternate Screen）：完整展示思考原文、工具参数、`skill`/`bash` 语义摘要、无截断行级 Diff、失败与挂起态，实时会话与 `/resume` 历史完全同构，副屏期间冻结主屏活动块并延迟重放后台事件以维持零清屏（`clear2J=0, clear3J=0`）。
 - 三色四韵律 `B1 Gentle Surf` 连续相位拍岸浪花活动指示：按思考（DSH 蓝舒缓拍岸）、查阅（清透青平缓小浪）、行动（暖琥珀急浪）与等待（清透青平稳涌动海面）切换色板与波形速率，跨状态切换保持相位连续不中断，并内置 3 秒状态滞回缓冲防短暂间隙闪现。
@@ -25,12 +27,17 @@
 
 ### Changed
 
+- 常规 `dst` 启动默认 Provider 按确定性顺序裁决（彻底禁用 `deepseek-official`，`agent-default-model` 指向 `deepseek-account`）：`CLI/Env 覆写 > 项目配置 > 上一次 defaults.provider（可用）> deepseek-account（credential-stored）> 按 ID 字典序首个可用自定义 Provider 及其首个模型 > 首次启动引导`；自定义 Provider 可用性校验目录模型非空、无错误及已声明 `apiKeyEnv` 凭据已配置（`credentials.describe`），已删除或已禁用的默认值自动忽略并向下回退。`dst setting`（`path` 分区除外）启动后端时传 `enableWebServer: true`。
 - 历史协议保真：`HistoryTurn` 新增 `steps` 顺序记录思考、工具与正文，`HistoryToolEntry` 新增 `argumentsJson` 与 `finished`，区分挂起/中断与失败态。
 - 配置与 MCP 发现体系统一对齐「DSH 规范 > `.agents/` 通用目录 > 自建配置」优先级；MCP 注入从覆写 `mcp-manager.config.servers` 升级为逐台 `insert` `@deepseek-ai/dsh-mcp-manager/server` 独立行，完整保留用户全局 MCP。
 - TUI `/` 与 `@` 补全移除 `[cmd]`、`[skill]`、`[file]` 标签前缀，改为结构化内部类型判定，并在 skill 描述前增加 `skill: ` 前缀。
 - 命令描述（TUI `/` 内置命令补全与 `dst --help`）按终端语言环境（`LC_ALL` > `LC_MESSAGES` > `LANG`）自动适配，默认英文，支持中文（`zh*`），其余不支持语言回退英文。
 - 同步 Sketch `LOGO-v2`（`4460F4F3-16AB-4BBB-80C4-5216F0E26235`）最新 16x12 半块像素 Logo 矩阵与调色板（`#144bb8` / `#3377ff` / `#80aaff` / `#b3ccff`）。
 - 重构全部 TUI 选择浮层（`/models`、`/effort`、`/mode`、`/permission`、`/worktree`、`/resume`）为全宽零穿帮面板（上下主题蓝分割线，彻底消除底层编辑器残线与 68 列截断），融合 Kimi 排版与 Claude 风格 Effort 水平滑块。
+
+### Removed
+
+- 移除过渡导出 `BUILTIN_PI_AI_PROVIDERS`、`SettingAppContext.builtinProviders` 属性与 `BuiltinProviderPreset` 类型，内置厂商菜单代码引用清零。
 
 ### Fixed
 
