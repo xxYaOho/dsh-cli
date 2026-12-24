@@ -1,5 +1,5 @@
 /**
- * Standalone Inline TUI settings manager for `dst setting [provider|default|mcp|path]`.
+ * Standalone Inline TUI settings manager for `dsc setting [provider|default|mcp|path]`.
  *
  * Uses @earendil-works/pi-tui Normal Buffer (`clear2J=0, clear3J=0`) without starting a chat session.
  * All file writes go through injected actions (zero @deepseek-ai/* or bridge coupling).
@@ -362,7 +362,7 @@ export class SettingScreenView implements Component, Focusable {
   focused = false
   private list: SelectList | null = null
   private staticLines: string[] = []
-  private headerTitle = 'dst setting'
+  private headerTitle = 'dsc setting'
   private headerSubtitle = ''
   private footerHint = '↑↓ 选择 · Enter 确认 · Esc 返回 · q 退出'
   private notice: { kind: NoticeKind; text: string } | null = null
@@ -687,13 +687,13 @@ export class CustomProviderWizard {
   }
 
   private title(suffix: string): string {
-    return `${this.hooks.titlePrefix ?? 'dst setting'} · Custom Provider (${this.draft.id || 'new'}) · ${suffix}`
+    return `${this.hooks.titlePrefix ?? 'dsc setting'} · Custom Provider (${this.draft.id || 'new'}) · ${suffix}`
   }
 
   private promptId(): void {
     this.step = 'id'
     this.hooks.view.showTextPrompt({
-      title: `${this.hooks.titlePrefix ?? 'dst setting'} · Add Custom API`,
+      title: `${this.hooks.titlePrefix ?? 'dsc setting'} · Add Custom API`,
       subtitle: '步骤 1/6：输入小写 Provider ID（小写字母/数字/连字符，如 my-gw）',
       label: 'Provider ID',
       value: this.draft.id,
@@ -1231,7 +1231,7 @@ export class DshSettingApp {
           },
         ]
         this.view.showMenu({
-          title: `dst setting (v${this.ctx.version})`,
+          title: `dsc setting (v${this.ctx.version})`,
           subtitle: `配置文件: ${settingsDisplay}`,
           items,
           footerHint: '↑↓ 选择 · Enter 进入 · Esc / q 退出',
@@ -1279,7 +1279,7 @@ export class DshSettingApp {
           }),
         ]
         this.view.showMenu({
-          title: 'dst setting · Providers',
+          title: 'dsc setting · Providers',
           subtitle: `配置写入 ${settingsDisplay} · 密钥写入 ~/.dsh/.credentials.yaml`,
           items,
           onSelect: (item) => {
@@ -1322,7 +1322,7 @@ export class DshSettingApp {
           description: '返回提供商列表',
         })
         this.view.showMenu({
-          title: 'dst setting · Providers · DeepSeek 账号',
+          title: 'dsc setting · Providers · DeepSeek 账号',
           subtitle: `当前状态：${statusLabel}`,
           items,
           onSelect: (item) => {
@@ -1394,7 +1394,7 @@ export class DshSettingApp {
           description: '返回提供商列表',
         })
         this.view.showMenu({
-          title: `dst setting · Providers · ${target.id}`,
+          title: `dsc setting · Providers · ${target.id}`,
           subtitle: `[${target.source}] · ${formatCredentialBadge(cred, keyRef)}`,
           items,
           onSelect: (item) => {
@@ -1417,7 +1417,7 @@ export class DshSettingApp {
             }
             if (item.value === 'remove') {
               this.settings = this.ctx.onRemoveProvider(target.id)
-              this.view.setNotice('success', `已移除 provider "${target.id}"，下次启动 dst 生效`)
+              this.view.setNotice('success', `已移除 provider "${target.id}"，下次启动 dsc 生效`)
               this.stack.pop()
               this.renderCurrentScreen()
             }
@@ -1439,7 +1439,7 @@ export class DshSettingApp {
           { value: 'mode', label: 'Agent Mode', description: defs.mode ?? 'standard (DSH default)' },
         ]
         this.view.showMenu({
-          title: 'dst setting · Defaults',
+          title: 'dsc setting · Defaults',
           subtitle: `保存至 ${settingsDisplay}`,
           items,
           onSelect: (item) => {
@@ -1473,7 +1473,7 @@ export class DshSettingApp {
         }
         const curIdx = pairs.findIndex((x) => x.provider === defs.provider && x.model === defs.model)
         this.view.showMenu({
-          title: 'dst setting · Defaults · Model',
+          title: 'dsc setting · Defaults · Model',
           subtitle: '选择新会话默认模型',
           items,
           preselectValue: curIdx >= 0 ? String(curIdx) : undefined,
@@ -1509,7 +1509,7 @@ export class DshSettingApp {
             : fallbackEfforts.map((e) => ({ value: e, label: e, description: e }))),
         ]
         this.view.showMenu({
-          title: 'dst setting · Defaults · Reasoning Effort',
+          title: 'dsc setting · Defaults · Reasoning Effort',
           subtitle: '选择新会话默认推理强度',
           items,
           preselectValue: defs.effort,
@@ -1539,7 +1539,7 @@ export class DshSettingApp {
           ...perms,
         ]
         this.view.showMenu({
-          title: 'dst setting · Defaults · Permission',
+          title: 'dsc setting · Defaults · Permission',
           subtitle: '选择新会话默认权限预设',
           items,
           preselectValue: defs.permission,
@@ -1569,7 +1569,7 @@ export class DshSettingApp {
           ...modes,
         ]
         this.view.showMenu({
-          title: 'dst setting · Defaults · Agent Mode',
+          title: 'dsc setting · Defaults · Agent Mode',
           subtitle: '选择新会话默认预设模式',
           items,
           preselectValue: defs.mode,
@@ -1591,7 +1591,7 @@ export class DshSettingApp {
       case 'mcp-list': {
         if (this.mcpServers.length === 0) {
           this.view.showStatic({
-            title: 'dst setting · MCP',
+            title: 'dsc setting · MCP',
             subtitle: '优先级：DSH cordis.patch.yml > .dsh/mcp.json > .agents/mcp*.json > .mcp.json > ~/.agents/mcp*.json',
             lines: [semantic.muted('当前未发现任何 MCP 服务。可在项目 .dsh/mcp.json、.agents/mcp.json 或 ~/.agents/mcp.json 中配置。')],
             footerHint: 'Esc 返回 · q 退出',
@@ -1613,7 +1613,7 @@ export class DshSettingApp {
           }
         })
         this.view.showMenu({
-          title: 'dst setting · MCP',
+          title: 'dsc setting · MCP',
           subtitle: '回车重启选中服务 · 同名服务始终以 DSH 原生配置优先',
           items,
           footerHint: '↑↓ 选择 · Enter 重启服务 · Esc 返回 · q 退出',
@@ -1646,7 +1646,7 @@ export class DshSettingApp {
           lines.push(`  ${badge} ${entry.label}: ${displayPath}${noteSuffix}`)
         }
         this.view.showStatic({
-          title: 'dst setting · Paths',
+          title: 'dsc setting · Paths',
           subtitle: '遵循优先级：DSH 规范 > .agents/ 通用目录 > dsh-cli 自建回退',
           lines,
           footerHint: this.stack.length > 1 ? 'Esc 返回 · q 退出' : 'Esc / q 退出',
@@ -1680,7 +1680,7 @@ export class DshSettingApp {
       lines.push(semantic.error(`错误码：${attempt.errorCode}`))
     }
     this.view.showStatic({
-      title: 'dst setting · DeepSeek 账号登录',
+      title: 'dsc setting · DeepSeek 账号登录',
       subtitle: '登录成功后将自动刷新 deepseek-account 模型目录',
       lines,
       footerHint: 'Esc 取消登录并返回 · Ctrl+C 取消并退出',
@@ -1789,7 +1789,7 @@ export class DshSettingApp {
         this.stack = this.stack.filter((s) => s.kind !== 'custom-wizard')
         if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
         this.renderCurrentScreen()
-        this.view.setNotice('success', `已保存自定义 provider "${result.providerId}"，下次启动 dst 生效`)
+        this.view.setNotice('success', `已保存自定义 provider "${result.providerId}"，下次启动 dsc 生效`)
         this.tui.requestRender()
       },
       persistProvider: (providerId, config) => {
@@ -1805,7 +1805,7 @@ export class DshSettingApp {
     this.pushView({
       kind: 'text-input',
       prompt: {
-        title: `dst setting · ${providerId} · API Key`,
+        title: `dsc setting · ${providerId} · API Key`,
         subtitle: `写入 ~/.dsh/.credentials.yaml (${ref})，输入即时掩码且永不写入 settings.json`,
         label: ref,
         value: '',

@@ -464,7 +464,7 @@ test('DshOnboardingApp: Esc in custom wizard step 1 returns home with zero side 
     await wait(20)
     assert.equal(mt.stopped, false)
     const plain = stripTerminalSequences(mt.peekWrites())
-    assert.ok(plain.includes('dst 首次启动引导'))
+    assert.ok(plain.includes('dsc 首次启动引导'))
     mt.emitInput('\x1b') // Esc on home -> cancelled
     const res = await withTimeout(app.done, 2000, 'cancelled after wizard Esc')
     assert.deepEqual(res, { outcome: 'cancelled' })

@@ -18,12 +18,12 @@ function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
 }
 
-test('readCliVersion reads single source of truth from package.json and help uses dst', () => {
+test('readCliVersion reads single source of truth from package.json and help uses dsc', () => {
   const pkg = JSON.parse(
     fs.readFileSync(path.resolve(import.meta.dirname, '../../package.json'), 'utf8'),
   ) as { version: string }
   assert.equal(readCliVersion(), pkg.version)
-  assert.match(formatHelpText('en'), new RegExp(`dst v${pkg.version.replace(/\./g, '\\.')}`))
+  assert.match(formatHelpText('en'), new RegExp(`dsc v${pkg.version.replace(/\./g, '\\.')}`))
   assert.match(formatHelpText('en'), /Usage:/)
   assert.match(formatHelpText('zh'), /用法:/)
 })
@@ -240,7 +240,7 @@ test('validates custom route, --reasoning-efforts, --no-reasoning, --env-credent
   }
 })
 
-test('follows DSH > .agents > self precedence for user settings, legacy prefs fallback, project configs, and dst setting subcommands', () => {
+test('follows DSH > .agents > self precedence for user settings, legacy prefs fallback, project configs, and dsc setting subcommands', () => {
   const tmp = makeTempDir('dsh-args-hierarchy-')
   const fakeHome = path.join(tmp, 'home')
   const dshHome = path.join(fakeHome, '.dsh')
@@ -308,7 +308,7 @@ test('follows DSH > .agents > self precedence for user settings, legacy prefs fa
     assert.equal(fromDshProj.selection.model, 'dsh-proj-m')
     assert.equal(fromDshProj.routeSource, 'project .dsh/cli.json')
 
-    // 5. `dst setting` subcommands and aliases
+    // 5. `dsc setting` subcommands and aliases
     assert.equal(parseCliArgs(['setting'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'home')
     assert.equal(parseCliArgs(['settings', 'providers'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'provider')
     assert.equal(parseCliArgs(['setting', 'default'], { cwd: repo, env: {}, homedir: fakeHome }).settingCommand?.section, 'default')
@@ -324,7 +324,7 @@ test('follows DSH > .agents > self precedence for user settings, legacy prefs fa
   }
 })
 
-test('parses dst login / dst logout subcommands, documents them in help, and derives provider env names', () => {
+test('parses dsc login / dsc logout subcommands, documents them in help, and derives provider env names', () => {
   const tmp = makeTempDir('dsh-args-auth-')
   try {
     const login = parseCliArgs(['login'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
@@ -350,8 +350,8 @@ test('parses dst login / dst logout subcommands, documents them in help, and der
     const zhHelp = formatHelpText('zh')
     const enHelp = formatHelpText('en')
     for (const help of [zhHelp, enHelp]) {
-      assert.match(help, /dst login\b/)
-      assert.match(help, /dst logout\b/)
+      assert.match(help, /dsc login\b/)
+      assert.match(help, /dsc logout\b/)
     }
 
     assert.equal(deriveProviderApiKeyEnv('my-gw'), 'MY_GW_API_KEY')

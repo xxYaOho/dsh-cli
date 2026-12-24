@@ -1,16 +1,16 @@
 # 项目级 MCP 配置参考
 
-`dsh-cli`（`dst`）在启动后台 `dsh` 进程前自动编译当前项目的 MCP 配置，并通过临时 `--patch` 注入运行时；明文密钥不会写入磁盘，退出时同进程组下的本地子进程一并回收。
+`dsh-cli`（`dsc`）在启动后台 `dsh` 进程前自动编译当前项目的 MCP 配置，并通过临时 `--patch` 注入运行时；明文密钥不会写入磁盘，退出时同进程组下的本地子进程一并回收。
 
 ---
 
 ## 自动发现与多层合并规则
 
-`dst` 基于 `--cwd` 解析后的工作目录（默认为当前目录）向上逐级查找最近的 `.git` 目录，将其作为项目根目录 `projectRoot`；若直到文件系统根目录仍未找到 `.git`，则以解析后的工作目录本身作为 `projectRoot`。
+`dsc` 基于 `--cwd` 解析后的工作目录（默认为当前目录）向上逐级查找最近的 `.git` 目录，将其作为项目根目录 `projectRoot`；若直到文件系统根目录仍未找到 `.git`，则以解析后的工作目录本身作为 `projectRoot`。
 
 MCP 配置遵循「**DSH 原生规范 > `.agents/` 通用目录 > 根级/用户回退**」，**按服务名合并**（高优先级覆盖同名服务，低优先级保留不冲突服务）：
 
-1. **DSH 原生配置（最高优先级）**：`$DSH_HOME/cordis.patch.yml` 与 `$DSH_HOME/profiles/dsh-cli/cordis.patch.yml`（由 DSH 自动加载，不被 `dst` 覆写）
+1. **DSH 原生配置（最高优先级）**：`$DSH_HOME/cordis.patch.yml` 与 `$DSH_HOME/profiles/dsh-cli/cordis.patch.yml`（由 DSH 自动加载，不被 `dsc` 覆写）
 2. `<projectRoot>/.dsh/mcp.json`（`project-dsh`）
 3. `<projectRoot>/.agents/mcp.json` 与 `<projectRoot>/.agents/mcp_config.json`（`project-agents`）
 4. `<projectRoot>/.mcp.json`（`project-root`）
@@ -20,7 +20,7 @@ MCP 配置遵循「**DSH 原生规范 > `.agents/` 通用目录 > 根级/用户�
 
 - DSH 全局/profile 配好的 MCP 始终完整保留，同名冲突时 DSH 原生配置优先；
 - 单台外部服务配置错误不会拖垮其他正常服务；
-- 可通过 `dst setting mcp` 或 `dst setting path` 查看每台服务的来源层与命中状态。
+- 可通过 `dsc setting mcp` 或 `dsc setting path` 查看每台服务的来源层与命中状态。
 
 若任一已存在的 JSON 配置文件语法错误或 schema 校验失败，将在进入交互界面前直接报错退出。
 
@@ -131,7 +131,7 @@ DSH 默认会读取 `~/.dsh/.credentials.yaml` 来解析 `${credential:VAR}`。�
 运行项目级 MCP 时建议搭配 `--env-credentials`（或 `DSH_CLI_ENV_CREDENTIALS=true`）：
 
 ```bash
-dst --env-credentials
+dsc --env-credentials
 ```
 
 该参数会让 DSH 仅读取一份空凭据文件，确保所有 `${credential:VAR}` 模板严格从当前进程环境变量解析。
@@ -151,7 +151,7 @@ dst --env-credentials
 
 ## POSIX 进程组清理边界
 
-`dst` 通过 `DshSupervisor` 以 `detached: true` 启动 `dsh` 后台进程，使其成为独立 POSIX 进程组的组长（`pgid === pid`），并将后端 `stdout`/`stderr` 重定向到临时日志文件以保持 TTY 隔离。
+`dsc` 通过 `DshSupervisor` 以 `detached: true` 启动 `dsh` 后台进程，使其成为独立 POSIX 进程组的组长（`pgid === pid`），并将后端 `stdout`/`stderr` 重定向到临时日志文件以保持 TTY 隔离。
 
 在以下任意退出路径中，supervisor 都会执行回收流程：
 

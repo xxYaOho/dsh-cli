@@ -23,7 +23,7 @@ function writeExecutable(filePath: string, content: string): void {
   fs.writeFileSync(filePath, content, { mode: 0o755 })
 }
 
-test('parseCliArgs parses dst update flags, help text, and rejects unknown options', () => {
+test('parseCliArgs parses dsc update flags, help text, and rejects unknown options', () => {
   const cfg = parseCliArgs([
     'update',
     '--yes',
@@ -49,8 +49,8 @@ test('parseCliArgs parses dst update flags, help text, and rejects unknown optio
   const helpCfg = parseCliArgs(['update', '--help'])
   assert.equal(helpCfg.showHelp, true)
   assert.ok(helpCfg.updateCommand)
-  assert.match(formatHelpText('zh'), /dst update \[options\]/)
-  assert.match(formatHelpText('en'), /dst update \[options\]/)
+  assert.match(formatHelpText('zh'), /dsc update \[options\]/)
+  assert.match(formatHelpText('en'), /dsc update \[options\]/)
   assert.match(formatUpdateHelpText('zh'), /--upgrade-dsh/)
   assert.match(formatUpdateHelpText('en'), /--upgrade-dsh/)
 
@@ -103,7 +103,7 @@ test('runUpdateCommand guards custom dev checkouts and executes downloaded scrip
     )
     assert.equal(guardedCode, 1)
     assert.match(errBuf, /自定义\/开发目录/)
-    assert.match(errBuf, /dst update --force/)
+    assert.match(errBuf, /dsc update --force/)
 
     // 2. Rejects non-shell HTTP responses (e.g. HTML error page)
     let htmlErr = ''
@@ -214,7 +214,7 @@ function setupMockUpstreamRepo(baseDir: string): { bareDir: string; workDir: str
     ),
   )
   writeExecutable(
-    path.join(workDir, 'bin', 'dst.js'),
+    path.join(workDir, 'bin', 'dsc.js'),
     '#!/usr/bin/env node\n' +
       'import fs from "node:fs";\n' +
       'import path from "node:path";\n' +
@@ -307,13 +307,13 @@ exit 0
     assert.match(fresh.stdout, /dsh 0\.3\.0-rc\.4 \(compatible/)
     assert.match(fresh.stdout, /Installing dependencies & building with npm/)
     assert.match(fresh.stdout, /Installed dsh-cli v0\.1\.0/)
-    assert.equal(fs.lstatSync(path.join(binDir, 'dst')).isSymbolicLink(), true)
+    assert.equal(fs.lstatSync(path.join(binDir, 'dsc')).isSymbolicLink(), true)
     const npmCalls1 = fs.readFileSync(npmLog, 'utf8')
     assert.match(npmCalls1, /install --no-package-lock --no-audit --no-fund/)
     assert.doesNotMatch(npmCalls1, /install -g/, 'compatible dsh must not be reinstalled')
 
-    // Verify installed dst binary works
-    const dstVer = spawnSync(path.join(binDir, 'dst'), ['--version'], {
+    // Verify installed dsc binary works
+    const dstVer = spawnSync(path.join(binDir, 'dsc'), ['--version'], {
       encoding: 'utf8',
       env: { PATH: basePath },
     })
@@ -422,10 +422,10 @@ exit 0
       '#!/usr/bin/env bash\nif [ "${1:-}" = "--version" ]; then echo "0.3.0-rc.4"; fi\n',
     )
 
-    // 6. --uninstall removes dst symlink & installDir, keeps dsh and ~/.dsh untouched
+    // 6. --uninstall removes dsc symlink & installDir, keeps dsh and ~/.dsh untouched
     const uninstalled = runInstaller(['--uninstall'])
     assert.equal(uninstalled.status, 0, `uninstall failed:\n${uninstalled.stderr}`)
-    assert.equal(fs.existsSync(path.join(binDir, 'dst')), false)
+    assert.equal(fs.existsSync(path.join(binDir, 'dsc')), false)
     assert.equal(fs.existsSync(installDir), false)
     assert.equal(fs.existsSync(mockDshPath), true, 'uninstall must never remove dsh binary')
     assert.equal(

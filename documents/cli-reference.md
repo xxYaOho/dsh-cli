@@ -1,6 +1,6 @@
 # CLI 参数与自定义路由参考
 
-本文档说明 `dsh-cli`（命令行入口 `dst`）的启动参数、环境变量、配置优先级、自定义上游模型路由以及凭据隔离机制。当前测试兼容基线为 DeepSeek Harness（`dsh`）`0.3.0-rc.*`，`dst` 自身版本号以仓库 `package.json` 及 `dst --version` 输出为准。
+本文档说明 `dsh-cli`（命令行入口 `dsc`）的启动参数、环境变量、配置优先级、自定义上游模型路由以及凭据隔离机制。当前测试兼容基线为 DeepSeek Harness（`dsh`）`0.3.0-rc.*`，`dsc` 自身版本号以仓库 `package.json` 及 `dsc --version` 输出为准。
 
 所有命令行参数与配置文件均在进入终端交互模式（TTY raw mode）之前完成校验；参数冲突或格式错误会直接退出并返回错误信息，不会留下残留状态。
 
@@ -9,25 +9,27 @@
 ## 文档说明与命令用法
 
 ```bash
-dst [options]                   # 启动交互会话
-dst login                       # DeepSeek 账号 OAuth 浏览器登录
-dst logout                      # 清除本机 DeepSeek 账号凭据并撤销登录态
-dst setting [section] [options] # 打开独立 Inline TUI 设置面板（provider|default|mcp|path）
-dst update [options]            # 拉取最新 install.sh 并更新 dsh-cli
+dsc [options]                   # 启动交互会话
+dsc login                       # DeepSeek 账号 OAuth 浏览器登录
+dsc logout                      # 清除本机 DeepSeek 账号凭据并撤销登录态
+dsc setting [section] [options] # 打开独立 Inline TUI 设置面板（provider|default|mcp|path）
+dsc update [options]            # 拉取最新 install.sh 并更新 dsh-cli
+dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 ```
 
 ### 子命令总览
 
 | 子命令 | 别名 | 功能说明 |
 | --- | --- | --- |
-| `dst login` | — | 以 `enableWebServer: true` 启动后端，输出授权链接并自动拉起浏览器完成 DeepSeek 账号登录；已登录时直接提示并退出 0 |
-| `dst logout` | — | 立即清除本机 DeepSeek 账号凭据，并在宽限窗口内通知平台撤销登录态 |
-| `dst setting` | `dst settings` | 打开总览设置面板（Providers / Defaults / MCP / Paths） |
-| `dst setting provider` | `providers` | 二元化提供商管理：DeepSeek 账号登录/退出 + 4 协议自定义 API 服务商向导（自动模型发现 + 掩码写入 `~/.dsh/.credentials.yaml`） |
-| `dst setting default` | `defaults` | 配置默认模型、推理强度、权限预设与 Agent 模式 |
-| `dst setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
-| `dst setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
-| `dst update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--upgrade-dsh`、`--skip-dsh`、`--yes`） |
+| `dsc login` | — | 以 `enableWebServer: true` 启动后端，输出授权链接并自动拉起浏览器完成 DeepSeek 账号登录；已登录时直接提示并退出 0 |
+| `dsc logout` | — | 立即清除本机 DeepSeek 账号凭据，并在宽限窗口内通知平台撤销登录态 |
+| `dsc setting` | `dsc settings` | 打开总览设置面板（Providers / Defaults / MCP / Paths） |
+| `dsc setting provider` | `providers` | 二元化提供商管理：DeepSeek 账号登录/退出 + 4 协议自定义 API 服务商向导（自动模型发现 + 掩码写入 `~/.dsh/.credentials.yaml`） |
+| `dsc setting default` | `defaults` | 配置默认模型、推理强度、权限预设与 Agent 模式 |
+| `dsc setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
+| `dsc setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
+| `dsc update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--upgrade-dsh`、`--skip-dsh`、`--yes`） |
+| `dsc completion` | — | 生成 `zsh` / `bash` / `fish` 的 Shell Tab 菜单补全脚本（省略参数时按 `$SHELL` 自动推断） |
 
 ---
 
@@ -93,7 +95,7 @@ dst update [options]            # 拉取最新 install.sh 并更新 dsh-cli
 
 ## 5 级配置优先级
 
-`dst` 遵循「**DSH 规范 > `.agents/` 通用目录 > 自建配置**」原则，按以下顺序解析 `provider`、`model`、`effort`、`permission` 与 `mode`（前者覆盖后者）：
+`dsc` 遵循「**DSH 规范 > `.agents/` 通用目录 > 自建配置**」原则，按以下顺序解析 `provider`、`model`、`effort`、`permission` 与 `mode`（前者覆盖后者）：
 
 ```text
 CLI 参数
@@ -153,12 +155,12 @@ CLI 参数
    自定义 Provider 可用性会同时校验模型目录非空、无加载错误以及已声明 `apiKeyEnv` 凭据已配置；已删除或不可用的历史默认值会自动跳过并向下回退。
 2. **首次启动原地引导**：当没有任何可用 Provider 时：
    - **交互式 TTY**：原地拉起引导界面，提供「登录 DeepSeek 账号」与「添加模型服务商（4 协议向导 + 自动模型发现）」两个入口，完成后自动加载新配置直接进入对话；取消则干净回收后端并退出 0。
-   - **非 TTY 环境**：直接输出 `dst login` 与 `dst setting provider` 指引并以退出码 `1` 退出，不阻塞脚本执行。
-3. **4 协议自定义服务商向导（`dst setting provider`）**：支持 `openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai` 四种协议；支持自动拉取上游模型列表（失败时平滑回退手动 CSV 输入），API Key 掩码录入并在最终确认提交前不落盘。
+   - **非 TTY 环境**：直接输出 `dsc login` 与 `dsc setting provider` 指引并以退出码 `1` 退出，不阻塞脚本执行。
+3. **4 协议自定义服务商向导（`dsc setting provider`）**：支持 `openai-completions`、`openai-responses`、`anthropic-messages`、`google-generative-ai` 四种协议；支持自动拉取上游模型列表（失败时平滑回退手动 CSV 输入），API Key 掩码录入并在最终确认提交前不落盘。
 
 - **用户级 `settings.json`**：默认位于 `$DSH_HOME/config/dsh-cli/settings.json`（目录权限 `0700`，文件权限 `0600`），严格对齐 DSH 单一根目录规范；若尚未创建新文件且存在旧版 `~/.config/dsh-cli/prefs.json`，自动只读回退读取，下次保存时迁移至新路径。
 - **项目级配置**：在项目根（最近 `.git` 祖先，否则为解析后的 `--cwd`）按 `.dsh/cli.json` > `.agents/dsh-cli.json` > `.dsh-cli.json` 顺序命中首个存在文件。
-- **持久化 Provider 与零明文密钥**：`providers` 通过 `@deepseek-ai/dsh-llm-pi-ai/provider` 独立行注入，不覆写 `~/.dsh/cordis.patch.yml` 中的全局提供商；配置中仅记录 `apiKeyEnv` 凭据引用，密钥通过 `dst setting provider` 写入 `~/.dsh/.credentials.yaml` 或从环境变量读取。
+- **持久化 Provider 与零明文密钥**：`providers` 通过 `@deepseek-ai/dsh-llm-pi-ai/provider` 独立行注入，不覆写 `~/.dsh/cordis.patch.yml` 中的全局提供商；配置中仅记录 `apiKeyEnv` 凭据引用，密钥通过 `dsc setting provider` 写入 `~/.dsh/.credentials.yaml` 或从环境变量读取。
 
 ---
 
@@ -169,13 +171,13 @@ CLI 参数
 1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 不计入），本次运行即标记为 ephemeral。
 2. **禁止回写 `settings.json`**：在 ephemeral 模式下，交互过程中通过 `/models`、`/effort`、`/permission` 或 `Shift+Tab` 所做的调整仅对当前会话有效，**不会**写回 `$DSH_HOME/config/dsh-cli/settings.json`。
 3. **非 Ephemeral 模式**：未通过 CLI 或环境变量做上述覆盖时，交互中切换模型、推理强度或权限会将结果合并保存至 `settings.json` 的 `defaults`（完整保留已配置的 `providers`）。
-4. **对 `~/.dsh` 的零污染边界**：`dst` 仅在 `$DSH_HOME/profiles/dsh-cli/package.json` 幂等准备一个最小运行 profile，运行时通过 `--patch` 传入权限为 `0600` 的临时补丁文件（退出即删除），绝不修改 `$DSH_HOME/cordis.patch.yml`、`$DSH_HOME/.credentials.yaml` 或其他已有的 DSH profile。
+4. **对 `~/.dsh` 的零污染边界**：`dsc` 仅在 `$DSH_HOME/profiles/dsh-cli/package.json` 幂等准备一个最小运行 profile，运行时通过 `--patch` 传入权限为 `0600` 的临时补丁文件（退出即删除），绝不修改 `$DSH_HOME/cordis.patch.yml`、`$DSH_HOME/.credentials.yaml` 或其他已有的 DSH profile。
 
 ---
 
 ## 自定义 OpenAI-compatible / `pi-ai` 路由
 
-当指定了 `--api-key-env`、`--base-url`、`--api`（或对应 `DSH_CLI_*` 环境变量）中的任意一项时，`dst` 会为本次运行注入临时 `@deepseek-ai/dsh-llm-pi-ai/provider` 路由配置：
+当指定了 `--api-key-env`、`--base-url`、`--api`（或对应 `DSH_CLI_*` 环境变量）中的任意一项时，`dsc` 会为本次运行注入临时 `@deepseek-ai/dsh-llm-pi-ai/provider` 路由配置：
 
 - **必填字段**：触发自定义路由后，必须能解析出完整的 `provider`、`model`、`baseURL` 与 `apiKeyEnv`（可组合自 CLI、`DSH_CLI_*` 或项目/用户配置中的 `provider`/`model`），缺失任一项都会在启动前报错退出。
 - **推理强度策略**：
@@ -188,7 +190,7 @@ CLI 参数
 ```bash
 export CUSTOM_GATEWAY_KEY="sk-your-key"
 
-dst \
+dsc \
   --provider my-gateway \
   -m gpt-4o \
   --models gpt-4o-mini,deepseek-chat \
@@ -203,7 +205,7 @@ dst \
 若目标模型不支持推理（纯非推理模型），改用 `--no-reasoning` 即可关闭推理强度选项：
 
 ```bash
-dst \
+dsc \
   --provider my-gateway \
   -m custom-chat \
   --base-url https://api.example.com/v1 \
@@ -219,8 +221,8 @@ dst \
 
 启用 `--env-credentials`（或 `DSH_CLI_ENV_CREDENTIALS=true`）后：
 
-1. `dst` 在本次运行的临时目录（权限 `0700`）生成一份空的 `ephemeral-credentials.yaml`（权限 `0600`，内容为 `version: 1\nrefs: {}\n`）。
+1. `dsc` 在本次运行的临时目录（权限 `0700`）生成一份空的 `ephemeral-credentials.yaml`（权限 `0600`，内容为 `version: 1\nrefs: {}\n`）。
 2. 通过 `--patch` 将 DSH `credentials` 服务的读取路径指向该临时文件，从而彻底忽略 `$DSH_HOME/.credentials.yaml`。
 3. 所有 API Key 与 MCP 凭据引用均严格从当前进程环境变量读取，且临时目录中不落地任何明文密钥。
 
-注意：只要使用了自定义 `pi-ai` 路由（`--base-url` / `--api-key-env` / `--api`），`dst` 会**自动启用**凭据隔离，无需重复传入 `--env-credentials`；对于原生内置路由，显式传入 `--env-credentials` 即可开启同样保护。
+注意：只要使用了自定义 `pi-ai` 路由（`--base-url` / `--api-key-env` / `--api`），`dsc` 会**自动启用**凭据隔离，无需重复传入 `--env-credentials`；对于原生内置路由，显式传入 `--env-credentials` 即可开启同样保护。

@@ -19,7 +19,7 @@
 
 ---
 
-如果你习惯常驻终端写代码，又想直接用上 DeepSeek Harness 的原生能力，`dsh-cli`（命令 `dst`）就是为这个场景准备的。它把 `dsh` 隔离在独立后台进程组中运行，前台以克制、低噪音、适配浅色与深色终端的界面承接长对话与工程协作——不改写全局 `~/.dsh` 配置，退出时连同项目级 MCP 子进程一并回收干净。
+如果你习惯常驻终端写代码，又想直接用上 DeepSeek Harness 的原生能力，`dsh-cli`（命令 `dsc`）就是为这个场景准备的。它把 `dsh` 隔离在独立后台进程组中运行，前台以克制、低噪音、适配浅色与深色终端的界面承接长对话与工程协作——不改写全局 `~/.dsh` 配置，退出时连同项目级 MCP 子进程一并回收干净。
 
 <p align="center">
   <img src="./images/dsh-cli-launcher.png" alt="dsh-cli 启动界面预览" width="820" />
@@ -44,14 +44,14 @@
 
 ### 方式一：一键安装（推荐）
 
-自动完成环境校验、仓库克隆至 `~/.local/share/dsh-cli`、依赖构建、软链至 `~/.local/bin/dst`，并在缺少 `dsh` 时询问是否安装推荐版本：
+自动完成环境校验、仓库克隆至 `~/.local/share/dsh-cli`、依赖构建、软链至 `~/.local/bin/dsc`，并在缺少 `dsh` 时询问是否安装推荐版本：
 
 ```bash
 # 安装或更新
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
 
 # 日常更新（自动拉取最新 install.sh 并 fast-forward 升级）
-dst update
+dsc update
 
 # 仅卸载 dsh-cli（保留 dsh 本体与 ~/.dsh 配置）
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
@@ -81,7 +81,7 @@ pnpm build
 
 > 如未安装 `pnpm`，可使用 `npm install --no-package-lock && npm run build`。
 
-**3. 将 `dst` 命令注册到 `PATH`（二选一）**
+**3. 将 `dsc` 命令注册到 `PATH`（二选一）**
 
 ```bash
 # 方式 A：通过 pnpm 全局链接
@@ -89,21 +89,24 @@ pnpm link --global
 
 # 方式 B：手动软链到已在 PATH 中的目录
 mkdir -p ~/.local/bin
-ln -sf "$(pwd)/bin/dst.js" ~/.local/bin/dst
+ln -sf "$(pwd)/bin/dsc.js" ~/.local/bin/dsc
 ```
 
 ### 验证与首次启动
 
 ```bash
-dst --version
-dst --help
+dsc --version
+dsc --help
 
-# 可选：先登录 DeepSeek 账号或配置自定义服务商（直接运行 dst 也会自动引导）
-dst login
-dst setting provider
+# 可选：启用 Shell Tab 补全（一键安装会自动写入当前 Shell 补全文件）
+dsc completion zsh > ~/.zsh/completions/_dsc
+
+# 可选：先登录 DeepSeek 账号或配置自定义服务商（直接运行 dsc 也会自动引导）
+dsc login
+dsc setting provider
 
 # 在任意项目目录启动
-dst
+dsc
 ```
 
 ---
@@ -112,7 +115,7 @@ dst
 
 更详细的配置与参考文档位于 [`documents/`](./documents/)：
 
-- [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dst login` / `dst logout` / `dst setting` / `dst update`、默认 Provider 裁决顺序、`$DSH_HOME/config/dsh-cli/settings.json` 与凭据隔离
+- [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`、默认 Provider 裁决顺序、`$DSH_HOME/config/dsh-cli/settings.json` 与凭据隔离
 - [项目与共享 MCP 配置](./documents/mcp.md) — DSH 原生 > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` 合并发现、零明文凭据编译与进程组回收边界
 - [终端交互参考](./documents/interactive.md) — 内置命令、Quote Mode 与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
 

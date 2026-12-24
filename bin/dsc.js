@@ -10,6 +10,6 @@ try {
   process.exit(process.exitCode ?? 0)
 } catch (err) {
   const message = err instanceof Error ? err.message : String(err)
-  process.stderr.write(`dst error: ${message}\n`)
+  process.stderr.write(`dsc error: ${message}\n`)
   process.exit(1)
 }

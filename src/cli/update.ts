@@ -1,5 +1,5 @@
 /**
- * Online self-update command (`dst update`) backed by the latest upstream install.sh.
+ * Online self-update command (`dsc update`) backed by the latest upstream install.sh.
  *
  * Downloads the installer script to a private temporary directory before executing it
  * with inherited stdio, preserving interactive TTY prompts and guarding against
@@ -22,9 +22,9 @@ export function resolveInstallScriptUrl(
   env: NodeJS.ProcessEnv = process.env,
 ): string {
   if (options.scriptUrl) return options.scriptUrl
-  const envUrl = env.DST_INSTALL_SCRIPT_URL?.trim()
+  const envUrl = env.DSC_INSTALL_SCRIPT_URL?.trim() || env.DST_INSTALL_SCRIPT_URL?.trim()
   if (envUrl) return envUrl
-  const ref = options.ref ?? env.DST_REF?.trim() ?? 'main'
+  const ref = options.ref ?? (env.DSC_REF?.trim() || env.DST_REF?.trim()) ?? 'main'
   return `${DEFAULT_INSTALL_REPO_RAW_BASE}/${encodeURIComponent(ref)}/install.sh`
 }
 
@@ -34,7 +34,7 @@ export function resolveManagedInstallDir(
   homedir: string = os.homedir(),
 ): string {
   if (options.dir) return path.resolve(options.dir)
-  const envDir = env.DST_INSTALL_DIR?.trim()
+  const envDir = env.DSC_INSTALL_DIR?.trim() || env.DST_INSTALL_DIR?.trim()
   if (envDir) return path.resolve(envDir)
   const xdgDataHome = env.XDG_DATA_HOME?.trim() || path.join(homedir, '.local', 'share')
   return path.resolve(xdgDataHome, 'dsh-cli')
@@ -91,7 +91,7 @@ export async function runUpdateCommand(
     deps.currentPackageRoot ??
     path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..')
   const managedDir = resolveManagedInstallDir(options, env, home)
-  const hasExplicitDir = Boolean(options.dir || env.DST_INSTALL_DIR?.trim())
+  const hasExplicitDir = Boolean(options.dir || env.DSC_INSTALL_DIR?.trim() || env.DST_INSTALL_DIR?.trim())
 
   if (!options.force && !hasExplicitDir) {
     const realCurrent = safeRealpath(currentRoot)
@@ -99,17 +99,17 @@ export async function runUpdateCommand(
     if (realCurrent !== realManaged) {
       if (locale === 'zh') {
         writeErr(
-          `检测到当前 dst 运行在自定义/开发目录：\n  ${realCurrent}\n` +
+          `检测到当前 dsc 运行在自定义/开发目录：\n  ${realCurrent}\n` +
             `而非默认托管安装目录：\n  ${realManaged}\n\n` +
             `请直接在该仓库目录中执行 git pull && pnpm install && pnpm build，\n` +
-            `或运行 "dst update --force" 更新托管安装目录。\n`,
+            `或运行 "dsc update --force" 更新托管安装目录。\n`,
         )
       } else {
         writeErr(
-          `Current dst is running from a custom/development checkout:\n  ${realCurrent}\n` +
+          `Current dsc is running from a custom/development checkout:\n  ${realCurrent}\n` +
             `instead of the managed install directory:\n  ${realManaged}\n\n` +
             `Update this checkout directly with "git pull && pnpm install && pnpm build",\n` +
-            `or run "dst update --force" to update the managed installation.\n`,
+            `or run "dsc update --force" to update the managed installation.\n`,
         )
       }
       return 1
@@ -157,7 +157,7 @@ export async function runUpdateCommand(
     return 1
   }
 
-  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-update-'))
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsc-update-'))
   const tmpScript = path.join(tmpDir, 'install.sh')
   try {
     fs.writeFileSync(tmpScript, scriptBody, { mode: 0o700 })
@@ -167,7 +167,7 @@ export async function runUpdateCommand(
       env,
     })
     if (result.error) {
-      writeErr(`dst update failed to launch bash: ${result.error.message}\n`)
+      writeErr(`dsc update failed to launch bash: ${result.error.message}\n`)
       return 1
     }
     return result.status ?? 1

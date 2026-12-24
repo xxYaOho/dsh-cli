@@ -47,7 +47,7 @@ export interface CompiledProjectMcp {
   sourceFile: string | null
   /** All existing MCP config files in precedence order (highest first). */
   sources: CompiledMcpSourceInfo[]
-  /** Candidate file probe table for diagnostics (dst setting path). */
+  /** Candidate file probe table for diagnostics (dsc setting path). */
   candidates: McpCandidateFile[]
   /** Final winning source per server name. */
   serverSources: Record<string, { layer: McpConfigLayer; filePath: string }>

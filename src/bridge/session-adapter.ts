@@ -424,7 +424,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         throw new ProtocolError('NO_MODEL_SELECTED', 'No model was selected by the caller or default profile')
       }
       if (params.initialMode === 'cordis') {
-        throw new ProtocolError('INVALID_MODE', 'Mode "cordis" is disabled in dst')
+        throw new ProtocolError('INVALID_MODE', 'Mode "cordis" is disabled in dsc')
       }
       const presets = getOptionalService<DshAgentPresets>(ctx, 'agentPresets')
       let resolvedPresetId: string | undefined

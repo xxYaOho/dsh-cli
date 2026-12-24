@@ -19,7 +19,7 @@
 
 ---
 
-If you live in your terminal and want direct access to DeepSeek Harness with a calm, low-noise interface, `dsh-cli` (`dst`) is built for that workflow. It runs `dsh` in an isolated background POSIX process group while presenting a light/dark-adaptive terminal UI in front—leaving global `~/.dsh` untouched and cleanly reaping project MCP subprocesses on exit.
+If you live in your terminal and want direct access to DeepSeek Harness with a calm, low-noise interface, `dsh-cli` (`dsc`) is built for that workflow. It runs `dsh` in an isolated background POSIX process group while presenting a light/dark-adaptive terminal UI in front—leaving global `~/.dsh` untouched and cleanly reaping project MCP subprocesses on exit.
 
 <p align="center">
   <img src="./images/dsh-cli-launcher.png" alt="dsh-cli launcher preview" width="820" />
@@ -44,14 +44,14 @@ When a response is long and you want to comment on multiple excerpts without cop
 
 ### Option 1: One-Line Installer (Recommended)
 
-Checks prerequisites, clones to `~/.local/share/dsh-cli`, builds, symlinks `~/.local/bin/dst`, and offers to install the recommended `dsh` version if missing:
+Checks prerequisites, clones to `~/.local/share/dsh-cli`, builds, symlinks `~/.local/bin/dsc`, and offers to install the recommended `dsh` version if missing:
 
 ```bash
 # Install or update
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
 
 # Update anytime via online install.sh (fast-forward)
-dst update
+dsc update
 
 # Uninstall dsh-cli only (keeps dsh binary and ~/.dsh untouched)
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
@@ -81,7 +81,7 @@ pnpm build
 
 > Without `pnpm`, run `npm install --no-package-lock && npm run build`.
 
-**3. Expose `dst` on your `PATH` (choose one)**
+**3. Expose `dsc` on your `PATH` (choose one)**
 
 ```bash
 # Option A: global link via pnpm
@@ -89,21 +89,24 @@ pnpm link --global
 
 # Option B: symlink into a directory already on PATH
 mkdir -p ~/.local/bin
-ln -sf "$(pwd)/bin/dst.js" ~/.local/bin/dst
+ln -sf "$(pwd)/bin/dsc.js" ~/.local/bin/dsc
 ```
 
 ### Verify & First Launch
 
 ```bash
-dst --version
-dst --help
+dsc --version
+dsc --help
 
-# Optional: sign in or add a custom provider (running `dst` directly also launches onboarding)
-dst login
-dst setting provider
+# Optional: enable Shell Tab completion (the one-line installer sets this up automatically)
+dsc completion zsh > ~/.zsh/completions/_dsc
+
+# Optional: sign in or add a custom provider (running `dsc` directly also launches onboarding)
+dsc login
+dsc setting provider
 
 # Launch in any project directory
-dst
+dsc
 ```
 
 ---
@@ -112,7 +115,7 @@ dst
 
 Detailed guides and references live in [`documents/`](./documents/) (in Chinese):
 
-- [CLI Reference, Settings & Providers](./documents/cli-reference.md) — `dst login` / `dst logout` / `dst setting` / `dst update`, deterministic provider fallback, `$DSH_HOME/config/dsh-cli/settings.json`, and credential isolation
+- [CLI Reference, Settings & Providers](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`, deterministic provider fallback, `$DSH_HOME/config/dsh-cli/settings.json`, and credential isolation
 - [Project & Shared MCP](./documents/mcp.md) — DSH native > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` merged discovery, zero-plaintext credential templates, and process-group cleanup
 - [Interactive Reference](./documents/interactive.md) — slash commands, Quote Mode & Sidebar, `/mode`, `/plan`, inline skills/files, and header logo customization
 

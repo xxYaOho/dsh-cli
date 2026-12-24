@@ -1002,7 +1002,7 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
       { mode: 0o600 },
     )
 
-    // Launch `dst setting provider`, store PERSISTED_GW_KEY via real Bridge credentials.set RPC, verify both MCPs coexist
+    // Launch `dsc setting provider`, store PERSISTED_GW_KEY via real Bridge credentials.set RPC, verify both MCPs coexist
     const termSetting = new E2eMemoryTerminal(100, 30)
     const runSetting = await runCli(['setting', 'provider', '--cwd', settingRepo, '--dsh-bin', DSH_BIN], {
       cwd: outsideCwd,
@@ -1050,7 +1050,7 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
       ].join('\n'),
     )
 
-    // Start normal `dst` with no CLI overrides: persisted provider + stored DSH credential + ~/.agents/skills work end-to-end
+    // Start normal `dsc` with no CLI overrides: persisted provider + stored DSH credential + ~/.agents/skills work end-to-end
     const termPersisted = new E2eMemoryTerminal(100, 30)
     const runPersisted = await runCli(['--cwd', settingRepo, '--dsh-bin', DSH_BIN], {
       cwd: outsideCwd,

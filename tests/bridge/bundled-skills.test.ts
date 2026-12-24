@@ -17,9 +17,9 @@ test('parseBundledSkillMarkdown parses frontmatter name, description, whenToUse 
   const parsed = parseBundledSkillMarkdown(
     [
       '---',
-      'name: dst-manual',
+      'name: dsc-manual',
       'description: "Short routing summary"',
-      'whenToUse: Trigger on dst config',
+      'whenToUse: Trigger on dsc config',
       '---',
       '',
       '# Title',
@@ -27,13 +27,13 @@ test('parseBundledSkillMarkdown parses frontmatter name, description, whenToUse 
     ].join('\n'),
     'fallback',
   )
-  assert.equal(parsed.name, 'dst-manual')
+  assert.equal(parsed.name, 'dsc-manual')
   assert.equal(parsed.description, 'Short routing summary')
-  assert.equal(parsed.whenToUse, 'Trigger on dst config')
+  assert.equal(parsed.whenToUse, 'Trigger on dsc config')
   assert.equal(parsed.content, '# Title\nBody text.')
 })
 
-test('registerBundledSkills exposes dst-manual with bundled rank 600 and resolved reference doc paths', async () => {
+test('registerBundledSkills exposes dsc-manual with bundled rank 600 and resolved reference doc paths', async () => {
   let registered: DshSkillProvider | null = null
   let disposed = false
 
@@ -66,7 +66,7 @@ test('registerBundledSkills exposes dst-manual with bundled rank 600 and resolve
   assert.equal(listed.candidates.length, 1)
 
   const candidate = listed.candidates[0]!
-  assert.equal(candidate.name, 'dst-manual')
+  assert.equal(candidate.name, 'dsc-manual')
   assert.equal(candidate.source, 'bundled')
   assert.equal(candidate.rank, 600)
   assert.equal(candidate.invocation.modelInvocable, true)

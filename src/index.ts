@@ -1,6 +1,6 @@
 /**
  * Top-level entrypoint wiring CLI args, multi-layer MCP compilation,
- * standalone `dst login`/`logout` auth commands, `dst setting` inline TUI,
+ * standalone `dsc login`/`logout` auth commands, `dsc setting` inline TUI,
  * DSH POSIX process-group supervisor, deterministic provider fallback,
  * first-run onboarding, and @earendil-works/pi-tui inline chat app.
  *
@@ -20,6 +20,11 @@ import {
   saveUserPrefs,
 } from './cli/args.js'
 import { runUpdateCommand } from './cli/update.js'
+import {
+  detectCompletionShell,
+  formatCompletionHelpText,
+  generateCompletionScript,
+} from './cli/completion.js'
 import { compileProjectMcp } from './cli/mcp-compiler.js'
 import { DSH_CLI_PROFILE_NAME } from './cli/profile-bootstrap.js'
 import {
@@ -64,7 +69,7 @@ export interface RunCliOptions {
   attachProcessHandlers?: boolean
   keepLogsOnExit?: boolean
   presetFiles?: string[]
-  /** Browser opener override (used by `dst login`, `dst setting`, and onboarding). */
+  /** Browser opener override (used by `dsc login`, `dsc setting`, and onboarding). */
   openUrl?: (url: string) => Promise<boolean>
   /** Explicit TTY decision for first-run onboarding (default: options.terminal present or real stdio TTY). */
   isTty?: boolean
@@ -270,14 +275,14 @@ function formatAuthFailureReason(state: AccountStateResult): string {
   const phase = state.attempt?.phase
   switch (phase) {
     case 'cancelled':
-      return '本次授权已取消，可重新执行 dst login 重试。'
+      return '本次授权已取消，可重新执行 dsc login 重试。'
     case 'expired':
-      return '授权链接已过期或登录超时，可重新执行 dst login 重试。'
+      return '授权链接已过期或登录超时，可重新执行 dsc login 重试。'
     case 'failed':
-      return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dst login 重试。`
+      return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dsc login 重试。`
     default:
       return state.status === 'signed-out'
-        ? '未获取到有效登录凭据，请重新执行 dst login 重试。'
+        ? '未获取到有效登录凭据，请重新执行 dsc login 重试。'
         : `登录未处于成功状态（${phase ?? '无进行中授权'}）。`
   }
 }
@@ -358,7 +363,7 @@ async function runAuthMode(
     if (initialState.status === 'credential-stored') {
       const contact = initialState.profile?.contact || initialState.profile?.name || ''
       writeOut(
-        `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dst logout 可退出登录。\n`,
+        `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dsc logout 可退出登录。\n`,
       )
       return await finishEarly(0, true)
     }
@@ -396,7 +401,7 @@ async function runAuthMode(
     activeFlow?.dispose()
     activeFlow = null
     const msg = err instanceof Error ? err.message : String(err)
-    writeErr(`dst ${command} 失败：${msg}\n`)
+    writeErr(`dsc ${command} 失败：${msg}\n`)
     return await finishEarly(1, true)
   }
 }
@@ -434,7 +439,7 @@ async function runSettingMode(
     mcpCandidates: compiledMcp.candidates,
   })
 
-  // `dst setting path` inspects local filesystem paths instantly without spawning DSH.
+  // `dsc setting path` inspects local filesystem paths instantly without spawning DSH.
   const needsBackend = section !== 'path'
   let backend: RunningBackend | undefined
   if (needsBackend) {
@@ -588,13 +593,31 @@ export async function runCli(
   const locale = detectTerminalLocale(parseEnv)
 
   if (config.showHelp) {
-    const helpText = config.updateCommand ? formatUpdateHelpText(locale) : formatHelpText(locale)
+    const helpText = config.completionCommand
+      ? formatCompletionHelpText(readCliVersion(), locale)
+      : config.updateCommand
+        ? formatUpdateHelpText(locale)
+        : formatHelpText(locale)
     writeOut(`${helpText}\n`)
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
   if (config.showVersion) {
     writeOut(`${readCliVersion()}\n`)
+    return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
+  }
+
+  if (config.completionCommand) {
+    const shell = config.completionCommand.shell ?? detectCompletionShell(parseEnv)
+    if (!shell) {
+      writeErr(
+        locale === 'zh'
+          ? '无法从 $SHELL 自动识别终端类型，请显式指定：dsc completion zsh | bash | fish\n'
+          : 'Could not detect shell from $SHELL; specify explicitly: dsc completion zsh | bash | fish\n',
+      )
+      return { exitCode: 1, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
+    }
+    writeOut(generateCompletionScript(shell))
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
@@ -775,8 +798,8 @@ export async function runCli(
         writeOut(
           [
             '当前尚未配置可用的模型服务，请先完成初始化：',
-            '  1. 登录 DeepSeek 账号：dst login',
-            '  2. 或添加自定义模型服务商：dst setting provider',
+            '  1. 登录 DeepSeek 账号：dsc login',
+            '  2. 或添加自定义模型服务商：dsc setting provider',
             '',
           ].join('\n'),
         )

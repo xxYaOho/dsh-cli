@@ -363,7 +363,7 @@ async function closeAllTracked(
   })
 }
 
-test('M5 OAuth E2E: dst login writes credential via webServer callback, cross-process credential-stored, dst logout revokes and cleans processes', { timeout: 120_000 }, async (t) => {
+test('M5 OAuth E2E: dsc login writes credential via webServer callback, cross-process credential-stored, dsc logout revokes and cleans processes', { timeout: 120_000 }, async (t) => {
   const platform = await startMockPlatform()
   const iso = makeIsolatedEnv(platform.origin, 'oauth-cli')
   const disposers: Array<() => Promise<void>> = [
@@ -374,7 +374,7 @@ test('M5 OAuth E2E: dst login writes credential via webServer callback, cross-pr
   ]
   await closeAllTracked(t, disposers)
 
-  // 1. dst login with injected openUrl -> real loopback OAuth callback
+  // 1. dsc login with injected openUrl -> real loopback OAuth callback
   const openedUrls: string[] = []
   const callbackStatuses: number[] = []
   const out1: string[] = []
@@ -451,7 +451,7 @@ test('M5 OAuth E2E: dst login writes credential via webServer callback, cross-pr
   await backend2.shutdown()
   assert.equal(isProcessGroupAlive(pgid2), false, 'backend2 process group reaped')
 
-  // 3. dst login while already signed in exits 0 without opening browser.
+  // 3. dsc login while already signed in exits 0 without opening browser.
   let secondOpenCount = 0
   const outAlready: string[] = []
   const loginAlready = await runCli(['login', '--cwd', iso.workDir], {
@@ -468,7 +468,7 @@ test('M5 OAuth E2E: dst login writes credential via webServer callback, cross-pr
   assert.equal(secondOpenCount, 0)
   assert.ok(outAlready.join('').includes('已登录'))
 
-  // 4. dst logout immediately removes local account grant, triggers platform /logout, and exits cleanly.
+  // 4. dsc logout immediately removes local account grant, triggers platform /logout, and exits cleanly.
   const outLogout: string[] = []
   const logoutResult = await runCli(['logout', '--cwd', iso.workDir], {
     cwd: iso.workDir,
@@ -490,7 +490,7 @@ test('M5 OAuth E2E: dst login writes credential via webServer callback, cross-pr
   assert.equal(fs.existsSync(backend2.runDir), false, 'shutdown removed backend2 private runDir')
 })
 
-test('M5 MAJOR-R2-1 E2E: cancelSignIn stale terminal does not break retry; dst login exchange failure exits non-zero', { timeout: 120_000 }, async (t) => {
+test('M5 MAJOR-R2-1 E2E: cancelSignIn stale terminal does not break retry; dsc login exchange failure exits non-zero', { timeout: 120_000 }, async (t) => {
   const platform = await startMockPlatform()
   const iso = makeIsolatedEnv(platform.origin, 'oauth-retry')
   const disposers: Array<() => Promise<void>> = [
@@ -564,7 +564,7 @@ test('M5 MAJOR-R2-1 E2E: cancelSignIn stale terminal does not break retry; dst l
   await backend.shutdown()
   assert.equal(isProcessGroupAlive(pgid), false, 'cancel/retry backend -pgid reaped')
 
-  // dst login failure path in a fresh signed-out home: auth_exchange returns non-zero biz_code.
+  // dsc login failure path in a fresh signed-out home: auth_exchange returns non-zero biz_code.
   platform.failExchangePrefixes.push('fail_code_')
   const failHome = path.join(iso.root, 'fail-home')
   fs.cpSync(iso.dshHome, failHome, { recursive: true })
@@ -621,8 +621,8 @@ test('M5 first-run & fallback E2E: non-TTY guidance exit 1, TTY onboarding login
   assert.equal(nonTtyRun.exitCode, 1)
   assert.equal(nonTtyRun.earlyExit, true)
   assert.equal(nonTtyTerm.started, false, 'non-TTY guidance must never start terminal raw mode')
-  assert.ok(nonTtyOut.join('').includes('dst login'))
-  assert.ok(nonTtyOut.join('').includes('dst setting provider'))
+  assert.ok(nonTtyOut.join('').includes('dsc login'))
+  assert.ok(nonTtyOut.join('').includes('dsc setting provider'))
   assert.equal(nonTtyRun.backend, undefined, 'non-TTY guidance cleans up its backend before returning')
   await platform.close()
 

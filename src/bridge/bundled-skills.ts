@@ -1,7 +1,7 @@
 /**
- * Bundled skill provider for dsh-cli (`dst-manual`).
+ * Bundled skill provider for dsh-cli (`dsc-manual`).
  *
- * Reads `skills/dst-manual/SKILL.md` from the installed dsh-cli package root,
+ * Reads `skills/dsc-manual/SKILL.md` from the installed dsh-cli package root,
  * registers it into DSH's global skill registry at BUNDLED_SKILL_RANK (600) so
  * project/user skills always win on name collisions, and appends resolved
  * absolute paths to `documents/*.md` so the agent can read detailed references
@@ -20,7 +20,7 @@ import type {
 
 const BUNDLED_PROVIDER_NAME = 'dsh-cli-bundled'
 const BUNDLED_SKILL_RANK = 600
-const BUNDLED_SKILL_NAMES = ['dst-manual'] as const
+const BUNDLED_SKILL_NAMES = ['dsc-manual'] as const
 
 const REFERENCE_DOCS = [
   { file: 'cli-reference.md', label: 'CLI 参数、settings.json、优先级、Provider 与凭据隔离完整参考' },

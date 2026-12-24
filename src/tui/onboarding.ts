@@ -172,7 +172,7 @@ export class DshOnboardingApp {
       },
     ]
     this.view.showMenu({
-      title: `dst 首次启动引导${this.options.version ? ` (v${this.options.version})` : ''}`,
+      title: `dsc 首次启动引导${this.options.version ? ` (v${this.options.version})` : ''}`,
       subtitle: '当前尚未配置可用模型服务，请选择一种方式完成初始化（也可 Esc 稍后配置）',
       items,
       maxVisible: 6,
@@ -202,7 +202,7 @@ export class DshOnboardingApp {
       lines.push(semantic.muted(`授权链接有效期至：${new Date(attempt.expiresAt).toLocaleTimeString()}`))
     }
     this.view.showStatic({
-      title: 'dst 首次引导 · 登录 DeepSeek 账号',
+      title: 'dsc 首次引导 · 登录 DeepSeek 账号',
       subtitle: '正在等待 OAuth 授权结果，进度将实时刷新',
       lines: lines.map((l) => truncateToWidth(l, Math.max(40, this.tui.terminal.columns || 80), '…')),
       footerHint: 'Esc / q / Ctrl+C 取消当前尝试并退出',
@@ -261,7 +261,7 @@ export class DshOnboardingApp {
     ]
     this.view.setNotice('error', reason)
     this.view.showMenu({
-      title: 'dst 首次引导 · DeepSeek 账号登录未完成',
+      title: 'dsc 首次引导 · DeepSeek 账号登录未完成',
       subtitle: reason,
       items,
       footerHint: '↑↓ 选择 · Enter 确认 · Esc 返回首页 · Ctrl+C 退出',
@@ -278,7 +278,7 @@ export class DshOnboardingApp {
     this.current = { kind: 'custom-wizard' }
     const wizard = new CustomProviderWizard({
       engine: this.options.engine,
-      titlePrefix: 'dst 首次引导',
+      titlePrefix: 'dsc 首次引导',
       view: this.view,
       render: () => {
         if (!this.disposed && !this.finished) this.tui.requestRender()

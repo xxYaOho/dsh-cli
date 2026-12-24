@@ -466,7 +466,7 @@ test('DshSettingApp: DeepSeek login opens injected URL, refreshes provider catal
     mt.emitInput('\r')
     await wait(20)
     mt.emitInput('\r')
-    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('dst setting · Defaults · Model'), 2000, 'default model view')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('dsc setting · Defaults · Model'), 2000, 'default model view')
 
     const modelViewPlain = stripTerminalSequences(mt.peekWrites())
     assert.ok(modelViewPlain.includes('deepseek-flash'), modelViewPlain)
@@ -663,12 +663,12 @@ test('runCli(["setting", "path"]) opens inline path inspector instantly without 
       attachProcessHandlers: false,
     })
     assert.equal(res.earlyExit, false)
-    assert.equal(res.backend, undefined, 'dst setting path should not spawn dsh backend')
+    assert.equal(res.backend, undefined, 'dsc setting path should not spawn dsh backend')
     assert.ok(res.settingApp)
 
     await wait(25)
     const plain = stripTerminalSequences(mt.peekWrites())
-    assert.ok(plain.includes('dst setting · Paths'), plain)
+    assert.ok(plain.includes('dsc setting · Paths'), plain)
     assert.ok(plain.includes('settings.json'), plain)
     assert.ok(plain.includes('.agents/mcp_config.json'), plain)
 

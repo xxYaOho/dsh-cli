@@ -819,7 +819,7 @@ test('DSH 0.3.0-rc.2 Bridge smoke covers all 12 verification groups', async (t) 
       assert.ok(result.permissions.some((entry) => entry.name === 'auto'))
       assert.ok(result.skills.some((entry) => entry.name === 'smoke-one'))
       assert.ok(result.skills.some((entry) => entry.name === 'smoke-two'))
-      assert.ok(result.skills.some((entry) => entry.name === 'dst-manual'))
+      assert.ok(result.skills.some((entry) => entry.name === 'dsc-manual'))
       assert.deepEqual(result.capabilities, {
         autoReview: true,
         worktree: true,

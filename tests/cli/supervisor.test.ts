@@ -441,7 +441,7 @@ test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (exclud
 
     const oldRes = probeDshVersion(mkBin('dsh-old', '0.2.0'))
     assert.match(oldRes.warning ?? '', /older than supported range/)
-    assert.match(oldRes.warning ?? '', /dst update --upgrade-dsh/)
+    assert.match(oldRes.warning ?? '', /dsc update --upgrade-dsh/)
 
     const newRes = probeDshVersion(mkBin('dsh-new', '0.4.0-alpha.1'))
     assert.match(newRes.warning ?? '', /newer than tested range/)
@@ -451,7 +451,7 @@ test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (exclud
       (err: unknown) =>
         err instanceof SupervisorError &&
         err.code === 'DSH_NOT_FOUND' &&
-        /dst itself is intact/.test(err.message),
+        /dsc itself is intact/.test(err.message),
     )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

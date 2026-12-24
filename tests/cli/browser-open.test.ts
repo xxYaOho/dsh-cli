@@ -3,7 +3,7 @@ import test from 'node:test'
 import { openUrlInBrowser } from '../../dist/cli/browser-open.js'
 
 test('openUrlInBrowser builds shell-free per-platform commands preserving & query params', async () => {
-  const oauthUrl = 'https://account.deepseek.com/oauth/authorize?client_id=dst&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&state=a%2Bb'
+  const oauthUrl = 'https://account.deepseek.com/oauth/authorize?client_id=dsc&redirect_uri=http%3A%2F%2F127.0.0.1%3A8080%2Fcb&state=a%2Bb'
   const calls: Array<{ file: string; args: string[] }> = []
   const fakeExec = (file: string, args: string[], cb: (err: unknown) => void): void => {
     calls.push({ file, args })

@@ -713,6 +713,12 @@ export interface UpdateCommandOptions {
   force?: boolean
 }
 
+export type CompletionShell = 'zsh' | 'bash' | 'fish'
+
+export interface CompletionCommandOptions {
+  shell?: CompletionShell
+}
+
 export interface LaunchConfig {
   resolvedCwd: string
   dshBin: string
@@ -739,6 +745,7 @@ export interface LaunchConfig {
   authCommand?: 'login' | 'logout'
   enableWebServer?: boolean
   updateCommand?: UpdateCommandOptions
+  completionCommand?: CompletionCommandOptions
   showHelp: boolean
   showVersion: boolean
 }

@@ -157,7 +157,7 @@ export function probeDshVersion(dshBin: string): { version: string; warning?: st
         version,
         warning:
           `Detected dsh "${version}", older than supported range (>=${DSH_COMPAT_MIN} <${DSH_COMPAT_MAX_EXCLUSIVE}); ` +
-          `proceeding best-effort. Run "dst update --upgrade-dsh" or "npm install -g @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if issues occur.`,
+          `proceeding best-effort. Run "dsc update --upgrade-dsh" or "npm install -g @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if issues occur.`,
       }
     }
     if (status === 'too-new') {
@@ -165,7 +165,7 @@ export function probeDshVersion(dshBin: string): { version: string; warning?: st
         version,
         warning:
           `Detected dsh "${version}", newer than tested range (>=${DSH_COMPAT_MIN} <${DSH_COMPAT_MAX_EXCLUSIVE}); ` +
-          `proceeding best-effort. Run "dst update" or switch to "@deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if incompatibilities occur.`,
+          `proceeding best-effort. Run "dsc update" or switch to "@deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if incompatibilities occur.`,
       }
     }
     if (status === 'unknown') {
@@ -179,7 +179,7 @@ export function probeDshVersion(dshBin: string): { version: string; warning?: st
     throw new SupervisorError(
       'DSH_NOT_FOUND',
       `Failed to execute backend "${dshBin} --version": ${(err as Error).message}\n` +
-        `Hint: dst itself is intact; verify "${dshBin} --version" or install @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}.`,
+        `Hint: dsc itself is intact; verify "${dshBin} --version" or install @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}.`,
       { cause: err },
     )
   }
@@ -242,7 +242,7 @@ const TRANSIENT_SOCKET_ERRNO = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN'])
 
 function formatBackendDiagnosticHint(logPath: string): string {
   return (
-    `\nHint: dst itself is intact; the backend "dsh" process failed to start. ` +
+    `\nHint: dsc itself is intact; the backend "dsh" process failed to start. ` +
     `Verify "dsh --version", inspect ${logPath}, or reinstall @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}.`
   )
 }

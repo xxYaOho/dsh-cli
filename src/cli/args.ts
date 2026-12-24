@@ -1,5 +1,5 @@
 /**
- * CLI argument parser, subcommand dispatcher (`dst setting [section]`, `dst login`, `dst logout`),
+ * CLI argument parser, subcommand dispatcher (`dsc setting [section]`, `dsc login`, `dsc logout`, `dsc completion`),
  * 5-level priority resolver, and ephemeral preference guard.
  *
  * Priority:
@@ -74,14 +74,15 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
   const version = readCliVersion()
   if (locale === 'zh') {
     return [
-      `dst v${version} — 面向 DeepSeek Harness 的极简 Inline 终端客户端`,
+      `dsc v${version} — 面向 DeepSeek Harness 的极简终端客户端`,
       '',
       '用法:',
-      '  dst [options]                   启动交互会话',
-      '  dst login                       登录 DeepSeek 账号（自动拉起浏览器授权）',
-      '  dst logout                      退出 DeepSeek 账号登录',
-      '  dst setting [section] [options] 打开独立 Inline TUI 设置面板',
-      '  dst update [options]            拉取在线最新 install.sh 并更新 dsh-cli',
+      '  dsc [options]                   启动交互会话',
+      '  dsc login                       登录 DeepSeek 账号（自动拉起浏览器授权）',
+      '  dsc logout                      退出 DeepSeek 账号登录',
+      '  dsc setting [section] [options] 打开独立 Inline TUI 设置面板',
+      '  dsc update [options]            拉取在线最新 install.sh 并更新 dsh-cli',
+      '  dsc completion [zsh|bash|fish]  生成 Shell Tab 补全脚本',
       '',
       '设置分区:',
       '  provider                        管理模型提供商与 DSH 凭据 (~/.dsh/.credentials.yaml)',
@@ -115,14 +116,15 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     ].join('\n')
   }
   return [
-    `dst v${version} — Minimalist inline CLI for DeepSeek Harness`,
+    `dsc v${version} — Minimalist CLI for DeepSeek Harness`,
     '',
     'Usage:',
-    '  dst [options]                   Start interactive session',
-    '  dst login                       Sign in to DeepSeek account (opens browser)',
-    '  dst logout                      Sign out of DeepSeek account',
-    '  dst setting [section] [options] Open inline TUI settings manager',
-    '  dst update [options]            Fetch latest online install.sh and update dsh-cli',
+    '  dsc [options]                   Start interactive session',
+    '  dsc login                       Sign in to DeepSeek account (opens browser)',
+    '  dsc logout                      Sign out of DeepSeek account',
+    '  dsc setting [section] [options] Open inline TUI settings manager',
+    '  dsc update [options]            Fetch latest online install.sh and update dsh-cli',
+    '  dsc completion [zsh|bash|fish]  Generate shell Tab completion script',
     '',
     'Setting Sections:',
     '  provider                        Manage providers & DSH credentials (~/.dsh/.credentials.yaml)',
@@ -160,10 +162,10 @@ export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()):
   const version = readCliVersion()
   if (locale === 'zh') {
     return [
-      `dst update (v${version}) — 拉取在线最新 install.sh 并更新 dsh-cli`,
+      `dsc update (v${version}) — 拉取在线最新 install.sh 并更新 dsh-cli`,
       '',
       '用法:',
-      '  dst update [options]',
+      '  dsc update [options]',
       '',
       '选项:',
       '  -y, --yes                       非交互模式，自动确认安装缺失的 dsh',
@@ -171,7 +173,7 @@ export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()):
       '  --skip-dsh                      跳过 dsh 检查与版本校验',
       '  --ref <branch|tag>              指定更新的 Git 分支或标签（默认: main）',
       '  --dir <path>                    指定安装目录',
-      '  --bin-dir <dir>                 指定 dst 软链目录',
+      '  --bin-dir <dir>                 指定 dsc 软链目录',
       '  --repo <url>                    覆盖 Git 仓库地址',
       '  --script-url <url>              覆盖在线 install.sh 下载地址',
       '  --force                         允许从非托管开发目录触发托管目录更新',
@@ -179,10 +181,10 @@ export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()):
     ].join('\n')
   }
   return [
-    `dst update (v${version}) — Fetch latest online install.sh and update dsh-cli`,
+    `dsc update (v${version}) — Fetch latest online install.sh and update dsh-cli`,
     '',
     'Usage:',
-    '  dst update [options]',
+    '  dsc update [options]',
     '',
     'Options:',
     '  -y, --yes                       Non-interactive mode; auto-confirm installing missing dsh',
@@ -190,7 +192,7 @@ export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()):
     '  --skip-dsh                      Skip dsh presence and version checks',
     '  --ref <branch|tag>              Git branch or tag to update to (default: main)',
     '  --dir <path>                    Override install directory',
-    '  --bin-dir <dir>                 Override dst symlink directory',
+    '  --bin-dir <dir>                 Override dsc symlink directory',
     '  --repo <url>                    Override Git repository URL',
     '  --script-url <url>              Override online install.sh URL',
     '  --force                         Allow updating managed directory from a custom checkout',
@@ -302,6 +304,52 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
 
   let startIdx = 0
   const firstArg = argv[0]
+  if (firstArg === 'completion') {
+    let completionHelp = false
+    let shell: 'zsh' | 'bash' | 'fish' | undefined
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i]!
+      if (arg === '-h' || arg === '--help') {
+        completionHelp = true
+      } else if (!arg.startsWith('-') && shell === undefined) {
+        const norm = arg.trim().toLowerCase()
+        if (norm !== 'zsh' && norm !== 'bash' && norm !== 'fish') {
+          throw new CliArgError(
+            'INVALID_ARG',
+            `Unsupported completion shell "${arg}"; expected one of: zsh, bash, fish`,
+          )
+        }
+        shell = norm
+      } else {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for completion: ${arg}`)
+      }
+    }
+    const resolvedCwd = path.resolve(baseCwd, '.')
+    const dshHome = resolveDshHome(env, home)
+    const agentsHome = resolveAgentsHome(env, home)
+    const { configDir } = resolveCliConfigDir(dshHome, env, home)
+    const settingsPath = path.join(configDir, 'settings.json')
+    const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+    return {
+      resolvedCwd,
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      providers: {},
+      providerSources: {},
+      continueLatest: false,
+      completionCommand: { ...(shell !== undefined ? { shell } : {}) },
+      showHelp: completionHelp,
+      showVersion: false,
+    }
+  }
   if (firstArg === 'update') {
     const updateOpts: UpdateCommandOptions = {}
     let updateHelp = false
@@ -435,7 +483,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       if (next === undefined || next.startsWith('-')) {
         throw new CliArgError(
           'MISSING_SESSION_ID',
-          'Option -r/--resume requires <sessionId> (use -c to continue latest session, or /resume inside dst)',
+          'Option -r/--resume requires <sessionId> (use -c to continue latest session, or /resume inside dsc)',
         )
       }
       resumeSessionId = next
