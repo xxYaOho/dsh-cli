@@ -4,7 +4,6 @@ import {
   CURSOR_MARKER,
   Editor,
   fuzzyFilter,
-  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
   type AutocompleteItem,
@@ -15,8 +14,9 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import type { QuoteCaptureSource } from './clipboard.js'
 import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
-import { paint } from './theme.js'
+import { BRAND_PRIMARY_HEX, paint, paintTruecolor } from './theme.js'
 
 // Type-only guard: SkillCatalogEntry lives in protocol/types, not pi-tui.
 export interface SkillSuggestionSource {
@@ -286,16 +286,28 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
 
 export type DshEditorOptions = EditorOptions
 
-export interface QuoteBadgeSummary {
-  selected: number
-  total: number
+export interface QuoteEditorMode {
+  quoteText: string
+  source: QuoteCaptureSource
+  nextId: number
+  reusedLastClipboard?: boolean
+}
+
+// 使用 DSH CLI 品牌主色调 (#3377ff) + 终端默认背景 + 反色，浅色/深色终端一致清晰
+const QUOTE_PRIMARY_HEX = BRAND_PRIMARY_HEX
+
+function padVisibleRight(str: string, width: number): string {
+  if (width <= 0) return ''
+  const clipped = visibleWidth(str) > width ? truncateToWidth(str, width, '') : str
+  const pad = Math.max(0, width - visibleWidth(clipped))
+  return clipped + ' '.repeat(pad)
 }
 
 export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
   private maxTotalRows: number
-  private quoteSummary: QuoteBadgeSummary | null = null
+  private quoteMode: QuoteEditorMode | null = null
   onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
@@ -305,24 +317,16 @@ export class DshEditor extends Editor {
     this.maxTotalRows = 13
   }
 
-  setQuoteSummary(summary: QuoteBadgeSummary | null): void {
-    this.quoteSummary = summary
+  setQuoteMode(mode: QuoteEditorMode | null): void {
+    this.quoteMode = mode
   }
 
-  protected override renderTopBorder(width: number, hiddenLineCount: number): string {
-    const summary = this.quoteSummary
-    if (!summary || summary.total <= 0) return super.renderTopBorder(width, hiddenLineCount)
-    const badgeText =
-      summary.selected === summary.total
-        ? ` Quote +${summary.total} `
-        : ` Quote ${summary.selected}/${summary.total} `
-    const badgeW = visibleWidth(badgeText)
-    if (width < badgeW + 2) return super.renderTopBorder(width, hiddenLineCount)
-    const leftLen = width - badgeW - 2
-    const basePlain = stripTerminalSequences(super.renderTopBorder(width, hiddenLineCount))
-    const left = truncateToWidth(basePlain, leftLen, '')
-    const badge = paint(badgeText, { color: '#38bdf8', bg: '#1e293b', bold: true, mode: 'truecolor' })
-    return `${this.borderColor(left)}${badge}${this.borderColor('──')}`
+  getQuoteMode(): QuoteEditorMode | null {
+    return this.quoteMode
+  }
+
+  isQuoteMode(): boolean {
+    return this.quoteMode !== null
   }
 
   private get internals(): EditorInternals {
@@ -371,10 +375,97 @@ export class DshEditor extends Editor {
     return inferItemKind(selected) === 'cmd' ? 'submit' : 'applied'
   }
 
+  private renderQuoteBox(width: number): string[] {
+    const mode = this.quoteMode!
+    const w = Math.max(4, Math.floor(width))
+    const border = (s: string) => paintTruecolor(s, { color: QUOTE_PRIMARY_HEX })
+    const innerW = Math.max(1, w - 2)
+    const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
+
+    const sourceTag =
+      mode.source === 'clipboard'
+        ? ' · 剪贴板'
+        : mode.source === 'snippet'
+          ? ' · 段落'
+          : mode.source === 'empty'
+            ? ' · 待复制'
+            : ''
+    const titleRaw = ` Quote #${mode.nextId}${sourceTag} `
+    const titleFitted = truncateToWidth(titleRaw, Math.max(1, innerW - 2), '…')
+    const titleStyled = paintTruecolor(titleFitted, {
+      color: QUOTE_PRIMARY_HEX,
+      bold: true,
+      inverse: true,
+    })
+    const topRightDashes = Math.max(0, innerW - 1 - visibleWidth(titleFitted))
+    const topLine = `${border('╭─')}${titleStyled}${border(`${'─'.repeat(topRightDashes)}╮`)}`
+
+    const footerRaw =
+      w >= 48
+        ? ' Enter 存入列表 · Shift+Enter 换行 · Esc 退出 '
+        : w >= 30
+          ? ' Enter 存 · Esc 退 '
+          : ''
+    const footerFitted = footerRaw ? truncateToWidth(footerRaw, Math.max(0, innerW - 2), '') : ''
+    const footerW = visibleWidth(footerFitted)
+    const bottomLeftDashes = Math.max(0, innerW - footerW - (footerW > 0 ? 1 : 0))
+    const bottomLine =
+      footerW > 0
+        ? `${border(`╰${'─'.repeat(bottomLeftDashes)}`)}${paint(footerFitted, { color: 8 })}${border('─╯')}`
+        : `${border(`╰${'─'.repeat(innerW)}╯`)}`
+
+    if (bodyLimit <= 1) return [truncateToWidth(topLine, w, '')]
+    if (bodyLimit === 2) return [truncateToWidth(topLine, w, ''), truncateToWidth(bottomLine, w, '')]
+
+    const all = [...super.render(innerW)]
+    const autoCount = this.isShowingAutocomplete()
+      ? Math.max(0, Math.min(this.internals.renderedAutocompleteHeight, all.length))
+      : 0
+    const rawBody = autoCount > 0 ? all.slice(0, all.length - autoCount) : all
+    const editorInner = rawBody.length >= 2 ? rawBody.slice(1, -1) : rawBody
+
+    const previewLines: string[] = []
+    const previewBudget = Math.max(1, innerW - 4)
+    if (mode.quoteText.trim().length > 0) {
+      const compact = mode.quoteText.replace(/\s+/g, ' ').trim()
+      const bar = paintTruecolor('▌', { color: QUOTE_PRIMARY_HEX })
+      const previewText = paint(truncateToWidth(compact, previewBudget, '…'), { color: 8 })
+      previewLines.push(` ${bar} ${previewText}`)
+    } else {
+      const hint = mode.reusedLastClipboard
+        ? '剪贴板未变化 · ⌘C 复制新内容后按 Ctrl+L，或 Ctrl+P 选段落'
+        : '⌘C 复制选中文本后按 Ctrl+L，或 Ctrl+P 拾取上轮段落'
+      const bar = paintTruecolor('▌', { color: QUOTE_PRIMARY_HEX })
+      previewLines.push(` ${bar} ${paint(truncateToWidth(hint, previewBudget, '…'), { color: 3 })}`)
+    }
+
+    const innerBudget = Math.max(1, bodyLimit - 2)
+    const showPreview = innerBudget >= 2 ? previewLines : []
+    const editorBudget = Math.max(1, innerBudget - showPreview.length)
+
+    let chosenEditor = editorInner
+    if (editorInner.length > editorBudget) {
+      let cursorIdx = editorInner.findIndex((l) => l.includes(CURSOR_MARKER))
+      if (cursorIdx === -1) cursorIdx = editorInner.length - 1
+      const maxStart = Math.max(0, editorInner.length - editorBudget)
+      const start = Math.max(0, Math.min(maxStart, cursorIdx - Math.floor(editorBudget / 2)))
+      chosenEditor = editorInner.slice(start, start + editorBudget)
+    }
+
+    const wrappedRows = [...showPreview, ...chosenEditor].map(
+      (line) => `${border('│')}${padVisibleRight(line, innerW)}${border('│')}`,
+    )
+
+    return [topLine, ...wrappedRows, bottomLine]
+      .slice(0, this.maxTotalRows)
+      .map((l) => truncateToWidth(l, w, ''))
+  }
+
   override render(width: number): string[] {
     this.onBeforeRender?.()
     const w = Math.max(1, Math.floor(width))
     if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
+    if (this.quoteMode !== null) return this.renderQuoteBox(w)
 
     const all = [...super.render(width)]
     const autoCount = this.isShowingAutocomplete()

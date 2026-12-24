@@ -25,6 +25,8 @@
 
 ### Changed
 
+- 引用评论（Quote）交互重构与通用 Sidebar 升级：`Ctrl+L`（及 Kitty `Cmd+L`）改为在主屏底部复用输入框进入品牌主色完整包裹框的 Quote Mode（自动读取剪贴板并支持 `Ctrl+P`/`Ctrl+N` 拾取历史段落，评论后 `Enter` 仅存入 Quote 列表而不进入对话，空输入或 `Esc` 退出并恢复主屏草稿，内置 350ms 防连击冷却且主屏空输入不再误发 Quotes）；移除输入框顶边冗余 `Quote +N` 徽标，统一由底栏展示 `view quote (N) ⇧→`；新增带顶部 Tab Bar（`Quotes` / `Process`）的通用 Sidebar（`Shift+→` 打开、`Shift+←`/`Esc` 关闭），支持最小宽度保护、小视图整屏覆盖（`< 100` 列）及底部动作栏焦点确认发送（`[send select]` / `[send all]`），同时补充编辑 `Esc` 取消还原与删除单步 `u` 撤销；无论从主屏还是 Sidebar 发送，若输入框同时存在草稿文本，统一以 `---` 分割线拼在 Quotes 之后一并发送并清空输入框。
+- TUI 浅色/深色终端色彩适配：提取品牌主色调 `BRAND_PRIMARY_HEX`（`#3377ff`），移除主屏用户消息硬编码深色底条（`#232a34`）以及 Quote Mode、Sidebar 的硬编码深色背景块，统一使用终端默认背景、主色调前景与反色高亮，确保浅色与深色终端视觉一致。
 - 历史协议保真：`HistoryTurn` 新增 `steps` 顺序记录思考、工具与正文，`HistoryToolEntry` 新增 `argumentsJson` 与 `finished`，区分挂起/中断与失败态。
 - 配置与 MCP 发现体系统一对齐「DSH 规范 > `.agents/` 通用目录 > 自建配置」优先级；MCP 注入从覆写 `mcp-manager.config.servers` 升级为逐台 `insert` `@deepseek-ai/dsh-mcp-manager/server` 独立行，完整保留用户全局 MCP。
 - TUI `/` 与 `@` 补全移除 `[cmd]`、`[skill]`、`[file]` 标签前缀，改为结构化内部类型判定，并在 skill 描述前增加 `skill: ` 前缀。

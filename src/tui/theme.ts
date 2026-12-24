@@ -51,7 +51,11 @@ export function paintTruecolor(text: string, options: Omit<SemanticStyleOptions,
   return paint(text, { ...options, mode: 'truecolor' })
 }
 
+export const BRAND_PRIMARY_HEX = '#3377ff'
+
 export const semantic = {
+  primary: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX }),
+  primaryBold: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX, bold: true }),
   accent: (s: string) => paint(s, { color: 6 }),
   accentBold: (s: string) => paint(s, { color: 6, bold: true }),
   info: (s: string) => paint(s, { color: 4 }),
@@ -61,16 +65,13 @@ export const semantic = {
   muted: (s: string) => paint(s, { color: 8 }),
   bold: (s: string) => paint(s, { bold: true }),
   cyanHex: (s: string) => paint(s, { color: '#58a6ff' }),
-  userPrefix: (s: string) => paint(s, { color: 4, bold: true }),
+  userPrefix: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX, bold: true }),
   processMuted: (s: string) => paint(s, { color: 8 }),
 }
 
-export const USER_MESSAGE_BG_HEX = '#232a34'
-
 export function paintUserBand(line: string, width: number): string {
   const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
-  const padded = line + ' '.repeat(Math.max(0, w - visibleWidth(line)))
-  return paintTruecolor(padded, { bg: USER_MESSAGE_BG_HEX })
+  return visibleWidth(line) > w ? line : line
 }
 
 export const markdownTheme: MarkdownTheme = {
