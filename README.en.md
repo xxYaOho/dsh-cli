@@ -85,7 +85,7 @@ pnpm build
 
 ```bash
 # Option A: global link via pnpm
-pnpm link --global
+pnpm link --global .
 
 # Option B: symlink into a directory already on PATH
 mkdir -p ~/.local/bin

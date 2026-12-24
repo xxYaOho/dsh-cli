@@ -85,7 +85,7 @@ pnpm build
 
 ```bash
 # 方式 A：通过 pnpm 全局链接
-pnpm link --global
+pnpm link --global .
 
 # 方式 B：手动软链到已在 PATH 中的目录
 mkdir -p ~/.local/bin
