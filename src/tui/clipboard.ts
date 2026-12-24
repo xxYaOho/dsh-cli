@@ -7,15 +7,14 @@ export interface QuoteCaptureResult {
   quoteText: string
   source: QuoteCaptureSource
   reusedLastClipboard: boolean
+  truncated?: boolean
 }
 
 const CLIPBOARD_TIMEOUT_MS = 250
-const MAX_CAPTURE_CHARS = 8_000
+export const MAX_QUOTE_CAPTURE_CHARS = 8_000
 
-function normalizeCapturedText(raw: string): string {
-  const cleaned = raw.replace(/\r\n?/g, '\n').trim()
-  if (cleaned.length === 0) return ''
-  return cleaned.length > MAX_CAPTURE_CHARS ? cleaned.slice(0, MAX_CAPTURE_CHARS).trimEnd() : cleaned
+function cleanCapturedText(raw: string): string {
+  return raw.replace(/\r\n?/g, '\n').trim()
 }
 
 function tryExecClipboard(cmd: string, args: readonly string[]): string | null {
@@ -34,7 +33,7 @@ function tryExecClipboard(cmd: string, args: readonly string[]): string | null {
 
 export function readSystemClipboard(): string {
   if (process.platform === 'darwin') {
-    return normalizeCapturedText(tryExecClipboard('pbpaste', []) ?? '')
+    return cleanCapturedText(tryExecClipboard('pbpaste', []) ?? '')
   }
   if (process.platform === 'linux') {
     const candidates: readonly (readonly [string, readonly string[]])[] = [
@@ -44,7 +43,7 @@ export function readSystemClipboard(): string {
     ]
     for (const [cmd, args] of candidates) {
       const res = tryExecClipboard(cmd, args)
-      if (res !== null) return normalizeCapturedText(res)
+      if (res !== null) return cleanCapturedText(res)
     }
   }
   return ''
@@ -112,18 +111,24 @@ export function classifyQuoteCapture(
   history: readonly QuoteHistoryMessage[],
   lastQuotedClipboard: string | null,
 ): QuoteCaptureResult {
-  const normalized = normalizeCapturedText(rawClipboard)
-  if (!normalized) {
+  const cleaned = cleanCapturedText(rawClipboard)
+  if (!cleaned) {
     return { quoteText: '', source: 'empty', reusedLastClipboard: false }
   }
-  if (lastQuotedClipboard !== null && normalized === lastQuotedClipboard) {
+  const chars = Array.from(cleaned)
+  const truncated = chars.length > MAX_QUOTE_CAPTURE_CHARS
+  const quoteText = truncated
+    ? chars.slice(0, MAX_QUOTE_CAPTURE_CHARS).join('').trimEnd()
+    : cleaned
+  if (lastQuotedClipboard !== null && quoteText === lastQuotedClipboard) {
     return { quoteText: '', source: 'empty', reusedLastClipboard: true }
   }
-  const inSession = matchesSessionHistory(normalized, history)
+  const inSession = matchesSessionHistory(cleaned, history)
   return {
-    quoteText: normalized,
+    quoteText,
     source: inSession ? 'session' : 'clipboard',
     reusedLastClipboard: false,
+    ...(truncated ? { truncated: true } : {}),
   }
 }
 

@@ -999,3 +999,16 @@ test('DshTuiApp: main-screen selection Ctrl+L beats clipboard, clears selection,
     await osc52H.app.dispose()
   }
 })
+
+test('DshTuiApp: clipboard quote truncation is surfaced in status bar hint (T6)', async () => {
+  const longClip = 'q'.repeat(8050)
+  const h = await createAppHarness({ readClipboard: () => longClip })
+  try {
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteModeActive, true)
+    const statusPlain = h.app.statusBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(statusPlain.includes('截断') && statusPlain.includes('8000'), `expected truncation hint, got:\n${statusPlain}`)
+  } finally {
+    await h.app.dispose()
+  }
+})

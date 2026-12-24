@@ -30,8 +30,10 @@ import { DshAltScreenTui } from './alt-screen-tui.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
 import {
+  MAX_QUOTE_CAPTURE_CHARS,
   classifyQuoteCapture,
   extractHistorySnippets,
+  type QuoteCaptureResult,
   readSystemClipboard,
   writeSystemClipboard,
 } from './clipboard.js'
@@ -795,7 +797,7 @@ export class DshTuiApp {
     this.editor.closeAutocomplete()
 
     const selectedText = this.tui.readActiveSelectionText()?.trim() ?? ''
-    let capture: { quoteText: string; source: 'session' | 'clipboard' | 'snippet' | 'empty'; reusedLastClipboard: boolean }
+    let capture: QuoteCaptureResult
     if (selectedText) {
       capture = { quoteText: selectedText, source: 'session', reusedLastClipboard: false }
       this.tui.resetTextSelection()
@@ -817,9 +819,11 @@ export class DshTuiApp {
       reusedLastClipboard: capture.reusedLastClipboard,
     })
     this.statusBar.setHint(
-      capture.quoteText
-        ? 'Quote 模式 · Enter 存入列表 · Esc 退出'
-        : '请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落',
+      capture.truncated
+        ? `剪贴板引用已截断至 ${MAX_QUOTE_CAPTURE_CHARS} 字 · Enter 存入列表 · Esc 退出`
+        : capture.quoteText
+          ? 'Quote 模式 · Enter 存入列表 · Esc 退出'
+          : '请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落',
     )
     this.tui.setFocus(this.editor)
     this.scheduleRender()

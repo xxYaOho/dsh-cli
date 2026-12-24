@@ -1167,6 +1167,8 @@ export class ApprovalCard implements Component, Focusable {
   }
 }
 
+const CUSTOM_INPUT_MAX_CHARS = 500
+
 export class QuestionCard implements Component, Focusable {
   focused = false
   private qIndex = 0
@@ -1176,6 +1178,7 @@ export class QuestionCard implements Component, Focusable {
   private readonly customTexts = new Map<string, string>()
   private editingCustom = false
   private customBuffer = ''
+  private customTruncated = false
   private settled = false
 
   constructor(
@@ -1232,6 +1235,7 @@ export class QuestionCard implements Component, Focusable {
       const next = this.questions[this.qIndex]
       this.editingCustom = next ? (next.options?.length ?? 0) === 0 : false
       this.customBuffer = ''
+      this.customTruncated = false
       return
     }
     this.settled = true
@@ -1299,19 +1303,26 @@ export class QuestionCard implements Component, Focusable {
           this.selectedSet(q.id).add(trimmed)
         }
         this.editingCustom = false
+        this.customTruncated = false
         this.advanceOrSubmit()
         return
       }
       if (matchesKey(data, 'backspace')) {
         this.customBuffer = [...this.customBuffer].slice(0, -1).join('')
+        this.customTruncated = false
         return
       }
       if (matchesKey(data, 'escape')) {
         this.editingCustom = false
+        this.customTruncated = false
         return
       }
       const printable = decodePrintableKey(data) ?? plainPrintableText(data)
-      if (printable) this.customBuffer = (this.customBuffer + printable).slice(0, 500)
+      if (printable) {
+        const nextChars = Array.from(this.customBuffer + printable)
+        this.customTruncated = nextChars.length > CUSTOM_INPUT_MAX_CHARS
+        this.customBuffer = nextChars.slice(0, CUSTOM_INPUT_MAX_CHARS).join('')
+      }
       return
     }
 
@@ -1343,6 +1354,7 @@ export class QuestionCard implements Component, Focusable {
       if (cur?.isCustom) {
         this.editingCustom = true
         this.customBuffer = this.customTexts.get(q.id) ?? ''
+        this.customTruncated = false
       } else if (cur) {
         const set = this.selectedSet(q.id)
         if (q.multiSelect) {
@@ -1360,6 +1372,7 @@ export class QuestionCard implements Component, Focusable {
       if (cur?.isCustom) {
         this.editingCustom = true
         this.customBuffer = this.customTexts.get(q.id) ?? ''
+        this.customTruncated = false
         return
       }
       if (cur) {
@@ -1385,7 +1398,7 @@ export class QuestionCard implements Component, Focusable {
     const header = paint(
       `${headerTag}问题 ${this.qIndex + 1}/${this.questions.length}${multiTag}`,
       { color: 6, bold: true },
-    )
+    ) + (this.editingCustom && this.customTruncated ? semantic.warning(` · [已达 ${CUSTOM_INPUT_MAX_CHARS} 字上限]`) : '')
     const opts = this.optionList(q)
     const selected = this.selectedSet(q.id)
     const footer = semantic.muted('↑↓/数字 选择 · 空格 多选 · Enter 确认 · Esc 取消')
