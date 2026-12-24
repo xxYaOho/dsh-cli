@@ -1,24 +1,28 @@
 # Changelog
 
-本文件记录 `dsh-cli`（`dst`）的重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
+本文件记录 `dsh-cli`（`dsc`）的重要变更，格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。
 
 ## [Unreleased]
 
+- 暂无未发布变更。
+
+## v0.1.2 (2026-12-24)
+
 ### 新增功能
 
-- 新增 `dsc completion` 命令，支持生成 `zsh`、`bash` 与 `fish` 的 Tab 菜单补全脚本。
+- 新增 `dsc completion` 命令，支持生成三类 Shell 补全脚本。
 - 新增 `dsc about` 与 `/about` 关于页，展示昼夜自适应海浪动画与版本信息。
 - 新增 `--dsh-home` 参数，启动时可指定 DSH 数据根目录。
 
 ### 体验优化
 
-- 修改命令行入口与内置手册技能名称为 `dsc` 与 `dsc-manual`，并由安装脚本自动配置补全。
+- 命令行入口与内置手册技能改名为 `dsc` 与 `dsc-manual`，安装时自动配置补全。
 - 自定义模型路由未指定输出上限时不再固定为 8192 Token。
 - 自定义模型路由未指定上下文窗口时改用后端模型或默认配置解析。
 - 输出达到长度上限被截断时主屏明确提示原因与处理方式。
 - 适配 DSH 0.4.0-alpha.1，兼容范围与推荐版本统一更新。
 - 切换全局 dsh 版本前自动备份工作区和定时任务存储。
-- 安装脚本与文档中的 DSH 版本统一由包元数据生成。
+- 安装脚本与文档统一展示当前推荐的 DSH 版本。
 - 优化手动压缩后状态栏上下文数值的刷新时机。
 
 ### 问题修复
