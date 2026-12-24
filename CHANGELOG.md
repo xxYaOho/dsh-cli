@@ -34,6 +34,7 @@
 
 ### Fixed
 
+- 修复主屏内容超过一屏后底栏（输入区与状态栏）在 autocomplete 开关、多行输入清空、卡片关闭或工具活动行收起时悬空/漂移的问题：`ViewportSpacer` 改为高水位贴底并随 `/clear` 重置；同时移除状态栏权限徽标前的双三角箭头前缀（`U+25B6` 重复两次），为右侧增加对称安全边距避免行尾 pending-wrap 隐患。
 - 修复支持 Kitty Keyboard Protocol Flag 2 的终端（如 Ghostty/Rex）中按键松手事件（Key Release）未被主屏与副屏输入监听过滤，导致按 `Ctrl+T` 秒关详单、按 `Space` 秒折叠及单次 `Ctrl+C` 误触发退出的问题。
 - 修复 DSH `auto-review` 与 `sandbox` 审批请求携带多语言对象 `displayReason` 导致 `ApprovalCard` 渲染抛出未捕获异常，以及 `onFatal` 与 `bin/dst.js` 退出竞态吞掉错误栈导致静默自动退出的问题。
 - 修复启用 `@deepseek-ai/dsh-sdk-preset` 后因 Host 顶层 `skill-filesystem` 被禁用、Bridge 仅在 `runtime.init` 无 `scope` 查询 `ctx.skills.list()` 导致无法加载 `~/.agents/skills` 及项目级技能目录的问题；改为在 `session.create` / `session.resume` / `worktree.action` 携带当前 `scope: agent` 与 `cwd` 拉取并同步刷新 TUI 技能补全目录。

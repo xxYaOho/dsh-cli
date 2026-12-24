@@ -14,6 +14,7 @@ import {
   computeMutableBandBudget,
   FileDiffComponent,
   TranscriptContainer,
+  ViewportSpacer,
   WAITING_HOLD_MS,
   WindowedToolBox,
   type MutableBandBudget,
@@ -204,7 +205,17 @@ test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar 
   const idleRow1 = stripTerminalSequences(idleLines[0] ?? '')
   const idleRow2 = stripTerminalSequences(idleLines[1] ?? '')
   assert.ok(idleRow1.startsWith('  mock-pro · medium · main mock-repo'), idleRow1)
-  assert.ok(idleRow1.includes('▶▶ auto'), idleRow1)
+  assert.ok(!idleRow1.includes('▶▶'), `permission badge must not have double arrow: ${idleRow1}`)
+  assert.ok(/(^|\s)auto(\s|$)/.test(idleRow1), `auto permission label visible: ${idleRow1}`)
+  for (const perm of ['workspace-write', 'read-only', 'danger-full-access'] as const) {
+    bar.setStatus({ ...status, permission: perm })
+    const permRow1 = stripTerminalSequences(bar.render(120)[0] ?? '')
+    assert.ok(!permRow1.includes('▶▶'), `no double arrow for ${perm}: ${permRow1}`)
+    assert.ok(permRow1.includes(perm), `${perm} label present: ${permRow1}`)
+  }
+  bar.setStatus({ ...status, permission: 'auto' })
+  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').endsWith('auto  '), 'wide row 1 keeps 2-space right safety margin')
+  assert.ok(stripTerminalSequences(bar.render(120)[1] ?? '').endsWith('  '), 'wide row 2 keeps 2-space right safety margin')
   assert.ok(!idleRow1.includes('plan'), 'plan label must be hidden when planMode is off')
   assert.ok(!idleRow1.includes('standard'), 'default standard mode must not show a mode badge')
   assert.ok(!idleRow2.includes('ctrl+t 展开过程'), `blank session hides the ctrl+t hint: ${idleRow2}`)
@@ -232,7 +243,8 @@ test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar 
   const committedRow1 = committedLines[0] ?? ''
   const committedText = stripTerminalSequences(committedRow1)
   assert.ok(!committedText.includes('queued'))
-  assert.ok(committedText.includes('▶▶ auto · plan · ptc'), committedText)
+  assert.ok(!committedText.includes('▶▶'), committedText)
+  assert.ok(committedText.includes('auto · plan · ptc'), committedText)
   assert.ok(committedRow1.includes('38;2;192;132;252'), 'active plan badge uses purple truecolor highlight')
   assert.equal(committedLines.length, 2)
 
@@ -264,8 +276,10 @@ test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar 
   assert.ok(wideRow2.includes('ctrl+t 展开过程'), wideRow2)
   assert.ok(/context [▮]{4}[▯]{6}/.test(wideRow2), wideRow2)
   const narrowRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
+  assert.ok(narrowRow2.includes('ctrl+t 展开过程'), narrowRow2)
   assert.ok(narrowRow2.includes('ctx '), narrowRow2)
   assert.ok(!narrowRow2.includes('context'), narrowRow2)
+  assert.ok(/[▮]{4}[▯]{6}/.test(narrowRow2), `narrow right bar never clipped: ${narrowRow2}`)
   bar.setHint('再按一次 Ctrl+C 退出')
   const narrowHintRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
   assert.ok(narrowHintRow2.includes('ctx '), narrowHintRow2)
@@ -958,6 +972,71 @@ test('skill activity extracts its readable name for the activity bar without exp
   const plain = stripTerminalSequences(bar.render(80)[0] ?? '')
   assert.ok(plain.includes('skill · yes-wiki'), plain)
   assert.ok(!plain.includes('<skill_content'), plain)
+})
+
+test('ViewportSpacer high-water pinning: initial bottom fill, shrink refill, growth swallow, resize reset and manual reset()', () => {
+  let rows = 20
+  let top = 4
+  let bottom = 4
+  const spacer = new ViewportSpacer(
+    () => rows,
+    () => top,
+    () => bottom,
+  )
+
+  // Initial short content pads to terminal rows so bottom dock lands on last row
+  let pad = spacer.render(80).length
+  assert.equal(top + pad + bottom, 20)
+
+  // Shrink below one screen also pads to terminal rows
+  top = 6
+  bottom = 3
+  pad = spacer.render(80).length
+  assert.equal(top + pad + bottom, 20)
+
+  // Content exceeds screen: high water rises and spacer vanishes (or shrinks inside fixed total)
+  top = 40
+  bottom = 8
+  assert.equal(spacer.render(80).length, 0) // total = 48 high water
+  bottom = 3 // bottom band shrinks from 8 to 3
+  pad = spacer.render(80).length
+  assert.equal(pad, 5, 'bottom shrink refills spacer so total stays at high water 48')
+  assert.equal(top + pad + bottom, 48)
+
+  // Growth swallows spacer first instead of pushing extra blank lines into scrollback
+  top = 44
+  bottom = 3 // contentTotal = 47 < 48 -> pad = 1
+  assert.equal(spacer.render(80).length, 1)
+  top = 46
+  bottom = 3 // contentTotal = 49 > 48 -> pad = 0, high water = 49
+  assert.equal(spacer.render(80).length, 0)
+
+  // Width resize resets high water to current terminal rows
+  top = 10
+  bottom = 4
+  pad = spacer.render(100).length
+  assert.equal(pad, 20 - 14, `width resize resets high water to rows: got pad ${pad}`)
+
+  // Height resize resets high water to new rows
+  rows = 30
+  pad = spacer.render(100).length
+  assert.equal(top + pad + bottom, 30)
+  rows = 20
+  top = 8
+  bottom = 4
+  pad = spacer.render(100).length
+  assert.equal(top + pad + bottom, 20)
+
+  // reset() clears high water for /clear session reset
+  top = 30
+  bottom = 4
+  assert.equal(spacer.render(100).length, 0) // high water -> 34
+  spacer.reset()
+  top = 3
+  bottom = 4
+  pad = spacer.render(100).length
+  assert.equal(pad, 20 - 7, `manual reset() restores viewport-only padding: got ${pad}`)
+  assert.deepEqual([...spacer.render(100)], Array<string>(13).fill(''))
 })
 
 function extractTruecolorCodes(line: string): string[] {

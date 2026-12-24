@@ -1270,6 +1270,7 @@ export class DshTuiApp {
 
       if (clearScreen) {
         this.tui.clear()
+        this.spacer.reset()
         const freshBanner = new BannerHeader({
           version: this.options.version,
           status: this.currentStatus,

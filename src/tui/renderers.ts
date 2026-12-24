@@ -714,6 +714,10 @@ export function textBlock(text: string): Component {
 }
 
 export class ViewportSpacer implements Component {
+  private lastWidth = -1
+  private lastRows = -1
+  private highWaterTotalRows = 0
+
   constructor(
     private readonly getTerminalRows: () => number,
     private readonly getTopRows: (width: number) => number,
@@ -722,12 +726,27 @@ export class ViewportSpacer implements Component {
 
   invalidate(): void {}
 
+  reset(): void {
+    this.lastWidth = -1
+    this.lastRows = -1
+    this.highWaterTotalRows = 0
+  }
+
   render(width: number): readonly string[] {
+    const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
     const rows = Math.max(0, Math.floor(this.getTerminalRows()))
+    if (w !== this.lastWidth || rows !== this.lastRows) {
+      this.lastWidth = w
+      this.lastRows = rows
+      this.highWaterTotalRows = rows
+    }
     if (rows <= 0) return []
-    const top = this.getTopRows(width)
-    const bottom = this.getBottomRows(width)
-    const pad = Math.max(0, rows - top - bottom)
+    const top = Math.max(0, Math.floor(this.getTopRows(w)))
+    const bottom = Math.max(0, Math.floor(this.getBottomRows(w)))
+    const contentTotal = top + bottom
+    const targetTotal = Math.max(rows, this.highWaterTotalRows, contentTotal)
+    this.highWaterTotalRows = targetTotal
+    const pad = Math.max(0, targetTotal - contentTotal)
     return pad > 0 ? Array<string>(pad).fill('') : []
   }
 }

@@ -55,15 +55,15 @@ export function renderContextProgressBar(status: StatusSnapshot): string {
 function formatPermissionBadge(permission: string): string {
   switch (permission) {
     case 'auto':
-      return paintTruecolor('▶▶ auto', { color: AUTO_AMBER_HEX, bold: true })
+      return paintTruecolor('auto', { color: AUTO_AMBER_HEX, bold: true })
     case 'workspace-write':
-      return paint('▶▶ workspace-write', { color: 2, bold: true })
+      return paint('workspace-write', { color: 2, bold: true })
     case 'read-only':
-      return paint('▶▶ read-only', { color: 6, bold: true })
+      return paint('read-only', { color: 6, bold: true })
     case 'danger-full-access':
-      return paint('▶▶ danger-full-access', { color: 1, bold: true })
+      return paint('danger-full-access', { color: 1, bold: true })
     default:
-      return paint(`▶▶ ${permission}`, { color: 3, bold: true })
+      return paint(permission, { color: 3, bold: true })
   }
 }
 
@@ -85,7 +85,9 @@ function joinLeftRight(left: string, right: string, w: number): string {
   const lw = visibleWidth(left)
   const rw = visibleWidth(right)
   let out: string
-  if (lw + rw + 2 <= w) {
+  if (lw + rw + 4 <= w) {
+    out = `${left}${' '.repeat(w - lw - rw - 2)}${right}  `
+  } else if (lw + rw + 2 <= w) {
     out = left + ' '.repeat(w - lw - rw) + right
   } else if (rw + 2 <= w) {
     const leftBudget = w - rw - 1

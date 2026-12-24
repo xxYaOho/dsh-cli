@@ -1362,3 +1362,91 @@ test('Kitty key release events do not trigger accidental exit on single Ctrl+C o
     await h.close()
   }
 })
+
+test('bottom dock stays pinned to viewport last row across over-screen autocomplete, multiline input, approval card and /clear without clear2J/clear3J', async () => {
+  const cols = 100
+  const rows = 24
+  const turns = makeHistoryTurns(30)
+  const initialSession: SessionResumeResult = {
+    sessionId: 'bottom-pin-session',
+    status: baseStatus(process.cwd()),
+    history: { totalTurns: turns.length, omittedTurns: 0, turns },
+  }
+  const h = await createHarness({
+    cols,
+    rows,
+    initialSession,
+    driver: async (ctx) => {
+      await ctx.requestApproval({ toolName: 'bash', reason: '验证底栏在审批弹出与关闭后仍贴底' })
+    },
+  })
+
+  const assertPinned = async (label: string) => {
+    h.app.tui.renderNow()
+    await h.flush()
+    const renderedCount = h.app.tui.render(cols).length
+    assert.ok(renderedCount >= rows, `${label}: expected at least ${rows} rendered rows, got ${renderedCount}`)
+    const statusLines = h.app.statusBar.render(cols).map((l) => stripTerminalSequences(l).trimEnd())
+    const buf = h.xt.buffer.active
+    const vpTop = buf.viewportY
+    for (let i = 0; i < statusLines.length; i++) {
+      const screenRow = rows - statusLines.length + i
+      const screenText = (buf.getLine(vpTop + screenRow)?.translateToString(true) ?? '').trimEnd()
+      assert.equal(
+        screenText,
+        statusLines[i],
+        `${label}: statusBar row ${i} must sit exactly on viewport row ${screenRow} (rows - ${statusLines.length - i})`,
+      )
+    }
+    assertNoClear(h, label)
+    assertScreenWidths(h.app, cols, label)
+  }
+
+  try {
+    assert.ok(h.app.tui.render(cols).length > rows, 'fixture starts with transcript exceeding one screen')
+    await assertPinned('initial over-screen')
+
+    for (const ch of '/pro') {
+      h.mt.emitInput(ch)
+      await sleep(15)
+    }
+    await waitFor(() => h.app.editor.isShowingAutocomplete(), 2000, 'autocomplete opened')
+    await assertPinned('autocomplete open (high water grows)')
+
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.editor.isShowingAutocomplete(), 1000, 'autocomplete closed')
+    await sleep(30)
+    await assertPinned('autocomplete closed (high water shrink refill)')
+
+    h.app.editor.setText('多行输入第一行：检查底栏贴底\n第二行：中文与 English 混排内容\n第三行：继续撑高编辑器区域\n第四行：末尾文本内容')
+    await sleep(30)
+    await assertPinned('multiline input expanded')
+    h.app.editor.setText('')
+    await sleep(30)
+    await assertPinned('multiline input cleared (shrink refill)')
+
+    void h.app.submitPrompt('触发审批验证底栏贴底')
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000, 'approval card shown')
+    await sleep(30)
+    await assertPinned('approval card open (card band, compact status bar)')
+
+    h.mt.emitInput('1')
+    await waitFor(() => !h.app.isRunning && h.app.getActiveCardKind() === null, 3000, 'approval closed and turn finished')
+    await sleep(40)
+    await assertPinned('approval card closed and turn finished (shrink refill)')
+
+    // /clear intentionally truncates history back to a fresh banner, so pi-tui performs its own full redraw;
+    // verify spacer.reset() refills to exactly one viewport and pins the bottom dock there.
+    await h.app.submitPrompt('/clear')
+    await sleep(30)
+    h.app.tui.renderNow()
+    await h.flush()
+    assert.equal(h.app.tui.render(cols).length, rows, '/clear with small fresh banner fills exactly one viewport')
+    const statusLast = (stripTerminalSequences(h.app.statusBar.render(cols).at(-1) ?? '')).trimEnd()
+    const buf = h.xt.buffer.active
+    const bottomText = (buf.getLine(buf.viewportY + rows - 1)?.translateToString(true) ?? '').trimEnd()
+    assert.equal(bottomText, statusLast, 'after /clear status bar bottom row sits on viewport last row')
+  } finally {
+    await h.close()
+  }
+})
