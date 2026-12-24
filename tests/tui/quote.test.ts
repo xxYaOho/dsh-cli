@@ -6,6 +6,7 @@ import type { HistoryTurn, StatusSnapshot } from '../../dist/protocol/types.js'
 import { DshTuiApp } from '../../dist/tui/app.js'
 import { QuoteReviewController } from '../../dist/tui/quote-review.js'
 import { QuoteStore, assembleQuotesMarkdown, type QuoteHistoryMessage, type QuoteItem } from '../../dist/tui/quote-store.js'
+import { SidebarController } from '../../dist/tui/sidebar.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
@@ -112,6 +113,7 @@ async function createAppHarness(opts: {
   rows?: number
   driver?: MockTurnDriver
   engineOptions?: ConstructorParameters<typeof MockEngine>[0]
+  readClipboard?: () => string
 } = {}): Promise<AppHarness> {
   const cols = opts.cols ?? 120
   const rows = opts.rows ?? 30
@@ -127,6 +129,7 @@ async function createAppHarness(opts: {
     version: '0.1.0',
     terminal: mt,
     presetFiles: ['src/index.ts', 'README.md'],
+    ...(opts.readClipboard ? { readClipboard: opts.readClipboard } : { readClipboard: () => '' }),
   })
   app.start()
   await sleep(10)
@@ -217,6 +220,7 @@ test('assembleQuotesMarkdown: standard blockquote format, comments, multiline an
       '> 单行引用\n\n这里评论',
       '> 第一行\n> 第二行',
       '> 无评论引用',
+      '---',
       '补充 instructions',
     ].join('\n\n'),
   )
@@ -542,88 +546,223 @@ test('QuoteReviewController: Esc clears selection first then exits; dispose rest
   }
 })
 
-test('DshTuiApp: Quote badge hidden when empty, Quote +N / Quote sel/total when populated', async () => {
+test('DshTuiApp: status bar shows view quote hint when populated and hides when empty; top border stays clean', async () => {
   const h = await createAppHarness()
   try {
+    const statusText = () =>
+      h.app.statusBar
+        .render(100)
+        .map((l) => stripTerminalSequences(l))
+        .join('\n')
     const topBorder = () => stripTerminalSequences(h.app.editor.render(100)[0] ?? '')
+
+    assert.ok(!statusText().includes('view quote'), 'hint hidden when empty')
     assert.ok(!topBorder().includes('Quote'), 'no badge without quotes')
 
     h.app.quoteStore.add('引用一')
     h.app.quoteStore.add('引用二')
     h.app.tui.renderNow()
-    assert.ok(topBorder().includes('Quote +2'), topBorder())
-
-    h.app.quoteStore.toggle(h.app.quoteStore.items[1]!.id)
-    h.app.tui.renderNow()
-    assert.ok(topBorder().includes('Quote 1/2'), topBorder())
+    assert.ok(statusText().includes('view quote (2) ⇧→'), statusText())
+    assert.ok(!topBorder().includes('Quote'), 'no redundant top border badge')
 
     h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
     h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
     h.app.tui.renderNow()
-    assert.ok(!topBorder().includes('Quote'), 'badge disappears when store emptied')
+    assert.ok(!statusText().includes('view quote'), 'hint disappears when store emptied')
   } finally {
     await h.app.dispose()
   }
 })
 
-test('DshTuiApp: Ctrl+L / Kitty Cmd+L toggles split review and restores main screen with zero clears', async () => {
-  const h = await createAppHarness({ driver: defaultDriver })
+test('SidebarController: tabs, responsive overlay on narrow viewports, focus-gated action bar, edit cancel and undo', () => {
+  const store = new QuoteStore()
+  store.add('第一段引用原文', { comment: '旧评论' })
+  store.add('第二段引用原文', { comment: '第二条', selected: false })
+
+  const mt = new MemoryTerminal(110, 30, false)
+  const sent: QuoteItem[][] = []
+  let backs = 0
+  const sidebar = new SidebarController(mt, store, {
+    history: SAMPLE_HISTORY,
+    onBack: () => {
+      backs++
+    },
+    onSendQuotes: (items) => {
+      sent.push(items)
+    },
+  })
+
+  sidebar.open('quotes')
+  try {
+    assert.equal(sidebar.layoutMode, 'split')
+    assert.equal(sidebar.activeTab, 'quotes')
+    assert.equal(sidebar.quoteZone, 'list')
+    const plain = sidebar.getScreenLines().map((l) => stripTerminalSequences(l))
+    assert.ok(plain[0]?.includes('Quotes (2)') && plain[0]?.includes('Process'), plain[0])
+    for (const line of sidebar.getScreenLines()) {
+      assert.ok(visibleWidth(line) <= 110)
+    }
+
+    // 单键 s 绝不误发
+    sidebar.handleInput('s')
+    assert.equal(sent.length, 0, 'single key s must not send quotes')
+    assert.equal(sidebar.active, true)
+
+    // 编辑评论按 Esc 取消并还原
+    sidebar.handleInput('\r')
+    assert.equal(sidebar.editingCard, true)
+    sidebar.handleInput('新增未保存')
+    sidebar.handleInput('\x1b')
+    assert.equal(sidebar.editingCard, false)
+    assert.equal(store.items[0]?.comment, '旧评论')
+
+    // 删除 + u 单步撤销
+    sidebar.handleInput('d')
+    assert.equal(store.size, 1)
+    sidebar.handleInput('u')
+    assert.equal(store.size, 2)
+
+    // 切 Tab 到 Process 再切回 Quotes
+    sidebar.handleInput(']')
+    assert.equal(sidebar.activeTab, 'process')
+    sidebar.handleInput('[')
+    assert.equal(sidebar.activeTab, 'quotes')
+
+    // 缩小到小视图（cols=72 < 100）：自动切为全屏覆盖模式且带返回提示
+    mt.resize(72, 24)
+    assert.equal(sidebar.layoutMode, 'overlay')
+    const narrowHeader = stripTerminalSequences(sidebar.getScreenLines()[0] ?? '')
+    assert.ok(narrowHeader.includes('返回') && narrowHeader.includes('Quotes'), narrowHeader)
+    for (const line of sidebar.getScreenLines()) {
+      assert.ok(visibleWidth(line) <= 72)
+    }
+
+    // 极窄宽度保护（cols=48 < 60）
+    mt.resize(48, 18)
+    assert.equal(sidebar.layoutMode, 'overlay')
+    for (const line of sidebar.getScreenLines()) {
+      assert.ok(visibleWidth(line) <= 48)
+    }
+
+    // 方向键移到底部动作栏，选中 [send select] 后按 Enter 才确认发送
+    mt.resize(110, 30)
+    sidebar.handleInput('\x1b[B') // list idx 0 -> 1
+    sidebar.handleInput('\x1b[B') // list -> actions
+    assert.equal(sidebar.quoteZone, 'actions')
+    assert.equal(sidebar.activeAction, 'select')
+    sidebar.handleInput('\r')
+    assert.equal(sidebar.active, false)
+    assert.equal(sent.length, 1)
+    assert.equal(sent[0]?.length, 1)
+    assert.equal(store.size, 1, 'unselected quote kept')
+  } finally {
+    sidebar.dispose()
+  }
+  assert.equal(backs, 0)
+})
+
+test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, saves to list without sending, and prevents double-Enter', async () => {
+  let clip = '这是助手的回复第一行'
+  const h = await createAppHarness({
+    driver: defaultDriver,
+    readClipboard: () => clip,
+  })
   try {
     await h.app.submitPrompt('先来一轮对话')
-    await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
+    await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 2000, 'turn finished')
 
+    h.app.editor.setText('主屏草稿')
     h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteReviewOpen, true)
-    let ansi = h.allAnsi()
-    assert.ok(ansi.includes('\x1b[?1049h'))
-    assert.ok(ansi.includes('\x1b[?1000h\x1b[?1002h\x1b[?1006h'))
-    assert.ok(stripTerminalSequences(ansi).includes('主内容区'))
+    assert.equal(h.app.isQuoteModeActive, true)
+    assert.equal(h.app.isSidebarOpen, false, 'Ctrl+L stays inline without switching screen')
+    const boxLines = h.app.editor.render(80).map((l) => stripTerminalSequences(l))
+    assert.ok(boxLines[0]?.startsWith('╭─') && boxLines[0]?.includes('Quote #1'), boxLines[0])
+    assert.ok(boxLines.some((l) => l.includes('这是助手的回复第一行')), boxLines.join('\n'))
+    assert.ok(boxLines[boxLines.length - 1]?.startsWith('╰'), boxLines[boxLines.length - 1])
 
+    // 空输入按 Enter 退出 Quote Mode 且恢复主屏草稿，不存入也不发送
+    h.mt.emitInput('\r')
+    assert.equal(h.app.isQuoteModeActive, false)
+    assert.equal(h.app.quoteStore.size, 0)
+    assert.equal(h.app.editor.getText(), '主屏草稿')
+    assert.equal(h.engine.sentTurns.length, 1)
+
+    // Kitty Cmd+L 进入 Quote Mode 并写入评论，Enter 仅存入 quote list，不进入对话
+    h.mt.emitInput('\x1b[108;9u')
+    assert.equal(h.app.isQuoteModeActive, true)
+    h.app.editor.setText('补充评论')
+    h.mt.emitInput('\r')
+    assert.equal(h.app.isQuoteModeActive, false)
+    assert.equal(h.app.quoteStore.size, 1)
+    assert.equal(h.app.quoteStore.items[0]?.quoteText, '这是助手的回复第一行')
+    assert.equal(h.app.quoteStore.items[0]?.comment, '补充评论')
+    assert.equal(h.app.editor.getText(), '主屏草稿')
+    assert.equal(h.engine.sentTurns.length, 1, 'Quote Mode Enter must not send to conversation')
+
+    // 紧接着连按 Enter（防连击冷却期内）也不会误发主屏草稿或 quotes
+    h.mt.emitInput('\r')
+    await sleep(30)
+    assert.equal(h.engine.sentTurns.length, 1, 'rapid double-Enter after Quote Mode does not fire turn')
+
+    // 底栏展示 view quote (1) ⇧→
+    const statusPlain = h.app.statusBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(statusPlain.includes('view quote (1) ⇧→') || statusPlain.includes('已存入 Quote #1'), statusPlain)
+
+    // Esc 退出 Quote Mode
+    clip = '第二行内容'
+    h.mt.emitInput('\x1b[108;5u')
+    assert.equal(h.app.isQuoteModeActive, true)
     h.mt.emitInput('\x1b')
-    assert.equal(h.app.isQuoteReviewOpen, false)
-    ansi = h.allAnsi()
-    assert.ok(ansi.includes(RESTORE_SEQ))
-    assert.equal(h.mt.stopped, false, 'main terminal restarted after review')
+    assert.equal(h.app.isQuoteModeActive, false)
+
+    const ansi = h.allAnsi()
     assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'main screen never emits clear2J')
     assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'main screen never emits clear3J')
-
-    h.mt.emitInput('\x1b[108;9u')
-    assert.equal(h.app.isQuoteReviewOpen, true)
-    h.mt.emitInput('\x1b')
-    assert.equal(h.app.isQuoteReviewOpen, false)
-
-    h.mt.emitInput('\x1b[108;5u')
-    assert.equal(h.app.isQuoteReviewOpen, true)
-    h.mt.emitInput('\x1b')
-    assert.equal(h.app.isQuoteReviewOpen, false)
   } finally {
     await h.app.dispose()
   }
 })
 
-test('DshTuiApp: split selection + comment + s sends standard Markdown and clears draft', async () => {
-  const h = await createAppHarness({ driver: defaultDriver })
+test('DshTuiApp: Shift+Right opens Sidebar, Shift+Left closes it, and action bar Enter sends standard Markdown', async () => {
+  const h = await createAppHarness({
+    driver: defaultDriver,
+    readClipboard: () => '这是助手的回复第一行',
+  })
   try {
     await h.app.submitPrompt('请解释')
     await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 2500, 'first turn done')
 
     h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteReviewOpen, true)
-    h.mt.emitInput('v')
-    h.mt.emitInput('\x0c')
-    assert.equal(h.app.quoteStore.size, 1)
-    assert.equal(h.app.quoteStore.items[0]?.quoteText, '这是助手的回复第一行')
-    h.mt.emitInput('补充评论')
+    h.app.editor.setText('补充评论')
     h.mt.emitInput('\r')
-    h.mt.emitInput('s')
-    assert.equal(h.app.isQuoteReviewOpen, false)
+    assert.equal(h.app.quoteStore.size, 1)
+
+    // Shift+Right 打开 Sidebar
+    h.mt.emitInput('\x1b[1;2C')
+    assert.equal(h.app.isSidebarOpen, true)
+    assert.ok(h.allAnsi().includes('\x1b[?1049h'))
+
+    // Shift+Left 返回主屏，保留 quote
+    h.mt.emitInput('\x1b[1;2D')
+    assert.equal(h.app.isSidebarOpen, false)
+    assert.ok(h.allAnsi().includes(RESTORE_SEQ))
+    assert.equal(h.app.quoteStore.size, 1)
+
+    // 再次 Shift+Right 打开，且主屏输入框已有草稿时，确认发送会一并拼在 --- 后并清空主屏输入框
+    h.app.editor.setText('最后总结一下')
+    h.mt.emitInput('\x1b[1;2C')
+    assert.equal(h.app.isSidebarOpen, true)
+    h.mt.emitInput('\x1b[B') // list(0) -> actions
+    h.mt.emitInput('\r')
+    assert.equal(h.app.isSidebarOpen, false)
     await waitFor(() => h.engine.sentTurns.length === 2, 2500, 'quote turn submitted')
     assert.equal(
       h.engine.sentTurns[1]?.text,
-      '> 这是助手的回复第一行\n\n补充评论',
+      '> 这是助手的回复第一行\n\n补充评论\n\n---\n\n最后总结一下',
     )
     assert.equal(h.app.quoteStore.size, 0)
     assert.equal(h.app.editor.getText(), '')
+
     const ansi = h.allAnsi()
     assert.equal(countOccurrences(ansi, '\x1b[2J'), 0)
     assert.equal(countOccurrences(ansi, '\x1b[3J'), 0)
@@ -632,27 +771,26 @@ test('DshTuiApp: split selection + comment + s sends standard Markdown and clear
   }
 })
 
-test('DshTuiApp: main empty Enter sends selected quotes; typed text merges with selected quotes; unselected kept', async () => {
+test('DshTuiApp: main empty Enter never sends quotes; typed text merges with selected quotes; unselected kept', async () => {
   const h = await createAppHarness({ driver: defaultDriver })
   try {
     h.app.quoteStore.add('引用原文', { comment: '评论体' })
     h.mt.emitInput('\r')
-    await waitFor(() => h.engine.sentTurns.length === 1, 2500, 'empty-input quote submit')
-    assert.equal(h.engine.sentTurns[0]?.text, '> 引用原文\n\n评论体')
-    assert.equal(h.app.quoteStore.size, 0)
-    await waitFor(() => !h.app.isRunning, 2000, 'first turn done')
+    await sleep(60)
+    assert.equal(h.engine.sentTurns.length, 0, 'empty Enter must not auto-send quotes')
+    assert.equal(h.app.quoteStore.size, 1, 'quotes remain intact on empty Enter')
 
-    h.app.quoteStore.add('Q1', { comment: 'C1' })
     h.app.quoteStore.add('Q2', { selected: false })
     h.app.editor.setText('请补充')
     h.mt.emitInput('\r')
-    await waitFor(() => h.engine.sentTurns.length === 2, 2500, 'merged submit')
-    assert.equal(h.engine.sentTurns[1]?.text, '> Q1\n\nC1\n\n请补充')
+    await waitFor(() => h.engine.sentTurns.length === 1, 2500, 'merged submit')
+    assert.equal(h.engine.sentTurns[0]?.text, '> 引用原文\n\n评论体\n\n---\n\n请补充')
     assert.deepEqual(h.app.quoteStore.items.map((q) => q.quoteText), ['Q2'])
     assert.equal(h.app.quoteStore.items[0]?.selected, false)
-    const top = stripTerminalSequences(h.app.editor.render(100)[0] ?? '')
-    assert.ok(top.includes('Quote 0/1'), top)
-    await waitFor(() => !h.app.isRunning, 2000, 'second turn done')
+    const statusPlain = h.app.statusBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(statusPlain.includes('view quote (1) ⇧→'), statusPlain)
+    assert.ok(!stripTerminalSequences(h.app.editor.render(100)[0] ?? '').includes('Quote'))
+    await waitFor(() => !h.app.isRunning, 2000, 'turn done')
   } finally {
     await h.app.dispose()
   }
@@ -687,26 +825,26 @@ test('DshTuiApp: slash command does not consume quotes; /new /clear /mode /resum
     assert.equal(h.app.sessionId, 'resume-me')
 
     h.mt.consumeWrites()
-    h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteReviewOpen, true)
+    h.mt.emitInput('\x1b[1;2C')
+    assert.equal(h.app.isSidebarOpen, true)
     const reviewPlain = stripTerminalSequences(h.mt.writes.join(''))
-    assert.ok(reviewPlain.includes('历史回答第 1 条'), 'resumed history available to split review')
+    assert.ok(reviewPlain.includes('历史回答第 1 条'), 'resumed history available to sidebar')
     h.mt.emitInput('\x1b')
-    assert.equal(h.app.isQuoteReviewOpen, false)
+    assert.equal(h.app.isSidebarOpen, false)
   } finally {
     await h.app.dispose()
   }
 })
 
-test('DshTuiApp: dispose during active split restores mouse, alternate screen and cursor', async () => {
+test('DshTuiApp: dispose during active sidebar restores mouse, alternate screen and cursor', async () => {
   const h = await createAppHarness()
   try {
-    h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteReviewOpen, true)
+    h.mt.emitInput('\x1b[1;2C')
+    assert.equal(h.app.isSidebarOpen, true)
     await h.app.dispose()
     const ansi = h.allAnsi()
     assert.ok(ansi.includes(RESTORE_SEQ))
-    assert.equal(h.app.isQuoteReviewOpen, false)
+    assert.equal(h.app.isSidebarOpen, false)
   } finally {
     await h.app.dispose()
   }

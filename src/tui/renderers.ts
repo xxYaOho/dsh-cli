@@ -172,7 +172,7 @@ class UserMessageBlock implements Component {
       for (const seg of segments) {
         const prefix = firstRow ? semantic.userPrefix('› ') : '  '
         firstRow = false
-        out.push(paintUserBand(truncateToWidth(prefix + seg, w, ''), w))
+        out.push(paintUserBand(truncateToWidth(prefix + semantic.bold(seg), w, ''), w))
       }
     }
     if (out.length === 0) out.push(paintUserBand('', w))

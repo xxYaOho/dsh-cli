@@ -105,6 +105,7 @@ export class StatusBar implements Component {
   private spinnerIndex = 0
   private hint: string | null = null
   private hasProcessDetails = false
+  private quoteCount = 0
   private compact = false
   private maxRows: number | undefined = undefined
   private cachedKey = ''
@@ -147,6 +148,14 @@ export class StatusBar implements Component {
     }
   }
 
+  setQuoteCount(count: number): void {
+    const next = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0))
+    if (this.quoteCount !== next) {
+      this.quoteCount = next
+      this.invalidate()
+    }
+  }
+
   setCompact(compact: boolean): void {
     this.compact = compact
     this.invalidate()
@@ -182,11 +191,17 @@ export class StatusBar implements Component {
   }
 
   private renderRowTwo(w: number): string {
-    const left = this.hint
-      ? `  ${paint(this.hint, { color: 3 })}`
-      : this.hasProcessDetails
-        ? `  ${semantic.muted('ctrl+t 展开过程')}`
-        : ''
+    let left = ''
+    if (this.hint) {
+      left = `  ${paint(this.hint, { color: 3 })}`
+    } else if (this.quoteCount > 0) {
+      const quoteHint = semantic.primary(`view quote (${this.quoteCount}) ⇧→`)
+      left = this.hasProcessDetails
+        ? `  ${quoteHint}${semantic.muted(' · ctrl+t 过程')}`
+        : `  ${quoteHint}`
+    } else if (this.hasProcessDetails) {
+      left = `  ${semantic.muted('ctrl+t 展开过程')}`
+    }
     const progress = renderContextProgressBar(this.status)
     const full = `${semantic.muted('context')} ${progress}`
     const short = `${semantic.muted('ctx')} ${progress}`

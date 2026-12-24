@@ -667,7 +667,7 @@ test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock han
     const lines = userBlock.render(w)
     assertWidths(lines, w, `userBlock w=${w}`)
     assert.ok(lines.length >= 2, `expected multi-line or wrapped user lines at w=${w}`)
-    for (const l of lines) assert.ok(l.includes('\x1b[48'), `user band must carry background ANSI: ${JSON.stringify(l)}`)
+    for (const l of lines) assert.ok(!l.includes('\x1b[48'), `user block must not hardcode dark bg: ${JSON.stringify(l)}`)
   }
   const userPlain = userBlock.render(80).map(stripTerminalSequences)
   assert.ok(userPlain[0]?.startsWith('› 你好世界🚀'), userPlain[0])

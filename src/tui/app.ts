@@ -26,6 +26,11 @@ import {
 } from '../protocol/types.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
+import {
+  classifyQuoteCapture,
+  extractHistorySnippets,
+  readSystemClipboard,
+} from './clipboard.js'
 import { parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
 import {
@@ -34,8 +39,9 @@ import {
   type ProcessBlock,
   type ProcessTurnEndReason,
 } from './process-store.js'
-import { QuoteReviewController, isQuoteTriggerKey } from './quote-review.js'
+import { isQuoteTriggerKey } from './quote-review.js'
 import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './quote-store.js'
+import { isSidebarOpenKey, SidebarController, type SidebarTab } from './sidebar.js'
 import {
   computeMutableBandBudget,
   TranscriptContainer,
@@ -74,6 +80,7 @@ export interface DshTuiAppOptions {
   onRequestExit?: () => Promise<void> | void
   homeDir?: string
   presetFiles?: string[]
+  readClipboard?: () => string
 }
 
 interface FollowUpItem {
@@ -92,6 +99,7 @@ type DeferredMainOp =
   | { kind: 'card'; card: ApprovalCard | QuestionCard; hint: string }
 
 const DOUBLE_CTRL_C_MS = 1500
+const QUOTE_SUBMIT_COOLDOWN_MS = 350
 
 function formatToolSummary(tool: HistoryToolEntry): string {
   const detail = tool.finished === false
@@ -146,8 +154,15 @@ export class DshTuiApp {
   private activeOverlay: SelectOverlayController | null = null
   private readonly sessionHistory: QuoteHistoryMessage[] = []
   private activeHistoryAssistant: QuoteHistoryMessage | null = null
-  private review: QuoteReviewController | null = null
+  private sidebar: SidebarController | null = null
   private splitActive = false
+  private lastSidebarTab: SidebarTab = 'quotes'
+  private quoteModeActive = false
+  private savedDraftBeforeQuote = ''
+  private lastQuotedClipboard: string | null = null
+  private quoteSnippets: string[] = []
+  private quoteSnippetIdx = -1
+  private suppressNormalSubmitUntil = 0
   private inspector: ProcessInspectorController | null = null
   private inspectorActive = false
   private readonly deferredMainOps: DeferredMainOp[] = []
@@ -273,6 +288,14 @@ export class DshTuiApp {
     return this.splitActive
   }
 
+  get isSidebarOpen(): boolean {
+    return this.splitActive
+  }
+
+  get isQuoteModeActive(): boolean {
+    return this.quoteModeActive
+  }
+
   get isProcessInspectorOpen(): boolean {
     return this.inspectorActive
   }
@@ -330,9 +353,9 @@ export class DshTuiApp {
       this.inspector?.dispose()
       this.inspector = null
       this.inspectorActive = false
-    } else if (this.review) {
-      this.review.dispose()
-      this.review = null
+    } else if (this.sidebar) {
+      this.sidebar.dispose()
+      this.sidebar = null
       this.splitActive = false
     } else {
       this.tui.stop()
@@ -527,6 +550,7 @@ export class DshTuiApp {
       }
     }
     this.inspector?.refresh()
+    this.sidebar?.refresh()
   }
 
   private handleDisconnect(info: DisconnectInfo): void {
@@ -555,6 +579,7 @@ export class DshTuiApp {
     }
     this.scheduleRender()
     this.inspector?.refresh()
+    this.sidebar?.refresh()
   }
 
   private appendRpcFailure(err: unknown): void {
@@ -580,8 +605,25 @@ export class DshTuiApp {
     }
 
     if (isQuoteTriggerKey(data)) {
-      this.openQuoteReview()
+      this.enterOrRefreshQuoteMode()
       return { consume: true }
+    }
+
+    if (isSidebarOpenKey(data)) {
+      if (this.quoteModeActive) this.exitQuoteMode(null)
+      this.openSidebar()
+      return { consume: true }
+    }
+
+    if (this.quoteModeActive) {
+      if (data === '\x10' || matchesKey(data, 'ctrl+p')) {
+        this.cycleQuoteSnippet(1)
+        return { consume: true }
+      }
+      if (data === '\x0e' || matchesKey(data, 'ctrl+n')) {
+        this.cycleQuoteSnippet(-1)
+        return { consume: true }
+      }
     }
 
     if (matchesKey(data, 'shift+tab')) {
@@ -590,6 +632,10 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'escape')) {
+      if (this.quoteModeActive) {
+        this.exitQuoteMode(null)
+        return { consume: true }
+      }
       if (this.activeOverlay) {
         const overlay = this.activeOverlay
         this.activeOverlay = null
@@ -687,7 +733,92 @@ export class DshTuiApp {
     return this.handleSubmittedInput(raw)
   }
 
-  openQuoteReview(): void {
+  private readClipboard(): string {
+    const reader = this.options.readClipboard ?? readSystemClipboard
+    try {
+      return reader() ?? ''
+    } catch {
+      return ''
+    }
+  }
+
+  enterOrRefreshQuoteMode(): void {
+    if (this.disposed || this.splitActive || this.inspectorActive) return
+    if (this.hasActiveCard()) return
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    this.editor.closeAutocomplete()
+
+    const clip = this.readClipboard()
+    const capture = classifyQuoteCapture(clip, this.sessionHistory, this.lastQuotedClipboard)
+    if (!this.quoteModeActive) {
+      this.savedDraftBeforeQuote = this.editor.getText()
+      this.editor.setText('')
+      this.quoteSnippets = extractHistorySnippets(this.sessionHistory)
+      this.quoteSnippetIdx = -1
+      this.quoteModeActive = true
+    }
+
+    this.editor.setQuoteMode({
+      quoteText: capture.quoteText,
+      source: capture.source,
+      nextId: this.quoteStore.size + 1,
+      reusedLastClipboard: capture.reusedLastClipboard,
+    })
+    this.statusBar.setHint(
+      capture.quoteText
+        ? 'Quote 模式 · Enter 存入列表 · Esc 退出'
+        : '请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落',
+    )
+    this.tui.setFocus(this.editor)
+    this.scheduleRender()
+  }
+
+  private cycleQuoteSnippet(delta: number): void {
+    if (!this.quoteModeActive) return
+    if (this.quoteSnippets.length === 0) {
+      this.quoteSnippets = extractHistorySnippets(this.sessionHistory)
+    }
+    if (this.quoteSnippets.length === 0) {
+      this.statusBar.setHint('当前没有可拾取的助手回复段落')
+      this.scheduleRender()
+      return
+    }
+    if (this.quoteSnippetIdx < 0) {
+      this.quoteSnippetIdx = 0
+    } else {
+      this.quoteSnippetIdx =
+        (this.quoteSnippetIdx + delta + this.quoteSnippets.length) % this.quoteSnippets.length
+    }
+    const chosen = this.quoteSnippets[this.quoteSnippetIdx] ?? ''
+    this.editor.setQuoteMode({
+      quoteText: chosen,
+      source: 'snippet',
+      nextId: this.quoteStore.size + 1,
+    })
+    this.statusBar.setHint(
+      `已拾取段落 (${this.quoteSnippetIdx + 1}/${this.quoteSnippets.length}) · Ctrl+P/N 切换`,
+    )
+    this.scheduleRender()
+  }
+
+  exitQuoteMode(hint: string | null = null): void {
+    if (!this.quoteModeActive) return
+    this.quoteModeActive = false
+    this.editor.setQuoteMode(null)
+    this.editor.setText(this.savedDraftBeforeQuote)
+    this.savedDraftBeforeQuote = ''
+    this.quoteSnippetIdx = -1
+    this.statusBar.setHint(hint)
+    this.tui.setFocus(this.editor)
+    this.scheduleRender()
+  }
+
+  openSidebar(tab?: SidebarTab): void {
     if (this.disposed || this.splitActive || this.inspectorActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
@@ -697,21 +828,47 @@ export class DshTuiApp {
     if (this.tui.hasOverlay()) this.tui.hideOverlay()
     this.editor.closeAutocomplete()
     this.freezeActiveAssistantForOverlay()
-    const review = new QuoteReviewController(this.tui.terminal, this.quoteStore, {
+    const targetTab: SidebarTab =
+      tab ?? (this.quoteStore.size > 0 ? 'quotes' : this.lastSidebarTab)
+    const sidebar = new SidebarController(this.tui.terminal, this.quoteStore, {
+      initialTab: targetTab,
       history: this.sessionHistory.map((m) => ({ ...m })),
-      onBack: () => {
-        this.resumeFromQuoteReview(true)
+      getTurns: () => this.processStore.turns,
+      isRunning: () => this.runningState,
+      onCancelTurn: () => {
+        void this.requestCancelTurn()
       },
-      onSend: (items) => {
-        this.resumeFromQuoteReview(false)
-        const markdown = assembleQuotesMarkdown(items)
-        void this.handleSubmittedInput(markdown)
+      onBack: () => {
+        this.lastSidebarTab = sidebar.activeTab
+        this.resumeFromSidebar(true)
+      },
+      onSendQuotes: (items) => {
+        this.lastSidebarTab = sidebar.activeTab
+        const rawDraft = this.editor.getText()
+        let extraText = ''
+        let extraFiles: string[] = []
+        if (rawDraft.trim()) {
+          const knownSkills = this.skillsCatalog.map((s) => s.name)
+          const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
+          if (parsed.kind !== 'command') {
+            extraText = parsed.text
+            extraFiles = parsed.files
+            this.editor.setText('')
+          }
+        }
+        this.resumeFromSidebar(false)
+        const markdown = assembleQuotesMarkdown(items, extraText)
+        if (markdown) void this.enqueueOrDispatchText(markdown, extraFiles)
       },
     })
-    this.review = review
+    this.sidebar = sidebar
     this.splitActive = true
     this.tui.stop({ preserveScreen: true })
-    review.open()
+    sidebar.open(targetTab)
+  }
+
+  openQuoteReview(): void {
+    this.openSidebar('quotes')
   }
 
   openProcessInspector(): void {
@@ -740,8 +897,8 @@ export class DshTuiApp {
     inspector.open()
   }
 
-  private resumeFromQuoteReview(showStashHint: boolean): void {
-    this.review = null
+  private resumeFromSidebar(showStashHint: boolean): void {
+    this.sidebar = null
     this.splitActive = false
     this.syncQuoteBadge()
     this.replayDeferredMainOps()
@@ -750,7 +907,7 @@ export class DshTuiApp {
     this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
     if (showStashHint) {
       const remaining = this.quoteStore.size
-      this.statusBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用草稿` : null)
+      this.statusBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用 · ⇧→ 查看` : null)
     } else {
       this.statusBar.setHint(null)
     }
@@ -768,16 +925,51 @@ export class DshTuiApp {
   }
 
   private syncQuoteBadge(): void {
-    const total = this.quoteStore.size
-    if (total > 0) {
-      this.editor.setQuoteSummary({ selected: this.quoteStore.selectedCount, total })
-    } else {
-      this.editor.setQuoteSummary(null)
+    this.statusBar.setQuoteCount(this.quoteStore.size)
+  }
+
+  private async enqueueOrDispatchText(text: string, files: string[]): Promise<void> {
+    if (!text) return
+    const item: FollowUpItem = { text, files }
+    if (this.runningState || this.cancellingState) {
+      this.followUpQueue.push(item)
+      this.statusBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
+      this.scheduleRender()
+      return
     }
+    await this.dispatchTurn(item)
   }
 
   private async handleSubmittedInput(raw: string): Promise<void> {
     if (this.disposed) return
+
+    if (this.quoteModeActive) {
+      const comment = raw.trim()
+      if (!comment) {
+        this.exitQuoteMode(null)
+        return
+      }
+      const mode = this.editor.getQuoteMode()
+      const quoteText = mode?.quoteText.trim() ?? ''
+      if (!quoteText) {
+        this.editor.setText(raw)
+        this.statusBar.setHint('请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落')
+        this.scheduleRender()
+        return
+      }
+      const item = this.quoteStore.add(quoteText, { comment })
+      if (mode?.source === 'session' || mode?.source === 'clipboard') {
+        this.lastQuotedClipboard = quoteText
+      }
+      this.suppressNormalSubmitUntil = Date.now() + QUOTE_SUBMIT_COOLDOWN_MS
+      this.exitQuoteMode(`已存入 Quote #${item.id} · ⇧→ 查看`)
+      return
+    }
+
+    if (Date.now() < this.suppressNormalSubmitUntil) {
+      return
+    }
+
     const knownSkills = this.skillsCatalog.map((s) => s.name)
     const parsed = parseUserInput(raw, knownSkills, this.currentStatus.cwd)
 
@@ -786,20 +978,21 @@ export class DshTuiApp {
       return
     }
 
+    // 空输入绝不自动发走 Quote List，防止连续 Enter 误触
+    if (!parsed.text.trim()) {
+      if (this.quoteStore.selectedCount > 0) {
+        this.statusBar.setHint('⇧→ 打开侧栏确认发送，或输入总评后 Enter')
+        this.scheduleRender()
+      }
+      return
+    }
+
     let text = parsed.text
     if (this.quoteStore.selectedCount > 0) {
       const quotes = this.quoteStore.takeSelected()
       text = assembleQuotesMarkdown(quotes, parsed.text)
     }
-    if (!text) return
-    const item: FollowUpItem = { text, files: parsed.files }
-    if (this.runningState || this.cancellingState) {
-      this.followUpQueue.push(item)
-      this.statusBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
-      this.scheduleRender()
-      return
-    }
-    await this.dispatchTurn(item)
+    await this.enqueueOrDispatchText(text, parsed.files)
   }
 
   private async dispatchTurn(item: FollowUpItem): Promise<void> {
@@ -1366,7 +1559,8 @@ export class DshTuiApp {
       const w = visibleWidth(l)
       textLines += Math.max(1, Math.ceil(w / contentWidth))
     }
-    const bodyEst = Math.min(b.editorMaxRows, 2 + Math.min(textLines, b.editorMaxRows))
+    const extraQuotePreview = this.editor.isQuoteMode() ? 1 : 0
+    const bodyEst = Math.min(b.editorMaxRows, 2 + extraQuotePreview + Math.min(textLines, b.editorMaxRows))
     const autoEst = this.editor.isShowingAutocomplete() && b.autocompleteMaxRows > 0
       ? b.autocompleteMaxRows
       : 0

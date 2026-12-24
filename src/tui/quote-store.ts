@@ -148,6 +148,7 @@ export function assembleQuotesMarkdown(quotes: readonly QuoteItem[], extraText =
     return comment ? `${quoted}\n\n${comment}` : quoted
   })
   const extra = extraText.trim()
-  if (extra) blocks.push(extra)
-  return blocks.join('\n\n')
+  if (blocks.length === 0) return extra
+  if (!extra) return blocks.join('\n\n')
+  return `${blocks.join('\n\n')}\n\n---\n\n${extra}`
 }
