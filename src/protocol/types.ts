@@ -701,6 +701,18 @@ export interface CustomRouteConfig {
   reasoningEfforts: PiAiThinkingLevel[] | false
 }
 
+export interface UpdateCommandOptions {
+  yes?: boolean
+  upgradeDsh?: boolean
+  skipDsh?: boolean
+  ref?: string
+  dir?: string
+  binDir?: string
+  repo?: string
+  scriptUrl?: string
+  force?: boolean
+}
+
 export interface LaunchConfig {
   resolvedCwd: string
   dshBin: string
@@ -726,6 +738,7 @@ export interface LaunchConfig {
   settingCommand?: { section: SettingSection }
   authCommand?: 'login' | 'logout'
   enableWebServer?: boolean
+  updateCommand?: UpdateCommandOptions
   showHelp: boolean
   showVersion: boolean
 }

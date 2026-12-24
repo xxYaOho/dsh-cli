@@ -22,6 +22,7 @@ import {
   type SettingSection,
   type SettingsDefaults,
   type SettingsProviderConfig,
+  type UpdateCommandOptions,
 } from '../protocol/types.js'
 import {
   SettingsStoreError,
@@ -80,6 +81,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
       '  dst login                       登录 DeepSeek 账号（自动拉起浏览器授权）',
       '  dst logout                      退出 DeepSeek 账号登录',
       '  dst setting [section] [options] 打开独立 Inline TUI 设置面板',
+      '  dst update [options]            拉取在线最新 install.sh 并更新 dsh-cli',
       '',
       '设置分区:',
       '  provider                        管理模型提供商与 DSH 凭据 (~/.dsh/.credentials.yaml)',
@@ -120,6 +122,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  dst login                       Sign in to DeepSeek account (opens browser)',
     '  dst logout                      Sign out of DeepSeek account',
     '  dst setting [section] [options] Open inline TUI settings manager',
+    '  dst update [options]            Fetch latest online install.sh and update dsh-cli',
     '',
     'Setting Sections:',
     '  provider                        Manage providers & DSH credentials (~/.dsh/.credentials.yaml)',
@@ -150,6 +153,48 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  --startup-timeout-ms <n>        Total startup timeout in ms (default: 25000)',
     '  -v, --version                   Print version and exit',
     '  -h, --help                      Print help and exit',
+  ].join('\n')
+}
+
+export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()): string {
+  const version = readCliVersion()
+  if (locale === 'zh') {
+    return [
+      `dst update (v${version}) — 拉取在线最新 install.sh 并更新 dsh-cli`,
+      '',
+      '用法:',
+      '  dst update [options]',
+      '',
+      '选项:',
+      '  -y, --yes                       非交互模式，自动确认安装缺失的 dsh',
+      '  --upgrade-dsh                   当检测到不兼容的 dsh 时切换至推荐版本',
+      '  --skip-dsh                      跳过 dsh 检查与版本校验',
+      '  --ref <branch|tag>              指定更新的 Git 分支或标签（默认: main）',
+      '  --dir <path>                    指定安装目录',
+      '  --bin-dir <dir>                 指定 dst 软链目录',
+      '  --repo <url>                    覆盖 Git 仓库地址',
+      '  --script-url <url>              覆盖在线 install.sh 下载地址',
+      '  --force                         允许从非托管开发目录触发托管目录更新',
+      '  -h, --help                      显示此帮助信息',
+    ].join('\n')
+  }
+  return [
+    `dst update (v${version}) — Fetch latest online install.sh and update dsh-cli`,
+    '',
+    'Usage:',
+    '  dst update [options]',
+    '',
+    'Options:',
+    '  -y, --yes                       Non-interactive mode; auto-confirm installing missing dsh',
+    '  --upgrade-dsh                   Switch incompatible dsh to recommended version',
+    '  --skip-dsh                      Skip dsh presence and version checks',
+    '  --ref <branch|tag>              Git branch or tag to update to (default: main)',
+    '  --dir <path>                    Override install directory',
+    '  --bin-dir <dir>                 Override dst symlink directory',
+    '  --repo <url>                    Override Git repository URL',
+    '  --script-url <url>              Override online install.sh URL',
+    '  --force                         Allow updating managed directory from a custom checkout',
+    '  -h, --help                      Show this help message',
   ].join('\n')
 }
 
@@ -257,6 +302,66 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
 
   let startIdx = 0
   const firstArg = argv[0]
+  if (firstArg === 'update') {
+    const updateOpts: UpdateCommandOptions = {}
+    let updateHelp = false
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i]!
+      if (arg === '-h' || arg === '--help') {
+        updateHelp = true
+      } else if (arg === '-y' || arg === '--yes') {
+        updateOpts.yes = true
+      } else if (arg === '--upgrade-dsh') {
+        updateOpts.upgradeDsh = true
+      } else if (arg === '--skip-dsh') {
+        updateOpts.skipDsh = true
+      } else if (arg === '--force') {
+        updateOpts.force = true
+      } else if (arg === '--ref') {
+        updateOpts.ref = takeValue(i, arg)
+        i += 1
+      } else if (arg === '--dir') {
+        updateOpts.dir = takeValue(i, arg)
+        i += 1
+      } else if (arg === '--bin-dir') {
+        updateOpts.binDir = takeValue(i, arg)
+        i += 1
+      } else if (arg === '--repo') {
+        updateOpts.repo = takeValue(i, arg)
+        i += 1
+      } else if (arg === '--script-url') {
+        updateOpts.scriptUrl = takeValue(i, arg)
+        i += 1
+      } else {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
+      }
+    }
+    const resolvedCwd = path.resolve(baseCwd, '.')
+    const dshHome = resolveDshHome(env, home)
+    const agentsHome = resolveAgentsHome(env, home)
+    const { configDir } = resolveCliConfigDir(dshHome, env, home)
+    const settingsPath = path.join(configDir, 'settings.json')
+    const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+    return {
+      resolvedCwd,
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      providers: {},
+      providerSources: {},
+      continueLatest: false,
+      updateCommand: updateOpts,
+      showHelp: updateHelp,
+      showVersion: false,
+    }
+  }
   if (firstArg === 'login' || firstArg === 'logout') {
     authCommand = firstArg
     startIdx = 1

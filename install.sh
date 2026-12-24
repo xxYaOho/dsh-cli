@@ -1,0 +1,536 @@
+#!/usr/bin/env bash
+# dsh-cli (dst) installer, updater, and uninstaller.
+#
+# Usage:
+#   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
+#   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --yes
+#   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
+
+set -euo pipefail
+
+# ---------------------------------------------------------------------------
+# Release & compatibility metadata (maintained in sync with dsh-cli releases)
+# ---------------------------------------------------------------------------
+DST_REPO_URL="${DST_REPO_URL:-https://github.com/xxYaOho/dsh-cli.git}"
+DST_REF="${DST_REF:-main}"
+DST_INSTALL_DIR="${DST_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dsh-cli}"
+DST_BIN_DIR="${DST_BIN_DIR:-$HOME/.local/bin}"
+
+DSH_PACKAGE="${DSH_PACKAGE:-@deepseek-ai/dsh}"
+DSH_RECOMMENDED_VERSION="${DSH_RECOMMENDED_VERSION:-0.3.0-rc.4}"
+DSH_COMPAT_MIN="${DSH_COMPAT_MIN:-0.3.0-rc.0}"
+DSH_COMPAT_MAX_EXCLUSIVE="${DSH_COMPAT_MAX_EXCLUSIVE:-0.4.0}"
+DSH_BIN="${DSH_BIN:-dsh}"
+
+NODE_ENGINE_DESC="^24.22.3 || >=26.13.1"
+
+# ---------------------------------------------------------------------------
+# CLI flags
+# ---------------------------------------------------------------------------
+AUTO_YES=0
+UPGRADE_DSH=0
+SKIP_DSH=0
+UNINSTALL=0
+
+print_usage() {
+  cat <<EOF
+dsh-cli (dst) installer & updater
+
+Usage:
+  install.sh [options]
+
+Options:
+  -y, --yes           Non-interactive mode; auto-confirm installing missing dsh
+      --upgrade-dsh   Switch incompatible dsh to recommended version ($DSH_RECOMMENDED_VERSION)
+      --skip-dsh      Skip dsh presence and version checks
+      --dir <path>    Install/checkout directory (default: $DST_INSTALL_DIR)
+      --bin-dir <dir> Symlink directory for 'dst' (default: $DST_BIN_DIR)
+      --ref <ref>     Git branch or tag to install/update (default: $DST_REF)
+      --repo <url>    Git repository URL (default: $DST_REPO_URL)
+      --uninstall     Uninstall dsh-cli only (keeps dsh and ~/.dsh untouched)
+  -h, --help          Show this help message
+
+Environment overrides:
+  DST_REPO_URL, DST_REF, DST_INSTALL_DIR, DST_BIN_DIR,
+  DSH_BIN, DSH_PACKAGE, DSH_RECOMMENDED_VERSION
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -y|--yes)
+      AUTO_YES=1
+      shift
+      ;;
+    --upgrade-dsh)
+      UPGRADE_DSH=1
+      shift
+      ;;
+    --skip-dsh)
+      SKIP_DSH=1
+      shift
+      ;;
+    --dir)
+      [ $# -ge 2 ] || { printf 'error: --dir requires a value\n' >&2; exit 1; }
+      DST_INSTALL_DIR="$2"
+      shift 2
+      ;;
+    --bin-dir)
+      [ $# -ge 2 ] || { printf 'error: --bin-dir requires a value\n' >&2; exit 1; }
+      DST_BIN_DIR="$2"
+      shift 2
+      ;;
+    --ref)
+      [ $# -ge 2 ] || { printf 'error: --ref requires a value\n' >&2; exit 1; }
+      DST_REF="$2"
+      shift 2
+      ;;
+    --repo)
+      [ $# -ge 2 ] || { printf 'error: --repo requires a value\n' >&2; exit 1; }
+      DST_REPO_URL="$2"
+      shift 2
+      ;;
+    --uninstall)
+      UNINSTALL=1
+      shift
+      ;;
+    -h|--help)
+      print_usage
+      exit 0
+      ;;
+    *)
+      printf 'error: unknown option: %s\n' "$1" >&2
+      printf 'Run with --help for usage.\n' >&2
+      exit 1
+      ;;
+  esac
+done
+
+# ---------------------------------------------------------------------------
+# Logging & interactive helpers
+# ---------------------------------------------------------------------------
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  C_RESET=$'\033[0m'
+  C_BLUE=$'\033[38;5;33m'
+  C_GREEN=$'\033[32m'
+  C_YELLOW=$'\033[33m'
+  C_RED=$'\033[31m'
+  C_DIM=$'\033[2m'
+else
+  C_RESET=''
+  C_BLUE=''
+  C_GREEN=''
+  C_YELLOW=''
+  C_RED=''
+  C_DIM=''
+fi
+
+info()  { printf '%s==>%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
+ok()    { printf '%s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
+warn()  { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
+fail()  { printf '%s✗%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+can_prompt_tty() {
+  [ "${DST_NON_INTERACTIVE:-0}" != "1" ] && [ -r /dev/tty ] && [ -w /dev/tty ]
+}
+
+# prompt_yn <message> <default: y|n>
+prompt_yn() {
+  local question="$1"
+  local default_ans="${2:-n}"
+  local hint="[y/N]"
+  if [ "$default_ans" = "y" ]; then
+    hint="[Y/n]"
+  fi
+
+  if ! can_prompt_tty; then
+    [ "$default_ans" = "y" ]
+    return $?
+  fi
+
+  local answer=""
+  printf '%s %s ' "$question" "$hint" >/dev/tty
+  IFS= read -r answer </dev/tty || answer=""
+  case "$answer" in
+    y|Y|yes|YES|Yes) return 0 ;;
+    n|N|no|NO|No)    return 1 ;;
+    "")              [ "$default_ans" = "y" ]; return $? ;;
+    *)               [ "$default_ans" = "y" ]; return $? ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Uninstall flow (never touches dsh binary or ~/.dsh)
+# ---------------------------------------------------------------------------
+do_uninstall() {
+  info "Uninstalling dsh-cli (dst)..."
+
+  local bin_link="$DST_BIN_DIR/dst"
+  if [ -L "$bin_link" ]; then
+    rm -f "$bin_link"
+    ok "Removed symlink $bin_link"
+  elif [ -e "$bin_link" ]; then
+    warn "Skipped $bin_link (exists and is not a symlink)"
+  else
+    info "No symlink found at $bin_link"
+  fi
+
+  if [ -d "$DST_INSTALL_DIR" ]; then
+    local is_dsh_cli_dir=0
+    if [ -f "$DST_INSTALL_DIR/package.json" ] && grep -q '"name"[[:space:]]*:[[:space:]]*"dsh-cli"' "$DST_INSTALL_DIR/package.json" 2>/dev/null; then
+      is_dsh_cli_dir=1
+    fi
+    if [ "$is_dsh_cli_dir" -ne 1 ]; then
+      fail "Refusing to remove $DST_INSTALL_DIR: does not look like a dsh-cli checkout."
+    fi
+    rm -rf "$DST_INSTALL_DIR"
+    ok "Removed $DST_INSTALL_DIR"
+  else
+    info "No installation directory found at $DST_INSTALL_DIR"
+  fi
+
+  ok "dsh-cli uninstalled. Your dsh installation and ~/.dsh configuration were kept untouched."
+  exit 0
+}
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  do_uninstall
+fi
+
+# ---------------------------------------------------------------------------
+# Prerequisite checks: git & Node.js
+# ---------------------------------------------------------------------------
+check_git() {
+  if ! command -v git >/dev/null 2>&1; then
+    fail "git is required but was not found on PATH. Please install git first."
+  fi
+  ok "git $(git --version | awk '{print $3}')"
+}
+
+check_node() {
+  if ! command -v node >/dev/null 2>&1; then
+    fail "Node.js ($NODE_ENGINE_DESC) is required but was not found on PATH. Install via mise, nvm, or https://nodejs.org/"
+  fi
+
+  local node_ver
+  node_ver="$(node -v 2>/dev/null || true)"
+  if ! node -e '
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(process.version);
+    if (!m) process.exit(1);
+    const [major, minor, patch] = m.slice(1).map(Number);
+    const ok24 = major === 24 && (minor > 22 || (minor === 22 && patch >= 3));
+    const ok26 = major === 26 && (minor > 13 || (minor === 13 && patch >= 1));
+    const okHigher = major > 26;
+    process.exit(ok24 || ok26 || okHigher ? 0 : 1);
+  '; then
+    fail "Node.js $node_ver does not satisfy $NODE_ENGINE_DESC. Please upgrade Node.js (e.g. 'mise use node@26') and retry."
+  fi
+  ok "node $node_ver"
+}
+
+# ---------------------------------------------------------------------------
+# dsh check & compatibility verification
+# ---------------------------------------------------------------------------
+DSH_ACTION_FAILED=0
+
+install_recommended_dsh() {
+  if ! command -v npm >/dev/null 2>&1; then
+    DSH_ACTION_FAILED=1
+    warn "npm was not found on PATH; cannot install ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} automatically."
+    warn "Continuing with dsh-cli installation/update. Install dsh manually later."
+    return 0
+  fi
+  info "Installing ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} globally via npm..."
+  if ! npm install -g "${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"; then
+    DSH_ACTION_FAILED=1
+    warn "Failed to install/upgrade ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} via npm."
+    warn "Continuing with dsh-cli installation/update so dst stays up to date."
+    return 0
+  fi
+  hash -r 2>/dev/null || true
+  if ! command -v "$DSH_BIN" >/dev/null 2>&1; then
+    warn "Installed ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}, but '$DSH_BIN' is still not on PATH. Check your npm global bin directory (npm prefix -g)."
+  else
+    ok "dsh $( "$DSH_BIN" --version 2>/dev/null | head -n 1 || true ) installed"
+  fi
+}
+
+# Returns:
+#   0 -> compatible (DSH_COMPAT_MIN <= ver < DSH_COMPAT_MAX_EXCLUSIVE)
+#   1 -> too old (ver < DSH_COMPAT_MIN)
+#   2 -> too new (ver >= DSH_COMPAT_MAX_EXCLUSIVE)
+#   3 -> unparseable version string
+check_dsh_semver_compat() {
+  local raw_ver="$1"
+  node -e '
+    const [raw, minStr, maxStr] = process.argv.slice(1);
+    const parse = (input) => {
+      const m = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(input || "");
+      if (!m) return null;
+      return {
+        major: Number(m[1]),
+        minor: Number(m[2]),
+        patch: Number(m[3]),
+        pre: m[4] ? m[4].split(".").map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+      };
+    };
+    const cmp = (a, b) => {
+      if (a.major !== b.major) return a.major - b.major;
+      if (a.minor !== b.minor) return a.minor - b.minor;
+      if (a.patch !== b.patch) return a.patch - b.patch;
+      if (a.pre.length === 0 && b.pre.length === 0) return 0;
+      if (a.pre.length === 0) return 1;
+      if (b.pre.length === 0) return -1;
+      const len = Math.max(a.pre.length, b.pre.length);
+      for (let i = 0; i < len; i++) {
+        if (i >= a.pre.length) return -1;
+        if (i >= b.pre.length) return 1;
+        const x = a.pre[i];
+        const y = b.pre[i];
+        if (x === y) continue;
+        const xNum = typeof x === "number";
+        const yNum = typeof y === "number";
+        if (xNum && yNum) return x - y;
+        if (xNum) return -1;
+        if (yNum) return 1;
+        return x < y ? -1 : 1;
+      }
+      return 0;
+    };
+    const cur = parse(raw);
+    const min = parse(minStr);
+    const max = parse(maxStr);
+    if (!cur || !min || !max) process.exit(3);
+    if (cmp(cur, min) < 0) process.exit(1);
+    const effectiveMax = max.pre.length === 0 ? { ...max, pre: [0] } : max;
+    if (cmp(cur, effectiveMax) >= 0) process.exit(2);
+    process.exit(0);
+  ' "$raw_ver" "$DSH_COMPAT_MIN" "$DSH_COMPAT_MAX_EXCLUSIVE"
+}
+
+check_dsh() {
+  if [ "$SKIP_DSH" -eq 1 ]; then
+    info "Skipping dsh check (--skip-dsh)"
+    return 0
+  fi
+
+  if ! command -v "$DSH_BIN" >/dev/null 2>&1; then
+    warn "DeepSeek Harness ('$DSH_BIN') was not found on PATH."
+    if [ "$AUTO_YES" -eq 1 ]; then
+      install_recommended_dsh
+      return 0
+    fi
+    if can_prompt_tty; then
+      if prompt_yn "Install ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} globally via npm?" "y"; then
+        install_recommended_dsh
+        return 0
+      fi
+      warn "Continuing without installing dsh. Install later with: npm install -g ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"
+      return 0
+    fi
+    warn "Non-interactive shell without --yes: skipping dsh installation."
+    warn "Install manually with: npm install -g ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"
+    return 0
+  fi
+
+  local raw_ver=""
+  raw_ver="$("$DSH_BIN" --version 2>/dev/null | head -n 1 || true)"
+  local compat_rc=0
+  check_dsh_semver_compat "$raw_ver" || compat_rc=$?
+
+  if [ "$compat_rc" -eq 0 ]; then
+    ok "dsh $raw_ver (compatible with >=$DSH_COMPAT_MIN <$DSH_COMPAT_MAX_EXCLUSIVE)"
+  elif [ "$compat_rc" -eq 3 ]; then
+    warn "Found dsh ('$raw_ver'), could not parse version; continuing as-is."
+  elif [ "$compat_rc" -eq 1 ]; then
+    warn "Found dsh $raw_ver, which is older than the supported range (>=$DSH_COMPAT_MIN <$DSH_COMPAT_MAX_EXCLUSIVE) and may lack required interfaces."
+    if [ "$UPGRADE_DSH" -eq 1 ]; then
+      install_recommended_dsh
+    elif can_prompt_tty && [ "$AUTO_YES" -eq 0 ]; then
+      if prompt_yn "Upgrade global dsh to recommended ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}?" "n"; then
+        install_recommended_dsh
+      else
+        info "Keeping existing dsh $raw_ver."
+      fi
+    else
+      info "Keeping existing dsh $raw_ver (pass --upgrade-dsh to upgrade to $DSH_RECOMMENDED_VERSION)."
+    fi
+  else
+    warn "Found dsh $raw_ver, which is newer than the tested range (>=$DSH_COMPAT_MIN <$DSH_COMPAT_MAX_EXCLUSIVE) and may contain breaking changes."
+    if [ "$UPGRADE_DSH" -eq 1 ]; then
+      install_recommended_dsh
+    elif can_prompt_tty && [ "$AUTO_YES" -eq 0 ]; then
+      if prompt_yn "Switch global dsh back to tested ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}?" "n"; then
+        install_recommended_dsh
+      else
+        info "Keeping newer dsh $raw_ver."
+      fi
+    else
+      info "Keeping newer dsh $raw_ver (pass --upgrade-dsh to switch back to $DSH_RECOMMENDED_VERSION)."
+    fi
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Repository clone / fast-forward update
+# ---------------------------------------------------------------------------
+read_checkout_version() {
+  local dir="$1"
+  local pkg_ver=""
+  local short_sha=""
+  if [ -f "$dir/package.json" ]; then
+    pkg_ver="$(node -e 'const fs=require("node:fs"); console.log(JSON.parse(fs.readFileSync(process.argv[1],"utf8")).version || "unknown");' "$dir/package.json" 2>/dev/null || echo "unknown")"
+  fi
+  if [ -d "$dir/.git" ]; then
+    short_sha="$(git -C "$dir" rev-parse --short HEAD 2>/dev/null || true)"
+  fi
+  if [ -n "$short_sha" ]; then
+    printf '%s (%s)' "$pkg_ver" "$short_sha"
+  else
+    printf '%s' "$pkg_ver"
+  fi
+}
+
+PREV_VERSION=""
+IS_UPDATE=0
+
+sync_repository() {
+  if [ ! -e "$DST_INSTALL_DIR" ]; then
+    info "Cloning dsh-cli ($DST_REF) into $DST_INSTALL_DIR..."
+    mkdir -p "$(dirname "$DST_INSTALL_DIR")"
+    git clone --branch "$DST_REF" "$DST_REPO_URL" "$DST_INSTALL_DIR"
+    return 0
+  fi
+
+  if [ ! -d "$DST_INSTALL_DIR" ] || ! git -C "$DST_INSTALL_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    fail "$DST_INSTALL_DIR exists but is not a git repository. Move it aside or pass --dir <path>."
+  fi
+
+  IS_UPDATE=1
+  PREV_VERSION="$(read_checkout_version "$DST_INSTALL_DIR")"
+
+  local dirty
+  dirty="$(git -C "$DST_INSTALL_DIR" status --porcelain)"
+  if [ -n "$dirty" ]; then
+    fail "$DST_INSTALL_DIR has uncommitted local changes. Commit/stash them or remove the directory before updating."
+  fi
+
+  info "Updating dsh-cli in $DST_INSTALL_DIR ($DST_REF)..."
+  git -C "$DST_INSTALL_DIR" fetch --tags origin
+
+  if git -C "$DST_INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$DST_REF"; then
+    if git -C "$DST_INSTALL_DIR" show-ref --verify --quiet "refs/heads/$DST_REF"; then
+      git -C "$DST_INSTALL_DIR" checkout -q "$DST_REF"
+    else
+      git -C "$DST_INSTALL_DIR" checkout -q -B "$DST_REF" "origin/$DST_REF"
+    fi
+    if ! git -C "$DST_INSTALL_DIR" merge --ff-only "origin/$DST_REF"; then
+      fail "Cannot fast-forward $DST_INSTALL_DIR to origin/$DST_REF (local history diverged)."
+    fi
+  elif git -C "$DST_INSTALL_DIR" rev-parse --verify --quiet "$DST_REF^{commit}" >/dev/null; then
+    git -C "$DST_INSTALL_DIR" checkout -q --detach "$DST_REF"
+  else
+    fail "Ref '$DST_REF' was not found in $DST_REPO_URL."
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Dependency install & TypeScript build (pnpm >= 10 preferred, npm fallback)
+# ---------------------------------------------------------------------------
+install_and_build() {
+  local use_pnpm=0
+  if command -v pnpm >/dev/null 2>&1; then
+    local pnpm_major
+    pnpm_major="$(pnpm --version 2>/dev/null | cut -d. -f1 || echo 0)"
+    if [ "${pnpm_major:-0}" -ge 10 ] 2>/dev/null; then
+      use_pnpm=1
+    fi
+  fi
+
+  if [ "$use_pnpm" -eq 1 ]; then
+    info "Installing dependencies & building with pnpm..."
+    (cd "$DST_INSTALL_DIR" && pnpm install --frozen-lockfile && pnpm run build)
+  else
+    if ! command -v npm >/dev/null 2>&1; then
+      fail "Neither pnpm (>= 10) nor npm was found on PATH."
+    fi
+    info "Installing dependencies & building with npm (no pnpm found)..."
+    # --no-package-lock keeps the checkout clean for future fast-forward updates
+    (cd "$DST_INSTALL_DIR" && npm install --no-package-lock --no-audit --no-fund && npm run build)
+  fi
+}
+
+# ---------------------------------------------------------------------------
+# Symlink & PATH check
+# ---------------------------------------------------------------------------
+link_binary() {
+  local entry="$DST_INSTALL_DIR/bin/dst.js"
+  if [ ! -f "$entry" ]; then
+    fail "Expected entrypoint missing: $entry"
+  fi
+  chmod +x "$entry"
+  mkdir -p "$DST_BIN_DIR"
+  ln -sf "$entry" "$DST_BIN_DIR/dst"
+  ok "Linked $DST_BIN_DIR/dst -> $entry"
+}
+
+check_path_hint() {
+  local norm_bin="${DST_BIN_DIR%/}"
+  case ":${PATH}:" in
+    *":${norm_bin}:"*|*":${norm_bin}/:"*)
+      return 0
+      ;;
+  esac
+
+  warn "$DST_BIN_DIR is not in your PATH."
+  local shell_name
+  shell_name="$(basename "${SHELL:-sh}")"
+  case "$shell_name" in
+    zsh)
+      printf '  Add to ~/.zshrc:\n    %sexport PATH="%s:$PATH"%s\n' "$C_DIM" "$DST_BIN_DIR" "$C_RESET"
+      ;;
+    bash)
+      printf '  Add to ~/.bashrc:\n    %sexport PATH="%s:$PATH"%s\n' "$C_DIM" "$DST_BIN_DIR" "$C_RESET"
+      ;;
+    fish)
+      printf '  Run once:\n    %sfish_add_path %s%s\n' "$C_DIM" "$DST_BIN_DIR" "$C_RESET"
+      ;;
+    *)
+      printf '  Add to your shell profile:\n    %sexport PATH="%s:$PATH"%s\n' "$C_DIM" "$DST_BIN_DIR" "$C_RESET"
+      ;;
+  esac
+}
+
+# ---------------------------------------------------------------------------
+# Main
+# ---------------------------------------------------------------------------
+info "Checking prerequisites..."
+check_git
+check_node
+check_dsh
+
+sync_repository
+install_and_build
+link_binary
+
+NEW_VERSION="$(read_checkout_version "$DST_INSTALL_DIR")"
+VERIFIED_VER="$("$DST_BIN_DIR/dst" --version 2>/dev/null || true)"
+if [ -z "$VERIFIED_VER" ]; then
+  fail "Installation finished, but '$DST_BIN_DIR/dst --version' failed to run."
+fi
+
+if [ "$IS_UPDATE" -eq 1 ]; then
+  if [ "$PREV_VERSION" = "$NEW_VERSION" ]; then
+    ok "dsh-cli is already up to date: v$NEW_VERSION"
+  else
+    ok "Updated dsh-cli: v$PREV_VERSION -> v$NEW_VERSION"
+  fi
+else
+  ok "Installed dsh-cli v$NEW_VERSION"
+fi
+
+check_path_hint
+if [ "$DSH_ACTION_FAILED" -eq 1 ]; then
+  warn "Note: dsh-cli succeeded, but installing/upgrading dsh failed. Run manually: npm install -g ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"
+fi
+printf '\nRun %sdst%s to start, or %sdst update%s anytime to update.\n' "$C_GREEN" "$C_RESET" "$C_GREEN" "$C_RESET"

@@ -241,17 +241,68 @@ export interface DshWebServer {
   getOrigin(): string
 }
 
+export interface DshSkillResourceBase {
+  readonly kind: 'directory'
+  readonly path: string
+}
+
 export interface DshSkillSummary {
+  readonly path?: string
   readonly name: string
   readonly description?: string
+  readonly whenToUse?: string
+  readonly source?: string
+  readonly provider?: string
+  readonly resourceBase?: DshSkillResourceBase
   readonly invocation?: {
     readonly modelInvocable?: boolean
     readonly userInvocable?: boolean
   }
 }
 
+export interface DshSkillCandidate extends DshSkillSummary {
+  readonly description: string
+  readonly invocation: {
+    readonly modelInvocable: boolean
+    readonly userInvocable: boolean
+  }
+  readonly source: string
+  readonly provider: string
+  readonly rank: number
+  readonly locator: unknown
+}
+
+export interface DshSkillDefinition extends DshSkillSummary {
+  readonly description: string
+  readonly invocation: {
+    readonly modelInvocable: boolean
+    readonly userInvocable: boolean
+  }
+  readonly source: string
+  readonly provider: string
+  readonly content: string
+}
+
+export interface DshSkillProvider {
+  readonly name: string
+  list(options: { readonly signal?: AbortSignal }): Promise<{
+    readonly candidates: readonly DshSkillCandidate[]
+    readonly complete: boolean
+  }>
+  get(
+    candidate: DshSkillCandidate,
+    options: { readonly signal?: AbortSignal },
+  ): Promise<DshSkillDefinition | undefined>
+}
+
+export interface DshSkillProviderControl {
+  readonly signal: AbortSignal
+  invalidate(): void
+}
+
 export interface DshSkills {
   list(options?: { readonly cwd?: string; readonly scope?: unknown }): Promise<readonly DshSkillSummary[]>
+  registerProvider?(create: (control: DshSkillProviderControl) => DshSkillProvider): DshDisposer
 }
 
 export interface DshPermissionOption {

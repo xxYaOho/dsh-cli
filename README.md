@@ -25,19 +25,41 @@
   <img src="./images/dsh-cli-launcher.png" alt="dsh-cli 启动界面预览" width="820" />
 </p>
 
+## 特性
+
+### 引用与评论
+
+选中文本, `ctrl + l` 将文字加入引用列表并进行评论, 根据
+
 ## 快速开始
 
 ### 前置要求
 
-- Node.js `^24.22.3 || >=26.13.1`
-- `pnpm >= 10`
-- 已全局安装 `@deepseek-ai/dsh`（测试基线 `0.3.0-rc.*`）
+- `git`
+- Node.js `^24.22.3 || >=26.13.1`（如已安装 `pnpm >= 10` 会优先使用，否则自动回退 `npm`）
+- `@deepseek-ai/dsh`（兼容范围 `>=0.3.0-rc.0 <0.4.0`，缺失时安装脚本会询问是否全局安装推荐版本）
 - 支持 Truecolor 与 DEC Mode 2026 的现代终端（推荐 Ghostty）
 
-### 安装与运行
+### 一键安装、更新与卸载
 
 ```bash
-git clone git@github.com:xxYaOho/dsh-cli.git
+# 安装或更新（默认克隆至 ~/.local/share/dsh-cli，软链至 ~/.local/bin/dst）
+curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
+
+# 安装后日常更新（自动拉取在线最新 install.sh）
+dst update
+
+# 仅卸载 dsh-cli（保留 dsh 本体与 ~/.dsh 配置）
+curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
+```
+
+常用参数：`--yes`（非交互自动安装缺失的 `dsh`）、`--upgrade-dsh`（检测到不兼容 `dsh` 时切换至推荐版本）、`--dir <path>`、`--bin-dir <dir>`、`--ref <branch|tag>`。
+
+<details>
+<summary>手动源码安装（开发模式）</summary>
+
+```bash
+git clone https://github.com/xxYaOho/dsh-cli.git
 cd dsh-cli
 pnpm install
 pnpm build
@@ -47,6 +69,8 @@ pnpm link --global
 # 或软链到已在 PATH 中的目录：
 ln -sf "$(pwd)/bin/dst.js" ~/.local/bin/dst
 ```
+
+</details>
 
 验证安装并在任意项目目录启动：
 

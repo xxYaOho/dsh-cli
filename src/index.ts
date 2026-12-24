@@ -14,10 +14,12 @@ import path from 'node:path'
 import type { Terminal } from '@earendil-works/pi-tui'
 import {
   formatHelpText,
+  formatUpdateHelpText,
   parseCliArgs,
   readCliVersion,
   saveUserPrefs,
 } from './cli/args.js'
+import { runUpdateCommand } from './cli/update.js'
 import { compileProjectMcp } from './cli/mcp-compiler.js'
 import { DSH_CLI_PROFILE_NAME } from './cli/profile-bootstrap.js'
 import {
@@ -586,13 +588,25 @@ export async function runCli(
   const locale = detectTerminalLocale(parseEnv)
 
   if (config.showHelp) {
-    writeOut(`${formatHelpText(locale)}\n`)
+    const helpText = config.updateCommand ? formatUpdateHelpText(locale) : formatHelpText(locale)
+    writeOut(`${helpText}\n`)
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
   if (config.showVersion) {
     writeOut(`${readCliVersion()}\n`)
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
+  }
+
+  if (config.updateCommand) {
+    const exitCode = await runUpdateCommand(config.updateCommand, {
+      env: options.env,
+      homedir: options.homedir,
+      locale,
+      stdout: writeOut,
+      stderr: writeErr,
+    })
+    return { exitCode, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
   if (config.authCommand) {

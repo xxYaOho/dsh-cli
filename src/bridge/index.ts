@@ -10,6 +10,7 @@ import type {
   RuntimeShutdownResult,
 } from '../protocol/types.js'
 import { NdjsonSocketServer } from '../protocol/ndjson.js'
+import { registerBundledSkills } from './bundled-skills.js'
 import { createControlAdapter, type ControlAdapter } from './control-adapter.js'
 import { getOptionalService, type DshContext, type DshLoader, type DshMcpManager } from './dsh-types.js'
 import { createSessionAdapter } from './session-adapter.js'
@@ -151,6 +152,7 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
   }
   const routeSource = config.routeSource ?? 'dsh-default'
   const dshVersion = resolveDshVersion(config.dshVersion)
+  const disposeBundledSkills = registerBundledSkills(ctx)
   const server = new NdjsonSocketServer(config.socketPath)
   const emit = (event: Parameters<NdjsonSocketServer['emitEvent']>[0]): void => {
     server.emitEvent(event)
@@ -290,6 +292,7 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
   const cleanup = async (): Promise<void> => {
     if (closed) return
     closed = true
+    disposeBundledSkills()
     control.dispose()
     await sessions.dispose()
     await server.close()

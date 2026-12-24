@@ -29,15 +29,31 @@ If you live in your terminal and want direct access to DeepSeek Harness without 
 
 ### Prerequisites
 
-- Node.js `^24.22.3 || >=26.13.1`
-- `pnpm >= 10`
-- Global `@deepseek-ai/dsh` (`0.3.0-rc.*` tested baseline)
+- `git`
+- Node.js `^24.22.3 || >=26.13.1` (`pnpm >= 10` is preferred when present, with automatic `npm` fallback)
+- `@deepseek-ai/dsh` (compatible range `>=0.3.0-rc.0 <0.4.0`; if missing, the installer prompts to install the recommended version globally)
 - Modern terminal with Truecolor and DEC Mode 2026 support (Ghostty recommended)
 
-### Install & Run
+### One-line Install, Update & Uninstall
 
 ```bash
-git clone git@github.com:xxYaOho/dsh-cli.git
+# Install or update (clones to ~/.local/share/dsh-cli, symlinks ~/.local/bin/dst)
+curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
+
+# Update anytime via online install.sh
+dst update
+
+# Uninstall dsh-cli only (keeps dsh binary and ~/.dsh untouched)
+curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
+```
+
+Useful flags: `--yes` (non-interactive install of missing `dsh`), `--upgrade-dsh` (switch incompatible `dsh` to recommended version), `--dir <path>`, `--bin-dir <dir>`, `--ref <branch|tag>`.
+
+<details>
+<summary>Manual source install (development)</summary>
+
+```bash
+git clone https://github.com/xxYaOho/dsh-cli.git
 cd dsh-cli
 pnpm install
 pnpm build
@@ -47,6 +63,8 @@ pnpm link --global
 # Or symlink into a directory already on PATH:
 ln -sf "$(pwd)/bin/dst.js" ~/.local/bin/dst
 ```
+
+</details>
 
 Verify installation and launch in any project directory:
 

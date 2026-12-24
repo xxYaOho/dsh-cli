@@ -1,0 +1,106 @@
+---
+name: dst-manual
+description: dsh-cli (dst) 官方使用、配置、维护与排错手册。当用户询问或需要协助配置模型/Provider、DeepSeek 登录、MCP 服务、快捷键、更新卸载或排查 dst 异常时加载。
+whenToUse: 当用户提及 dsh-cli、dst、设置/配置模型或提供商、DeepSeek OAuth 登录、MCP 接入、dst setting、dst update、或排查 dst 运行与显示问题时，优先加载此手册作为权威参考，切勿猜测配置文件路径或修改全局 ~/.dsh 配置。
+---
+
+# dsh-cli (`dst`) 使用与运维手册
+
+本手册面向 **Agent 协助用户运维** 与 **用户自助查阅**，提供架构边界、路径红线、高频配置流程与排错路径。涉及完整字段 Schema 或全部快捷键时，请按文末「延伸参考文档」按需读取 `documents/` 原文。
+
+---
+
+## 1. 架构与隔离边界
+
+`dsh-cli`（命令 `dst`）是面向 DeepSeek Harness（`dsh`）的轻量终端客户端，采用前后端分离架构：
+
+- **前台进程（TUI）**：基于 `@earendil-works/pi-tui` 的 Inline Normal Buffer 界面，不破坏终端原生滚动与框选复制。
+- **后台进程（Bridge + DSH）**：由 `dst` 在独立 POSIX 进程组中启动 `dsh`，经 `0600` 权限 Unix Domain Socket（NDJSON）通信；退出或崩溃时按 `-pgid` 统一回收 `dsh` 及项目 MCP 孙进程。
+- **配置隔离原则**：`dst` 只管理自己的配置目录与私有 profile，不改写用户全局 `dsh` 配置。
+
+---
+
+## 2. 路径地图与不可触碰红线
+
+协助用户修改配置前，先核对以下边界（可用 `dst setting path` 秒查当前机器实际命中路径）：
+
+| 用途 | 路径 | 权限/操作建议 |
+| :--- | :--- | :--- |
+| 用户全局设置（默认模型、持久化 Provider） | `$DSH_HOME/config/dsh-cli/settings.json`（默认 `~/.dsh/config/dsh-cli/settings.json`） | **可编辑**（或用 `dst setting` 修改） |
+| 项目级配置（覆写模型/权限/Provider） | `.dsh/cli.json` > `.agents/dsh-cli.json` > `.dsh-cli.json` | **可编辑** |
+| 项目/共享 MCP 配置 | `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` | **可编辑**（严禁明文密钥，使用 `${VAR}`） |
+| DSH 凭据库 | `~/.dsh/.credentials.yaml` | **不要手改明文**；引导用户运行 `dst setting provider` 掩码写入 |
+| `dsh-cli` 托管安装目录 | `${XDG_DATA_HOME:-$HOME/.local/share}/dsh-cli`（软链 `~/.local/bin/dst`） | 由 `dst update` / `install.sh` 管理 |
+| DSH 全局补丁 | `~/.dsh/cordis.patch.yml` | **严禁修改** |
+| `dsh-cli` 私有 Profile | `~/.dsh/profiles/dsh-cli/` | **严禁手改**（由 `dst` 启动时自动维护） |
+
+### 凭据与配置红线
+
+1. **严禁明文密钥落盘**：任何 `settings.json`、`cli.json`、`mcp.json` 中不得写入真实 API Key 或 Token；Provider 使用 `apiKeyEnv` 指定环境变量名（由 `~/.dsh/.credentials.yaml` 或进程环境变量提供），MCP 使用 `${VAR}` 模板（由 `dst` 自动编译为 `${credential:VAR}`）。
+2. **五级配置优先级**：`CLI 参数` > `DSH_CLI_* 环境变量` > `项目配置` > `用户 settings.json` > `DSH 默认`。单次 CLI/环境变量覆写处于 `ephemeral` 模式，不会回写 `settings.json`。
+
+---
+
+## 3. 高频任务流程
+
+### 3.1 账号认证与默认回退 Provider（DeepSeek OAuth）
+
+> 当前状态：DeepSeek OAuth 支持正在接入中（待功能分支合并后补充具体命令与交互步骤）。
+>
+> 定位：作为面向新用户的默认回退 Provider，支持通过 DeepSeek 账号授权后直接开始对话，随后即可借助本手册由 Agent 协助添加其他自定义模型与工具配置。
+
+### 3.2 添加或修改模型提供商（Provider）与默认模型
+
+- **推荐方式（交互式，安全写凭据）**：让用户在终端独立运行：
+  - `dst setting provider` — 添加内置或自定义兼容网关，并安全录入 API Key（掩码写入 `~/.dsh/.credentials.yaml`）。
+  - `dst setting default` — 配置默认模型、推理强度、权限预设与模式。
+- **文件编辑方式（Agent 可直接协助）**：编辑 `$DSH_HOME/config/dsh-cli/settings.json`，最小结构示例：
+  ```json
+  {
+    "version": 1,
+    "defaults": {
+      "provider": "my-provider",
+      "model": "model-id",
+      "effort": "medium"
+    },
+    "providers": {
+      "my-provider": {
+        "displayName": "My Provider",
+        "api": "openai-completions",
+        "baseURL": "https://api.example.com/v1",
+        "apiKeyEnv": "MY_PROVIDER_API_KEY",
+        "models": ["model-id"]
+      }
+    }
+  }
+  ```
+  完成后提醒用户通过 `dst setting provider` 写入对应 `MY_PROVIDER_API_KEY` 凭据（或在启动时导出同名环境变量并附加 `--env-credentials`）。
+- **会话内临时切换**：使用 `/models`、`/effort`、`/permission`、`/mode`、`/plan`。
+
+### 3.3 配置 MCP 服务
+
+1. 项目级 MCP 优先写入 `.dsh/mcp.json`（或兼容共享的 `.agents/mcp.json` / `.mcp.json`）；跨项目共享写入 `~/.agents/mcp.json`。
+2. 敏感 Header / Env 一律写成 `${ENV_NAME}` 占位符，由 `dst` 启动时零明文编译。
+3. 会话内用 `/mcp` 查看生效服务与来源层，用 `/mcp restart <name>` 热重启单个服务；若与 DSH 全局 `cordis.patch.yml` 同名，DSH 原生配置优先。
+
+### 3.4 更新与卸载
+
+- **日常更新**：运行 `dst update`（自动拉取线上最新 `install.sh`，执行 `git merge --ff-only` 与构建；若当前运行在开发者自定义仓库目录会触发保护提示）。
+- **一键重装/更新**：
+  `curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash`
+- **仅卸载 `dsh-cli`**：
+  `curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall`
+  （只删除托管目录与 `dst` 软链，**保留 `dsh` 本体与 `~/.dsh/` 配置**。）
+
+---
+
+## 4. 排错决策树
+
+| 现象 | 排查步骤 |
+| :--- | :--- |
+| 提示找不到 `dsh` 或版本不兼容 | 检查 `dsh --version` 是否在兼容范围（`>=0.3.0-rc.0 <0.4.0`）；缺失时运行 `npm install -g @deepseek-ai/dsh@0.3.0-rc.4` 或重新运行 `install.sh`。 |
+| 修改了模型/配置但未生效 | 运行 `dst setting path` 查看实际命中的配置文件；检查是否被更高的 CLI 参数、`DSH_CLI_*` 环境变量或项目 `.dsh/cli.json` 覆盖。 |
+| 凭据认证失败 / 401 | 确认 `apiKeyEnv` 名称拼写一致；运行 `dst setting provider` 检查凭据是否已配置；若依赖 shell 环境变量，确认未忘记 `--env-credentials`。 |
+| MCP 服务未出现或连接失败 | 会话内执行 `/mcp` 查看状态与来源层；确认 JSON 格式合法且包含 `transport`（`stdio` 或 `streamable-http`）；执行 `/mcp restart <name>` 重试。 |
+| 技能未出现在 `/` 补全中 | 确认技能位于项目 `.dsh/skills` / `.agents/skills` 或全局 `~/.dsh/skills` / `~/.agents/skills`，且 `SKILL.md` 包含合法 YAML frontmatter（`name`、`description`）。 |
+| 界面闪烁、配色异常或快捷键异常 | 建议使用支持 Truecolor 与 DEC Mode 2026 的现代终端（如 Ghostty）；`Ctrl+T` 展开过程详单，`Ctrl+L` 打开引用批注分栏，`Shift+Tab` 切换常用权限。 |

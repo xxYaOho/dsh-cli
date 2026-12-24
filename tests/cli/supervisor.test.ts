@@ -4,7 +4,12 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { parseCliArgs } from '../../dist/cli/args.js'
-import { DshSupervisor, SupervisorError } from '../../dist/cli/supervisor.js'
+import {
+  DshSupervisor,
+  SupervisorError,
+  classifyDshVersion,
+  probeDshVersion,
+} from '../../dist/cli/supervisor.js'
 
 const NDJSON_MODULE = path.resolve(import.meta.dirname, '../../dist/protocol/ndjson.js')
 
@@ -407,6 +412,47 @@ await server.listen()
       hasWebServer: false,
       llmDisabled: true,
     })
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('classifyDshVersion and probeDshVersion enforce >=0.3.0-rc.0 <0.4.0 (excluding 0.4.0-alpha.*) and report clear hints', () => {
+  assert.equal(classifyDshVersion('0.3.0-rc.0'), 'compatible')
+  assert.equal(classifyDshVersion('0.3.0-rc.4'), 'compatible')
+  assert.equal(classifyDshVersion('0.3.0'), 'compatible')
+  assert.equal(classifyDshVersion('0.3.9'), 'compatible')
+  assert.equal(classifyDshVersion('0.2.9'), 'too-old')
+  assert.equal(classifyDshVersion('0.3.0-alpha.1'), 'too-old')
+  assert.equal(classifyDshVersion('0.4.0-alpha.1'), 'too-new')
+  assert.equal(classifyDshVersion('0.4.0'), 'too-new')
+  assert.equal(classifyDshVersion('dev-build'), 'unknown')
+
+  const tmp = makeTempDir('dsh-probe-')
+  try {
+    const mkBin = (name: string, ver: string) => {
+      const p = path.join(tmp, name)
+      fs.writeFileSync(p, `#!/usr/bin/env bash\necho "${ver}"\n`, { mode: 0o755 })
+      return p
+    }
+    const okRes = probeDshVersion(mkBin('dsh-ok', '0.3.0-rc.4'))
+    assert.equal(okRes.version, '0.3.0-rc.4')
+    assert.equal(okRes.warning, undefined)
+
+    const oldRes = probeDshVersion(mkBin('dsh-old', '0.2.0'))
+    assert.match(oldRes.warning ?? '', /older than supported range/)
+    assert.match(oldRes.warning ?? '', /dst update --upgrade-dsh/)
+
+    const newRes = probeDshVersion(mkBin('dsh-new', '0.4.0-alpha.1'))
+    assert.match(newRes.warning ?? '', /newer than tested range/)
+
+    assert.throws(
+      () => probeDshVersion(path.join(tmp, 'nonexistent-dsh')),
+      (err: unknown) =>
+        err instanceof SupervisorError &&
+        err.code === 'DSH_NOT_FOUND' &&
+        /dst itself is intact/.test(err.message),
+    )
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

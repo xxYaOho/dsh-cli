@@ -84,6 +84,65 @@ function readLogTail(logPath: string, maxBytes = 4096): string {
   }
 }
 
+export const DSH_COMPAT_MIN = '0.3.0-rc.0'
+export const DSH_COMPAT_MAX_EXCLUSIVE = '0.4.0'
+export const DSH_RECOMMENDED_VERSION = '0.3.0-rc.4'
+
+interface ParsedSemver {
+  readonly major: number
+  readonly minor: number
+  readonly patch: number
+  readonly pre: readonly (number | string)[]
+}
+
+function parseSemver(input: string): ParsedSemver | null {
+  const match = /(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?/.exec(input)
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre: match[4] ? match[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+  }
+}
+
+function compareSemver(a: ParsedSemver, b: ParsedSemver): number {
+  if (a.major !== b.major) return a.major - b.major
+  if (a.minor !== b.minor) return a.minor - b.minor
+  if (a.patch !== b.patch) return a.patch - b.patch
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const len = Math.max(a.pre.length, b.pre.length)
+  for (let i = 0; i < len; i += 1) {
+    if (i >= a.pre.length) return -1
+    if (i >= b.pre.length) return 1
+    const x = a.pre[i]!
+    const y = b.pre[i]!
+    if (x === y) continue
+    const xNum = typeof x === 'number'
+    const yNum = typeof y === 'number'
+    if (xNum && yNum) return x - y
+    if (xNum) return -1
+    if (yNum) return 1
+    return x < y ? -1 : 1
+  }
+  return 0
+}
+
+export type DshVersionCompatStatus = 'compatible' | 'too-old' | 'too-new' | 'unknown'
+
+export function classifyDshVersion(rawVersion: string): DshVersionCompatStatus {
+  const cur = parseSemver(rawVersion)
+  const min = parseSemver(DSH_COMPAT_MIN)
+  const max = parseSemver(DSH_COMPAT_MAX_EXCLUSIVE)
+  if (!cur || !min || !max) return 'unknown'
+  if (compareSemver(cur, min) < 0) return 'too-old'
+  const effectiveMax: ParsedSemver = max.pre.length === 0 ? { ...max, pre: [0] } : max
+  if (compareSemver(cur, effectiveMax) >= 0) return 'too-new'
+  return 'compatible'
+}
+
 export function probeDshVersion(dshBin: string): { version: string; warning?: string } {
   try {
     const out = execFileSync(dshBin, ['--version'], {
@@ -92,17 +151,35 @@ export function probeDshVersion(dshBin: string): { version: string; warning?: st
       stdio: ['ignore', 'pipe', 'pipe'],
     }).trim()
     const version = out.split(/\r?\n/)[0]?.trim() || 'unknown'
-    if (!/^0\.3\.0-rc\./.test(version)) {
+    const status = classifyDshVersion(version)
+    if (status === 'too-old') {
       return {
         version,
-        warning: `Detected dsh version "${version}" (tested baseline: 0.3.0-rc.*); proceeding with best-effort compatibility.`,
+        warning:
+          `Detected dsh "${version}", older than supported range (>=${DSH_COMPAT_MIN} <${DSH_COMPAT_MAX_EXCLUSIVE}); ` +
+          `proceeding best-effort. Run "dst update --upgrade-dsh" or "npm install -g @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if issues occur.`,
+      }
+    }
+    if (status === 'too-new') {
+      return {
+        version,
+        warning:
+          `Detected dsh "${version}", newer than tested range (>=${DSH_COMPAT_MIN} <${DSH_COMPAT_MAX_EXCLUSIVE}); ` +
+          `proceeding best-effort. Run "dst update" or switch to "@deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}" if incompatibilities occur.`,
+      }
+    }
+    if (status === 'unknown') {
+      return {
+        version,
+        warning: `Detected unrecognized dsh version "${version}" (tested range: >=${DSH_COMPAT_MIN} <${DSH_COMPAT_MAX_EXCLUSIVE}); proceeding with best-effort compatibility.`,
       }
     }
     return { version }
   } catch (err) {
     throw new SupervisorError(
       'DSH_NOT_FOUND',
-      `Failed to execute "${dshBin} --version": ${(err as Error).message}`,
+      `Failed to execute backend "${dshBin} --version": ${(err as Error).message}\n` +
+        `Hint: dst itself is intact; verify "${dshBin} --version" or install @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}.`,
       { cause: err },
     )
   }
@@ -163,6 +240,13 @@ async function killProcessGroup(pgid: number, sigtermGraceMs: number): Promise<v
 
 const TRANSIENT_SOCKET_ERRNO = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN'])
 
+function formatBackendDiagnosticHint(logPath: string): string {
+  return (
+    `\nHint: dst itself is intact; the backend "dsh" process failed to start. ` +
+    `Verify "dsh --version", inspect ${logPath}, or reinstall @deepseek-ai/dsh@${DSH_RECOMMENDED_VERSION}.`
+  )
+}
+
 async function waitForSocketAndConnect(
   socketPath: string,
   child: ChildProcess,
@@ -176,7 +260,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'SPAWN_FAILED',
-        `Backend spawn failed: ${spawnErr.message}${tail ? `\n${tail}` : ''}`,
+        `Backend spawn failed: ${spawnErr.message}${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
         { logPath, logTail: tail, cause: spawnErr },
       )
     }
@@ -184,7 +268,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'BACKEND_EXITED_EARLY',
-        `Backend exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})${tail ? `\n${tail}` : ''}`,
+        `Backend exited before ready (code=${String(child.exitCode)}, signal=${String(child.signalCode)})${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
         { logPath, logTail: tail },
       )
     }
@@ -192,7 +276,7 @@ async function waitForSocketAndConnect(
       const tail = readLogTail(logPath)
       throw new SupervisorError(
         'STARTUP_TIMEOUT',
-        `Timed out waiting for backend socket at ${socketPath}${tail ? `\n${tail}` : ''}`,
+        `Timed out waiting for backend socket at ${socketPath}${tail ? `\n${tail}` : ''}${formatBackendDiagnosticHint(logPath)}`,
         { logPath, logTail: tail },
       )
     }
