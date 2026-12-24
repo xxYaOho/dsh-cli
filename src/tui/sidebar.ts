@@ -24,7 +24,6 @@ export type QuoteActionKind = 'select' | 'all'
 export const SIDEBAR_SPLIT_MIN_COLS = 100
 export const SIDEBAR_MIN_WIDTH = 36
 export const SIDEBAR_MIN_MAIN_WIDTH = 52
-export const SIDEBAR_COMPACT_COLS = 60
 
 const RESET = '\x1b[0m'
 const BOLD = '\x1b[1m'

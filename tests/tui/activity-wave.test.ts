@@ -7,7 +7,6 @@ import {
   classifyToolActivity,
   extractThinkingHeadline,
   renderBeachSurfWaveAtPhase,
-  renderBeachSurfWave,
   renderShimmerLabel,
   type ActivityGroup,
 } from '../../dist/tui/activity-wave.js'
@@ -77,30 +76,33 @@ test('extractThinkingHeadline returns the first markdown heading', () => {
   assert.equal(extractThinkingHeadline('no heading here'), undefined)
 })
 
-test('B1 Gentle Surf renders six cells, changes frames and separates four rhythms', () => {
+test('B1 Gentle Surf at-phase renders six cells, animates, and separates rhythms and themes', () => {
   const groups: ActivityGroup[] = ['thinking', 'exploring', 'acting', 'waiting']
   for (const group of groups) {
-    const frames = Array.from({ length: 18 }, (_, tick) => renderBeachSurfWave(tick, group))
-    assert.ok(new Set(frames).size > 1, `${group} must animate`)
-    for (const frame of frames) assert.equal(visibleWidth(frame), 6, group)
+    const plainFrames = Array.from({ length: 18 }, (_, i) =>
+      stripTerminalSequences(renderBeachSurfWaveAtPhase(i / 18, group)),
+    )
+    assert.ok(new Set(plainFrames).size > 1, `${group} must animate across phase`)
+    for (const frame of plainFrames) assert.equal(visibleWidth(frame), 6, group)
   }
 
   for (const invalid of [Number.NaN, Number.POSITIVE_INFINITY, -10]) {
-    assert.equal(visibleWidth(renderBeachSurfWave(invalid, 'thinking')), 6)
+    assert.equal(visibleWidth(renderBeachSurfWaveAtPhase(invalid, 'thinking')), 6)
   }
 
-  const firstColor = (group: ActivityGroup): string | undefined =>
-    /\x1b\[(?:1;)?38;2;[0-9;]+m/.exec(renderBeachSurfWave(0, group))?.[0]
-  assert.notEqual(firstColor('thinking'), firstColor('exploring'))
-  assert.notEqual(firstColor('exploring'), firstColor('acting'))
-  assert.notEqual(firstColor('acting'), firstColor('thinking'))
-
-  const exploringPlain = Array.from({ length: 100 }, (_, tick) => stripTerminalSequences(renderBeachSurfWave(tick, 'exploring')))
-  const waitingPlain = Array.from({ length: 100 }, (_, tick) => stripTerminalSequences(renderBeachSurfWave(tick, 'waiting')))
+  const exploringPlain = Array.from({ length: 18 }, (_, i) =>
+    stripTerminalSequences(renderBeachSurfWaveAtPhase(i / 18, 'exploring')),
+  )
+  const waitingPlain = Array.from({ length: 18 }, (_, i) =>
+    stripTerminalSequences(renderBeachSurfWaveAtPhase(i / 18, 'waiting')),
+  )
   assert.notDeepEqual(exploringPlain, waitingPlain)
 
-  const firstRepeat = (frames: readonly string[]): number => frames.findIndex((frame, index) => index > 0 && frame === frames[0])
-  assert.notEqual(firstRepeat(exploringPlain), firstRepeat(waitingPlain))
+  const waveColor = (group: ActivityGroup): string | undefined =>
+    /\x1b\[(?:1;)?38;2;[0-9;]+m/.exec(renderBeachSurfWaveAtPhase(0.2, group))?.[0]
+  assert.notEqual(waveColor('thinking'), waveColor('exploring'))
+  assert.notEqual(waveColor('exploring'), waveColor('acting'))
+  assert.notEqual(waveColor('acting'), waveColor('thinking'))
 })
 
 function truecolorRgbChannels(frame: string): Array<[number, number, number]> {

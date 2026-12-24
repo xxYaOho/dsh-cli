@@ -121,92 +121,6 @@ function paintCells(grid: readonly (readonly boolean[])[], brightness: readonly 
     .join('')
 }
 
-function renderBeachSurf(tick: number, theme: WaveTheme, crestScale: number): string {
-  const cols = 12
-  const grid = Array.from({ length: 4 }, () => Array<boolean>(cols).fill(false))
-  const brightness = Array<number>(cols).fill(0)
-  const cycle = Math.max(18, Math.round(34 / theme.speed))
-  const phase = (tick % cycle) / cycle
-
-  if (phase < 0.48) {
-    const progress = easeOutCubic(phase / 0.48)
-    const crestX = -1.5 + progress * (cols + 1)
-    const crestHeight = (2.6 + 1.15 * Math.sin(progress * Math.PI * 0.85)) * crestScale
-    for (let x = 0; x < cols; x += 1) {
-      const distance = x - crestX
-      if (distance > 1.2) {
-        if (x === 0) {
-          grid[3]![x] = true
-          brightness[x] = 0.08
-        }
-        continue
-      }
-      let height = 0
-      let glow = 0
-      if (distance >= -0.8) {
-        const face = clamp01(1 - (distance + 0.8) / 2)
-        height = crestHeight * face
-        glow = 0.72 + 0.28 * face
-      } else {
-        const tail = Math.exp(distance / 4.2)
-        height = Math.max(0.85, crestHeight * (0.28 + 0.72 * tail))
-        glow = 0.12 + 0.68 * tail
-      }
-      const dots = Math.min(4, Math.max(1, Math.round(height)))
-      for (let dot = 0; dot < dots; dot += 1) grid[3 - dot]![x] = true
-      brightness[x] = glow
-    }
-  } else if (phase < 0.66) {
-    const progress = (phase - 0.48) / 0.18
-    const reach = cols - 1 - progress * 0.4
-    for (let x = 0; x < cols; x += 1) {
-      const nearShore = clamp01((x - (cols - 5)) / 5)
-      const height = x <= reach ? Math.max(1, Math.round((1 - progress * 0.55) * (1.3 + 1.5 * nearShore))) : 0
-      for (let dot = 0; dot < height; dot += 1) grid[3 - dot]![x] = true
-      if (progress < 0.42 && x === cols - 2) {
-        const sprayRow = (x + Math.floor(progress * 4)) % 2 === 0 ? 1 : 0
-        grid[sprayRow]![x] = true
-      }
-      brightness[x] = clamp01(0.25 + 0.75 * nearShore * (1 - progress * 0.35))
-    }
-  } else if (phase < 0.9) {
-    const progress = easeInOutSine((phase - 0.66) / 0.24)
-    const edge = (cols - 1) * (1 - progress * 0.88)
-    for (let x = 0; x <= Math.floor(edge); x += 1) {
-      const distance = edge - x
-      grid[3]![x] = true
-      if (distance > 4 && progress < 0.45 && x < 4) grid[2]![x] = true
-      const rim = Math.exp(-distance / 1.8)
-      brightness[x] = clamp01((0.12 + 0.55 * rim) * (1 - progress * 0.65))
-    }
-  } else {
-    const progress = (phase - 0.9) / 0.1
-    for (let x = 0; x < 2; x += 1) {
-      grid[3]![x] = true
-      brightness[x] = 0.08 + 0.12 * progress
-    }
-  }
-
-  return paintCells(grid, brightness, theme)
-}
-
-function renderCalmSwell(tick: number, theme: WaveTheme): string {
-  const cols = 12
-  const grid = Array.from({ length: 4 }, () => Array<boolean>(cols).fill(false))
-  const brightness = Array<number>(cols).fill(0)
-  const cycle = Math.max(24, Math.round(52 / theme.speed))
-  const phase = ((tick % cycle) / cycle) * Math.PI * 2
-
-  for (let x = 0; x < cols; x += 1) {
-    const primary = (Math.sin(x * 0.72 - phase) + 1) / 2
-    const secondary = (Math.sin(x * 0.31 - phase * 0.5 + 1.2) + 1) / 2
-    grid[3]![x] = true
-    if (primary * 0.72 + secondary * 0.28 > 0.37) grid[2]![x] = true
-    brightness[x] = 0.16 + 0.54 * primary
-  }
-  return paintCells(grid, brightness, theme)
-}
-
 interface WaveShape {
   heights: number[]
   glow: number[]
@@ -343,14 +257,6 @@ export function renderBeachSurfWaveAtPhase(
   const calm = calmSwellShape(normalized)
   if (calmMix >= 1) return rasterizeShape(calm, theme)
   return rasterizeShape(blendShapes(surf, calm, calmMix), theme)
-}
-
-export function renderBeachSurfWave(tick: number, group: ActivityGroup): string {
-  const frame = normalizeTick(tick)
-  const theme = THEMES[group]
-  if (group === 'waiting') return renderCalmSwell(frame, theme)
-  const crestScale = group === 'exploring' ? 0.78 : group === 'acting' ? 1.22 : 1
-  return renderBeachSurf(frame, theme, crestScale)
 }
 
 export function renderShimmerLabel(label: string, tick: number, group: ActivityGroup): string {

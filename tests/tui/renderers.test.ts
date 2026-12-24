@@ -15,15 +15,12 @@ import {
   renderScrollToEndIndicator,
   FileDiffComponent,
   TranscriptContainer,
-  ViewportSpacer,
   WAITING_HOLD_MS,
-  WindowedToolBox,
   type MutableBandBudget,
 } from '../../dist/tui/renderers.js'
 import { computeLineChanges as computeDiffLinesRef } from '../../dist/tui/diff-lines.js'
 import {
   classifyToolActivity,
-  renderBeachSurfWave,
   renderBeachSurfWaveAtPhase,
 } from '../../dist/tui/activity-wave.js'
 import { BannerHeader } from '../../dist/tui/banner.js'
@@ -39,8 +36,6 @@ import {
 import {
   ApprovalCard,
   QuestionCard,
-  buildEffortItems,
-  buildPermissionItems,
   InlineCardSlot,
   showEffortSelector,
   showModelSelector,
@@ -51,7 +46,6 @@ import {
 import { DshEditor } from '../../dist/tui/autocomplete.js'
 import type {
   FileDiff,
-  ReasoningEffortOption,
   RuntimeInitResult,
   StatusSnapshot,
 } from '../../dist/protocol/types.js'
@@ -192,9 +186,9 @@ test('AltScreen budget reserves >=1 ScrollView row for rows 2..40 and StatusBar 
   }
 })
 
-test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox, FileDiff, StatusBar, cards all fit', () => {
+test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, LiveActivityBar, FileDiff, StatusBar, cards all fit', () => {
   const banner = new BannerHeader({ version: '0.1.0', status, init })
-  const toolbox = new WindowedToolBox()
+  const toolbox = new LiveActivityBar()
   toolbox.toolStarted('c1', 'edit_工具🔧', '{"path":"很长的中文路径/文件名称/子目录/file-name-with-very-long-token.ts"}')
   toolbox.toolCallDelta('c2', 'bash_执行🚀', '{"command":"echo 中文与emoji👋🏽混合输出测试很长的命令参数"}')
 
@@ -236,8 +230,8 @@ test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, WindowedToolBox
   }
 })
 
-test('WindowedToolBox compatibility export obeys maxRows 0/positive, caps at 1 row, exposes activeCount and clears on finish', () => {
-  const box = new WindowedToolBox()
+test('LiveActivityBar maxRows setting, activeCount and clear semantics', () => {
+  const box = new LiveActivityBar()
   assert.ok(box instanceof LiveActivityBar)
   for (let i = 0; i < 20; i++) box.toolCallDelta(`t${i}`, `tool_${i}`, `{"arg":${i}}`)
   box.setMaxRows(5)
@@ -434,8 +428,6 @@ test('FileDiffComponent renders path header and +/- colored lines', () => {
   assert.ok(comp.render(80).some((l) => l.includes('\x1b[38;5;2m')))
 })
 
-
-
 test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, /permission (auto risk), /resume', () => {
   const mt = new MemoryTerminal(100, 30)
   const tui = new TuiMainScreen(mt)
@@ -531,10 +523,6 @@ test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, 
     tui.renderNow()
     assert.equal(seenOptions[6]?.anchor, 'bottom-left')
 
-    const permItems = buildPermissionItems(init.permissions)
-    assert.ok(permItems.some((i) => i.description?.includes('风险')))
-    const effortItems = buildEffortItems([{ id: 'opaque-xyz-123', name: '定制档' } as ReasoningEffortOption])
-    assert.equal(effortItems[0]?.value, 'opaque-xyz-123')
   } finally {
     tui.stop()
   }
@@ -807,7 +795,6 @@ test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, pa
   assert.ok(thinkPlain.includes('Thinking'), thinkPlain)
   assert.ok(thinkPlain.includes('分析排版层级'), thinkPlain)
   assert.ok(thinkPlain.includes('(0s · esc to interrupt)'), thinkPlain)
-  assert.ok(thinkPlain.includes(renderBeachSurfWave(Math.floor(clock / 80), 'thinking').replace(/\x1b\[[0-9;]*m/g, '')) || visibleWidth(sliceByColumn(thinkRaw, 0, 6)) === 6)
   assert.equal(visibleWidth(sliceByColumn(thinkRaw, 0, 6)), 6, 'wave occupies exactly 6 visible columns')
   const firstWave = stripTerminalSequences(sliceByColumn(thinkRaw, 0, 6))
   bar.advanceTick()
@@ -1028,71 +1015,6 @@ test('skill activity extracts its readable name for the activity bar without exp
   const plain = stripTerminalSequences(bar.render(80)[0] ?? '')
   assert.ok(plain.includes('skill · yes-wiki'), plain)
   assert.ok(!plain.includes('<skill_content'), plain)
-})
-
-test('ViewportSpacer high-water pinning: initial bottom fill, shrink refill, growth swallow, resize reset and manual reset()', () => {
-  let rows = 20
-  let top = 4
-  let bottom = 4
-  const spacer = new ViewportSpacer(
-    () => rows,
-    () => top,
-    () => bottom,
-  )
-
-  // Initial short content pads to terminal rows so bottom dock lands on last row
-  let pad = spacer.render(80).length
-  assert.equal(top + pad + bottom, 20)
-
-  // Shrink below one screen also pads to terminal rows
-  top = 6
-  bottom = 3
-  pad = spacer.render(80).length
-  assert.equal(top + pad + bottom, 20)
-
-  // Content exceeds screen: high water rises and spacer vanishes (or shrinks inside fixed total)
-  top = 40
-  bottom = 8
-  assert.equal(spacer.render(80).length, 0) // total = 48 high water
-  bottom = 3 // bottom band shrinks from 8 to 3
-  pad = spacer.render(80).length
-  assert.equal(pad, 5, 'bottom shrink refills spacer so total stays at high water 48')
-  assert.equal(top + pad + bottom, 48)
-
-  // Growth swallows spacer first instead of pushing extra blank lines into scrollback
-  top = 44
-  bottom = 3 // contentTotal = 47 < 48 -> pad = 1
-  assert.equal(spacer.render(80).length, 1)
-  top = 46
-  bottom = 3 // contentTotal = 49 > 48 -> pad = 0, high water = 49
-  assert.equal(spacer.render(80).length, 0)
-
-  // Width resize resets high water to current terminal rows
-  top = 10
-  bottom = 4
-  pad = spacer.render(100).length
-  assert.equal(pad, 20 - 14, `width resize resets high water to rows: got pad ${pad}`)
-
-  // Height resize resets high water to new rows
-  rows = 30
-  pad = spacer.render(100).length
-  assert.equal(top + pad + bottom, 30)
-  rows = 20
-  top = 8
-  bottom = 4
-  pad = spacer.render(100).length
-  assert.equal(top + pad + bottom, 20)
-
-  // reset() clears high water for /clear session reset
-  top = 30
-  bottom = 4
-  assert.equal(spacer.render(100).length, 0) // high water -> 34
-  spacer.reset()
-  top = 3
-  bottom = 4
-  pad = spacer.render(100).length
-  assert.equal(pad, 20 - 7, `manual reset() restores viewport-only padding: got ${pad}`)
-  assert.deepEqual([...spacer.render(100)], Array<string>(13).fill(''))
 })
 
 function extractTruecolorCodes(line: string): string[] {

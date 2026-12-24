@@ -19,7 +19,7 @@ import {
   renderShimmerLabel,
   type ActivityGroup,
 } from './activity-wave.js'
-import { markdownTheme, paint, paintUserBand, semantic } from './theme.js'
+import { markdownTheme, paint, semantic } from './theme.js'
 
 export { computeLineChanges, type DiffLine } from './diff-lines.js'
 
@@ -147,10 +147,6 @@ class ImmutableBlock implements Component {
   }
 }
 
-export function createImmutableBlock(lines: readonly string[], wrap = true): Component {
-  return new ImmutableBlock(lines, wrap)
-}
-
 class BlankSeparatorBlock extends ImmutableBlock {
   constructor() {
     super([''], false)
@@ -182,10 +178,10 @@ class UserMessageBlock implements Component {
       for (const seg of segments) {
         const prefix = firstRow ? semantic.userPrefix('› ') : '  '
         firstRow = false
-        out.push(paintUserBand(truncateToWidth(prefix + semantic.bold(seg), w, ''), w))
+        out.push(truncateToWidth(prefix + semantic.bold(seg), w, ''))
       }
     }
-    if (out.length === 0) out.push(paintUserBand('', w))
+    if (out.length === 0) out.push('')
     this.cachedWidth = w
     this.cached = out
     return out
@@ -729,8 +725,6 @@ export class LiveActivityBar implements Component {
   }
 }
 
-export class WindowedToolBox extends LiveActivityBar {}
-
 const MAX_DIFF_BODY_LINES = 120
 
 export class FileDiffComponent implements Component {
@@ -774,42 +768,4 @@ export class FileDiffComponent implements Component {
 
 export function textBlock(text: string): Component {
   return new Text(text)
-}
-
-export class ViewportSpacer implements Component {
-  private lastWidth = -1
-  private lastRows = -1
-  private highWaterTotalRows = 0
-
-  constructor(
-    private readonly getTerminalRows: () => number,
-    private readonly getTopRows: (width: number) => number,
-    private readonly getBottomRows: (width: number) => number,
-  ) {}
-
-  invalidate(): void {}
-
-  reset(): void {
-    this.lastWidth = -1
-    this.lastRows = -1
-    this.highWaterTotalRows = 0
-  }
-
-  render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
-    const rows = Math.max(0, Math.floor(this.getTerminalRows()))
-    if (w !== this.lastWidth || rows !== this.lastRows) {
-      this.lastWidth = w
-      this.lastRows = rows
-      this.highWaterTotalRows = rows
-    }
-    if (rows <= 0) return []
-    const top = Math.max(0, Math.floor(this.getTopRows(w)))
-    const bottom = Math.max(0, Math.floor(this.getBottomRows(w)))
-    const contentTotal = top + bottom
-    const targetTotal = Math.max(rows, this.highWaterTotalRows, contentTotal)
-    this.highWaterTotalRows = targetTotal
-    const pad = Math.max(0, targetTotal - contentTotal)
-    return pad > 0 ? Array<string>(pad).fill('') : []
-  }
 }

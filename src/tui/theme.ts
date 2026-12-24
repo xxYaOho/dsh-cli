@@ -7,7 +7,6 @@ import {
   type MarkdownTheme,
   type SelectListTheme,
   type TerminalColorMode,
-  visibleWidth,
   type TextAttributes,
 } from '@earendil-works/pi-tui'
 
@@ -67,11 +66,6 @@ export const semantic = {
   cyanHex: (s: string) => paint(s, { color: '#58a6ff' }),
   userPrefix: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX, bold: true }),
   processMuted: (s: string) => paint(s, { color: 8 }),
-}
-
-export function paintUserBand(line: string, width: number): string {
-  const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
-  return visibleWidth(line) > w ? line : line
 }
 
 export const markdownTheme: MarkdownTheme = {

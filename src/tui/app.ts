@@ -52,7 +52,7 @@ import {
   computeMutableBandBudget,
   renderScrollToEndIndicator,
   TranscriptContainer,
-  WindowedToolBox,
+  LiveActivityBar,
   type MutableBandBudget,
 } from './renderers.js'
 import { StreamCoalescer } from './stream-coalescer.js'
@@ -124,7 +124,7 @@ export class DshTuiApp {
   readonly transcript: TranscriptContainer
   readonly scrollView: ScrollView
   readonly bottomDock: Container
-  readonly toolBox: WindowedToolBox
+  readonly toolBox: LiveActivityBar
   readonly statusBar: StatusBar
   readonly quoteStore: QuoteStore = new QuoteStore()
 
@@ -225,7 +225,7 @@ export class DshTuiApp {
       this.applyAssistantDeltaText(chunk)
       this.scheduleRender()
     }, 40)
-    this.toolBox = new WindowedToolBox()
+    this.toolBox = new LiveActivityBar()
     this.statusBar = new StatusBar(this.currentStatus)
     this.lastBudget = computeMutableBandBudget(terminal.rows, {})
 
@@ -363,7 +363,7 @@ export class DshTuiApp {
     this.spinnerTimer = setInterval(() => {
       if (!this.runningState || this.splitActive || this.inspectorActive || this.aboutActive) return
       this.statusBar.advanceSpinner()
-      this.advanceActivityTick()
+      this.toolBox.advanceTick()
       this.tui.requestRender()
     }, 80)
     this.spinnerTimer.unref()
@@ -1891,11 +1891,6 @@ export class DshTuiApp {
     for (let index = this.deferredMainOps.length - 1; index >= 0; index -= 1) {
       if (this.deferredMainOps[index]?.kind === 'card') this.deferredMainOps.splice(index, 1)
     }
-  }
-
-  private advanceActivityTick(): void {
-    const activity = this.toolBox as WindowedToolBox & { advanceTick?: () => void }
-    activity.advanceTick?.()
   }
 
   private scheduleRender(): void {

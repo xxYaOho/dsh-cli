@@ -743,24 +743,6 @@ function mountOverlay(
   return { handle, list: component, close }
 }
 
-export function buildModeItems(
-  modes: readonly AgentModeEntry[],
-  currentMode: string | undefined,
-): SelectItem[] {
-  const active = currentMode ?? 'standard'
-  return modes.map((m) => {
-    const isCurrent = m.id === active
-    const parts = [m.name]
-    if (m.description) parts.push(m.description)
-    parts.push(isCurrent ? '当前模式' : '切换将创建新会话')
-    return {
-      value: m.id,
-      label: m.id,
-      description: parts.join(' · '),
-    }
-  })
-}
-
 export function showModeSelector(
   tui: TUI,
   modes: readonly AgentModeEntry[],
@@ -823,23 +805,6 @@ export function showModelSelector(
   return ctrl
 }
 
-export function buildEffortItems(efforts: readonly ReasoningEffortOption[]): SelectItem[] {
-  if (efforts.length === 0) {
-    return [
-      {
-        value: '__effort_unsupported__',
-        label: '当前模型不支持 effort 调节',
-        description: '该模型无可用 ReasoningEffortOption',
-      },
-    ]
-  }
-  return efforts.map((e) => ({
-    value: e.id,
-    label: e.name,
-    description: [e.id, e.description].filter(Boolean).join(' · '),
-  }))
-}
-
 export function showEffortSelector(
   tui: TUI,
   efforts: readonly ReasoningEffortOption[],
@@ -866,17 +831,6 @@ export function showEffortSelector(
 
 export const AUTO_PERMISSION_RISK_TEXT = '风险提示：auto 自动审查会代你放行部分工具操作'
 const AUTO_PERMISSION_RISK_TEXT_EN = 'Warning: auto-review may approve certain tool actions automatically'
-
-export function buildPermissionItems(permissions: readonly PermissionCatalogEntry[]): SelectItem[] {
-  return permissions.map((p) => {
-    const risk = p.name === 'auto' ? ` ⚠ ${AUTO_PERMISSION_RISK_TEXT}` : ''
-    return {
-      value: p.name,
-      label: p.label ? `${p.label} (${p.name})` : p.name,
-      description: `${p.description ?? ''}${risk}`.trim(),
-    }
-  })
-}
 
 export function showPermissionSelector(
   tui: TUI,
