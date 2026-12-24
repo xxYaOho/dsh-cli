@@ -16,9 +16,27 @@ if (failOncePath !== undefined && !fs.existsSync(failOncePath)) {
 const delay = Number(delayText ?? '0')
 if (Number.isFinite(delay) && delay > 0) await new Promise((resolve) => setTimeout(resolve, delay))
 
-const sdkModule = path.join(dshRoot, 'node_modules', '@modelcontextprotocol', 'server', 'dist', 'index.mjs')
-const stdioModule = path.join(dshRoot, 'node_modules', '@modelcontextprotocol', 'server', 'dist', 'stdio.mjs')
-const zodModule = path.join(dshRoot, 'node_modules', 'zod', 'index.js')
+function resolveDependency(dshRoot, packageName, relativeFile) {
+  const searched = []
+  let cursor = path.resolve(dshRoot)
+  for (;;) {
+    const nodeModulesDir = path.basename(cursor) === 'node_modules' ? cursor : path.join(cursor, 'node_modules')
+    const candidate = path.join(nodeModulesDir, packageName, relativeFile)
+    searched.push(candidate)
+    if (fs.existsSync(candidate)) return candidate
+    const parent = path.dirname(cursor)
+    if (parent === cursor) break
+    cursor = parent
+  }
+  throw new Error(
+    `mcp-server fixture cannot resolve ${packageName}/${relativeFile} from dshRoot "${dshRoot}". Searched:\n` +
+      searched.map((entry) => `  - ${entry}`).join('\n'),
+  )
+}
+
+const sdkModule = resolveDependency(dshRoot, '@modelcontextprotocol/server', 'dist/index.mjs')
+const stdioModule = resolveDependency(dshRoot, '@modelcontextprotocol/server', 'dist/stdio.mjs')
+const zodModule = resolveDependency(dshRoot, 'zod', 'index.js')
 const { McpServer } = await import(pathToFileURL(sdkModule).href)
 const { StdioServerTransport } = await import(pathToFileURL(stdioModule).href)
 const { z } = await import(pathToFileURL(zodModule).href)

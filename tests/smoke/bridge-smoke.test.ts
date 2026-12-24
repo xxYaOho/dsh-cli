@@ -16,7 +16,8 @@ import type {
   StatusSnapshot,
 } from '../../dist/protocol/types.js'
 
-const DSH_BIN = '/opt/homebrew/bin/dsh'
+const DSH_BIN = process.env.DSH_CLI_DSH_BIN?.trim() || '/opt/homebrew/bin/dsh'
+const DSH_VERSION = execFileSync(DSH_BIN, ['--version'], { encoding: 'utf8' }).trim()
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
 const FIXTURE_DIR = path.join(TEST_DIR, 'fixtures')
 const MCP_SERVER = path.join(FIXTURE_DIR, 'mcp-server.mjs')
@@ -796,7 +797,7 @@ async function initRuntime(fixture: BridgeFixture, timeoutMs = 4000): Promise<{ 
   return { result, elapsedMs: Date.now() - started }
 }
 
-test('DSH 0.3.0-rc.2 Bridge smoke covers all 12 verification groups', async (t) => {
+test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async (t) => {
   const fixture = await launchFixture({ failOnceNormalMcp: true, slowMcpDelayMs: 650 })
   let currentSessionId = ''
   let defaultSessionId = ''

@@ -11,7 +11,8 @@ import { stripTerminalSequences, type ProgramStatus, type Terminal } from '@eare
 import { loadUserPrefs, saveUserPrefs } from '../../dist/cli/args.js'
 import { runCli, type RunCliResult } from '../../dist/index.js'
 
-const DSH_BIN = '/opt/homebrew/bin/dsh'
+const DSH_BIN = process.env.DSH_CLI_DSH_BIN?.trim() || '/opt/homebrew/bin/dsh'
+const DSH_VERSION = execFileSync(DSH_BIN, ['--version'], { encoding: 'utf8' }).trim()
 const HERE = path.dirname(fileURLToPath(import.meta.url))
 const STUBBORN_MCP = path.join(HERE, 'fixtures', 'stubborn-mcp.mjs')
 const APPROVAL_GATE = path.resolve(HERE, '../smoke/fixtures/approval-gate.mjs')
@@ -413,7 +414,7 @@ function initTempGitRepo(repoDir: string): void {
   execFileSync('git', ['commit', '-m', 'init'], { cwd: repoDir, stdio: 'ignore' })
 }
 
-test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc.2', { timeout: 120_000 }, async () => {
+test(`full production CLI -> Bridge -> TUI end-to-end suite on real dsh ${DSH_VERSION}`, { timeout: 120_000 }, async () => {
   const dshRoot = findDshRoot()
   const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-e2e-')))
   const repoDir = path.join(tmp, 'repo')
@@ -576,6 +577,11 @@ test('full production CLI -> Bridge -> TUI end-to-end suite on real dsh 0.3.0-rc
     )
     activeRun = run1
     assert.ok(run1.app && run1.backend)
+    assert.equal(
+      run1.backend.initResult.dshVersion,
+      execFileSync(DSH_BIN, ['--version'], { encoding: 'utf8' }).trim(),
+      'backend-reported dshVersion must match the DSH_BIN under test',
+    )
 
     // Verify Banner & initial status + efforts restricted to low/high + user prefs untouched
     const p1Catalog = run1.backend.initResult.providers.find((p) => p.id === 'p1')
