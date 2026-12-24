@@ -577,21 +577,8 @@ export class DshTuiApp {
         const finishKey = `${this.currentSessionId}:${event.turnId}`
         if (finishKey === this.lastFinishedTurnId) break
         this.lastFinishedTurnId = finishKey
-        const reason: ProcessTurnEndReason = event.reason
-        this.flushPendingProcessBlocks()
-        this.dispatchProcessBlocks(this.processStore.finishTurn(reason))
-        this.sawProcessActivityInTurn = false
-        this.runningState = false
-        this.cancellingState = false
-        this.turnId = null
-        this.finishAssistantSegment()
-        this.toolBox.setRunning(false)
-        this.toolBox.clear()
-        this.closeCardAndRestoreFocus()
-        this.dropDeferredCardOps()
-        this.statusBar.setRunning(false)
+        this.settleLocalTurn(event.reason)
         this.statusBar.setHint(null)
-        this.syncProcessDetailsHint()
         if (event.reason === 'cancelled') {
           this.dispatchMainOp({ kind: 'notice', text: '本轮已取消' })
         } else if (event.reason === 'error') {
@@ -759,21 +746,10 @@ export class DshTuiApp {
     try {
       const res = await this.engine.cancelTurn({ sessionId: this.currentSessionId })
       if (!res.cancelled && this.runningState) {
-        this.flushPendingProcessBlocks()
-        this.dispatchProcessBlocks(this.processStore.finishTurn('cancelled'))
-        this.sawProcessActivityInTurn = false
-        this.runningState = false
-        this.cancellingState = false
-        this.turnId = null
-        this.finishAssistantSegment()
-        this.toolBox.setRunning(false)
-        this.toolBox.clear()
-        this.closeCardAndRestoreFocus()
-        this.dropDeferredCardOps()
-        this.statusBar.setRunning(false)
+        this.settleLocalTurn('cancelled')
         this.statusBar.setHint(null)
-        this.syncProcessDetailsHint()
         this.scheduleRender()
+        this.flushNextQueuedTurn()
         this.inspector?.refresh()
       }
     } catch (err) {
@@ -1112,22 +1088,27 @@ export class DshTuiApp {
       })
     } catch (err) {
       this.pendingTurnUserText = null
-      this.flushPendingProcessBlocks()
-      this.dispatchProcessBlocks(this.processStore.finishTurn('error'))
-      this.sawProcessActivityInTurn = false
-      this.runningState = false
-      this.cancellingState = false
-      this.turnId = null
-      this.finishAssistantSegment()
-      this.toolBox.setRunning(false)
-      this.toolBox.clear()
-      this.closeCardAndRestoreFocus()
-      this.dropDeferredCardOps()
-      this.statusBar.setRunning(false)
-      this.syncProcessDetailsHint()
+      this.settleLocalTurn('error')
       this.appendRpcFailure(err)
+      this.flushNextQueuedTurn()
       this.inspector?.refresh()
     }
+  }
+
+  private settleLocalTurn(reason: ProcessTurnEndReason): void {
+    this.flushPendingProcessBlocks()
+    this.dispatchProcessBlocks(this.processStore.finishTurn(reason))
+    this.sawProcessActivityInTurn = false
+    this.runningState = false
+    this.cancellingState = false
+    this.turnId = null
+    this.finishAssistantSegment()
+    this.toolBox.setRunning(false)
+    this.toolBox.clear()
+    this.closeCardAndRestoreFocus()
+    this.dropDeferredCardOps()
+    this.statusBar.setRunning(false)
+    this.syncProcessDetailsHint()
   }
 
   private flushNextQueuedTurn(): void {
