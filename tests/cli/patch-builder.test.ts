@@ -186,7 +186,10 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
             api: 'openai-completions',
             baseURL: 'https://gw.example/v1',
             apiKeyEnv: 'GW_TOKEN',
-            models: [{ id: 'gw-1', reasoningEfforts: ['off', 'high'] }],
+            models: [
+              { id: 'gw-1', reasoningEfforts: ['off', 'high'] },
+              { id: 'gw-2', reasoningEfforts: { off: null, high: 'high' } },
+            ],
           },
         },
       }),
@@ -205,6 +208,22 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
     assert.equal(persistedText.includes('"apiKeyEnv": "ANTHROPIC_API_KEY"'), true)
     assert.equal(persistedText.includes('"provider": "custom-gw"'), true)
     assert.equal(persistedText.includes('"baseURL": "https://gw.example/v1"'), true)
+
+    const persistedJson = JSON.parse(persistedText) as Array<Record<string, unknown>>
+    const persistedInsert = (persistedJson.find((row) => 'insert' in row) as {
+      insert: Array<Record<string, unknown>>
+    }).insert
+    const gwProvider = persistedInsert.find((row) => row.id === 'dsh-cli-provider-custom-gw') as {
+      config: { models: Array<{ id: string; reasoningEfforts?: Record<string, unknown> }> }
+    }
+    for (const modelId of ['gw-1', 'gw-2']) {
+      const model = gwProvider.config.models.find((m) => m.id === modelId)
+      assert.ok(model, `missing model ${modelId}`)
+      assert.ok(model.reasoningEfforts, `missing reasoningEfforts on ${modelId}`)
+      assert.equal(model.reasoningEfforts.off, null)
+      assert.equal(model.reasoningEfforts.high, 'high')
+    }
+    assert.equal(persistedText.includes('"off": null'), true)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -227,7 +246,12 @@ test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default mod
       id: 'agent-default-model',
       config: { provider: 'deepseek-account', model: 'deepseek-flash' },
     })
-    const defaultInsert = (defaultBuilt.patchDocument[4] as { insert: Array<Record<string, unknown>> }).insert
+    assert.deepEqual(defaultBuilt.patchDocument[4], {
+      id: 'auxiliary-model-session-title',
+      config: { model: 'primary' },
+    })
+    const defaultInsert = (defaultBuilt.patchDocument[5] as { insert: Array<Record<string, unknown>> }).insert
+    assert.equal(defaultInsert.some((r) => r.id === 'auxiliary-model-session-title'), false)
     assert.equal(defaultInsert.some((r) => r.id === 'web-server'), false)
     assert.ok(defaultInsert.some((r) => r.id === 'auto-review'))
     assert.ok(defaultInsert.some((r) => r.id === 'worktree'))
@@ -244,7 +268,7 @@ test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default mod
       mcpServers: {},
       enableWebServer: true,
     })
-    const webInsert = (webBuilt.patchDocument[4] as { insert: Array<Record<string, unknown>> }).insert
+    const webInsert = (webBuilt.patchDocument[5] as { insert: Array<Record<string, unknown>> }).insert
     assert.deepEqual(
       webInsert.find((r) => r.id === 'web-server'),
       {

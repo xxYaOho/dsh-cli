@@ -36,18 +36,18 @@ export interface BuiltRuntimePatch {
 
 function buildReasoningEffortsMap(
   levels: PiAiThinkingLevel[] | Record<string, string | null> | false,
-): Record<string, string | undefined> | false {
+): Record<string, string | null> | false {
   if (levels === false) return false
   if (Array.isArray(levels)) {
-    const map: Record<string, string | undefined> = {}
+    const map: Record<string, string | null> = {}
     for (const level of levels) {
-      map[level] = level === 'off' ? undefined : level
+      map[level] = level === 'off' ? null : level
     }
     return map
   }
-  const map: Record<string, string | undefined> = {}
+  const map: Record<string, string | null> = {}
   for (const [k, v] of Object.entries(levels)) {
-    map[k] = v === null ? undefined : v
+    map[k] = k === 'off' || v === null ? null : v
   }
   return map
 }
@@ -147,6 +147,10 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     {
       id: 'agent-default-model',
       config: { provider: 'deepseek-account', model: 'deepseek-flash' },
+    },
+    {
+      id: 'auxiliary-model-session-title',
+      config: { model: 'primary' },
     },
   ]
   let ephemeralCredentialsPath: string | null = null
