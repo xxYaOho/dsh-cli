@@ -69,7 +69,7 @@ test('check-changelog passes on valid Unreleased changelog and rejects missing/e
     'empty.md': '# Changelog\n\n## [Unreleased]\n\n## [0.1.0]\n\n- 初始版本\n',
     'emoji.md': '# Changelog\n\n## [Unreleased]\n\n- 新增功能 🚀\n',
     'empty-v.md': '# Changelog\n\n## [Unreleased]\n\n## v0.1.1 (2026-12-24)\n\n- 历史条目\n',
-    'ok-v.md': '# Changelog\n\n## [Unreleased]\n\n- 本次新条目\n\n## v0.1.1 (2026-12-24)\n\n- 历史条目\n',
+    'ok-v.md': '# Changelog\n\n## [Unreleased]\n\n- 修复本次边界检查问题。\n\n## v0.1.1 (2026-12-24)\n\n- 历史条目\n',
   })
   try {
     const okOut = execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, 'ok.md')], { encoding: 'utf8' })
@@ -117,4 +117,48 @@ test('check-integration fails loud when dsh binary is unavailable', () => {
   }
   assert.equal(failed, true)
   assert.match(stderr, /unavailable/)
+})
+
+test('check-changelog enforces ASD-STE100 Unreleased bullet format and placeholder exception', () => {
+  const dir = makeFixture({
+    'valid.md': '# Changelog\n\n## [Unreleased]\n\n### 问题修复\n\n- 修复 MCP 连接超时与 `/mode` 显示。\n\n## v0.1.2 (2026-12-25)\n\n- 历史版本条目可以很长甚至超过五十字也不检查因为它已经发布归档了不需要再改写历史\n',
+    'placeholder.md': '# Changelog\n\n## [Unreleased]\n\n- 暂无未发布变更。\n\n## v0.1.2 (2026-12-25)\n\n- 修复历史问题。\n',
+    'single-semi.md': '# Changelog\n\n## [Unreleased]\n\n- 修复超时显示；补充状态提示。\n',
+    'long.md': `# Changelog\n\n## [Unreleased]\n\n- 修复${'一'.repeat(48)}问题。\n`,
+    'paren-cn.md': '# Changelog\n\n## [Unreleased]\n\n- 修复超时问题（兼容旧网关）。\n',
+    'paren-en.md': '# Changelog\n\n## [Unreleased]\n\n- 修复超时问题 (兼容旧网关)。\n',
+    'multi-semi.md': '# Changelog\n\n## [Unreleased]\n\n- 修复超时显示；优化重连；补充日志。\n',
+    'no-han.md': '# Changelog\n\n## [Unreleased]\n\n- Fix MCP startup timeout issue.\n',
+    'no-verb.md': '# Changelog\n\n## [Unreleased]\n\n- 配置项在下次启动生效。\n',
+  })
+  try {
+    for (const name of ['valid.md', 'placeholder.md', 'single-semi.md']) {
+      const out = execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, name)], { encoding: 'utf8' })
+      assert.match(out, /check-changelog: OK/, `${name} should pass`)
+    }
+    for (const [name, pattern] of [
+      ['long.md', /50/],
+      ['paren-cn.md', /parenth|括号/i],
+      ['paren-en.md', /parenth|括号/i],
+      ['multi-semi.md', /semicolon|分号/i],
+      ['no-han.md', /Chinese|中文|Han/i],
+      ['no-verb.md', /verb|动作/i],
+    ] as const) {
+      let failed = false
+      let stderr = ''
+      try {
+        execFileSync(process.execPath, [CHANGELOG_SCRIPT, path.join(dir, name)], {
+          encoding: 'utf8',
+          stdio: ['ignore', 'pipe', 'pipe'],
+        })
+      } catch (err) {
+        failed = true
+        stderr = String((err as { stderr?: string }).stderr ?? '')
+      }
+      assert.equal(failed, true, `${name} should fail check-changelog`)
+      assert.match(stderr, pattern, `${name} stderr: ${stderr}`)
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
 })

@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /**
- * Lightweight mechanical check for CHANGELOG.md:
- * 1. File exists and contains a `## [Unreleased]` section.
+ * Mechanical check for CHANGELOG.md (ASD-STE100 Unreleased rules):
+ * 1. File exists and contains a `## [Unreleased]` section (bounded by next `## [` or version heading).
  * 2. The `[Unreleased]` section has at least one `- ` entry.
- * 3. Contains no Emoji characters (per repository documentation style).
+ * 3. Contains no Emoji characters anywhere.
+ * 4. Every Unreleased `- ` bullet: <= 50 chars, no parentheses, < 2 semicolons,
+ *    contains Han characters, starts with an action verb (documented placeholder excepted).
  */
 
 import fs from 'node:fs'
@@ -11,6 +13,11 @@ import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const EMOJI_RE = /\p{Extended_Pictographic}/u
+const HAN_RE = /\p{Script=Han}/u
+const PAREN_RE = /[()（）]/
+const PLACEHOLDER_BODY = '暂无未发布变更。'
+const MAX_UNRELEASED_CHARS = 50
+const ACTION_VERB_RE = /^(?:新增|修改|优化|修复|移除|支持|调整|统一|改进|提升|降低|兼容|恢复|合并|重命名|迁移|升级|补充|简化|清理|防止|删除)/
 
 export function checkChangelog(changelogPath) {
   const errors = []
@@ -36,6 +43,28 @@ export function checkChangelog(changelogPath) {
     const hasEntry = sectionLines.some((line) => /^\s*-\s+\S/.test(line))
     if (!hasEntry) {
       errors.push('"## [Unreleased]" section must contain at least one "- " entry')
+    }
+    for (let i = unreleasedIdx + 1; i < nextReleaseIdx; i += 1) {
+      const m = /^\s*-\s+(\S.*?)\s*$/.exec(lines[i] ?? '')
+      if (!m || m[1] === undefined) continue
+      const body = m[1]
+      const charCount = [...body].length
+      if (charCount > MAX_UNRELEASED_CHARS) {
+        errors.push(`Line ${i + 1}: Unreleased entry exceeds ${MAX_UNRELEASED_CHARS} characters (${charCount})`)
+      }
+      if (PAREN_RE.test(body)) {
+        errors.push(`Line ${i + 1}: Unreleased entry contains parentheses (forbidden aside)`)
+      }
+      const semis = body.match(/[;；]/g)
+      if ((semis?.length ?? 0) >= 2) {
+        errors.push(`Line ${i + 1}: Unreleased entry contains multiple semicolons`)
+      }
+      if (!HAN_RE.test(body)) {
+        errors.push(`Line ${i + 1}: Unreleased entry must be in Chinese (no Han characters found)`)
+      }
+      if (body !== PLACEHOLDER_BODY && !ACTION_VERB_RE.test(body)) {
+        errors.push(`Line ${i + 1}: Unreleased entry must start with an action verb`)
+      }
     }
   }
 
