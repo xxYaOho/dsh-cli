@@ -27,7 +27,7 @@ Cordis `Context` 是 Proxy：对于未写入插件 `inject` 数组的可选服�
 
 ## 2. `dsh-deepseek-account` OAuth 接入与状态机边界
 
-- **按需挂载轻量回环 WebServer**：`startSignIn()` 依赖 `ctx.get('webServer')` 与 `webserver/request` 接收 `/oauth/callback`。在 `runtime.patch.json` 仅于登录/设置/首次引导时插入 `@deepseek-ai/dsh-host-webserver`（`host: '127.0.0.1', port: 0`），日常对话与 `dst logout` 保持零端口监听。
+- **按需挂载轻量回环 WebServer**：`startSignIn()` 依赖 `ctx.get('webServer')` 与 `webserver/request` 接收 `/oauth/callback`。在 `runtime.patch.json` 仅于登录/设置/首次引导时插入 `@deepseek-ai/dsh-host-webserver`（`host: '127.0.0.1', port: 0`），日常对话与 `dsc logout` 保持零端口监听。
 - **按 `attempt.id` 过滤 `watch()` 旧终态回放**：DSH `watch()` 首次迭代会回放上一次 attempt 的终态（如旧 `failed`/`cancelled`）。Bridge 须缓冲 `startSignIn()` 返回前的事件并仅在匹配本次目标 `attempt.id` 进入终态时结束 `watch()`；前端须先订阅 `account.updated` 缓冲事件，待 RPC 返回后按 `attempt.id` 对账，防止失败重试被旧终态掐断。
 - **详情 401 后必须重读 `getState()`**：`getProfile` / `getBalance` 遇 401 会触发 `expireCredential()` 删除本地 grant 并返回 `null`。详情查询（应加短超时如 3s，默认 `includeDetails: false` 零网络 I/O）结束后必须重读 `getState()` 作为最终状态。
 - **`signOut()` 短暂宽限收敛在 Bridge**：上游 `signOut()` 异步发起远端撤销且销毁时会被 `logoutLifetime.abort()` 中止；由 Bridge `accountSignOut()` 内置短暂宽限（默认 800ms，单测可注入 `0`）尽力发出撤销，不将 DSH 内部细节泄漏至 CLI。

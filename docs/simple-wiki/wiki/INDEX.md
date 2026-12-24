@@ -6,6 +6,7 @@
 > `- [title](<file>.md) | <context>k | <一句话描述> | tag, tag`
 
 - [Cordis 可选服务读取与 DSH DeepSeek OAuth 集成避坑](dsh-cordis-optional-service-and-deepseek-oauth-pitfalls.md) | 1k | Cordis 未注入可选服务 Proxy 抛错根因、dsh-deepseek-account 回环 WebServer、watch 旧终态过滤、详情 401 重读、signOut 宽限与本地 Mock Platform 夹具约定 | cordis, bridge, dsh, deepseek-account, oauth, webserver, pitfall
+- [DSH 0.4.0-alpha.1 跟进、兼容门禁与流式重置](dsh-0.4-follow-compat-and-stream-reset.md) | 2k | package.json dshCompat 单源与安装器存储备份、--dsh-home 隔离、辅助模型 primary 覆盖、仅按 attemptId 的流式重置与 TUI 未提交段清理及未验证边界 | dsh, dshCompat, upgrade, storage-migration, auxiliary-model, stream-attempt, bridge, tui
 - [发版流程、版本管理与 CHANGELOG 规范](release-workflow-and-conventions.md) | 1k | package.json 版本单源、宽松版本节奏、ASD-STE100 50 字硬约束 CHANGELOG 写法、标准发版与不可变标签事后修正规则 | release, changelog, versioning, mise, tag
 
 ## TUI 架构
