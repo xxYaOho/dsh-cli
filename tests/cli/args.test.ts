@@ -361,3 +361,71 @@ test('parses dsc login / dsc logout subcommands, documents them in help, and der
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('--dsh-home overrides DSH_HOME for main conversation without triggering ephemeral credentials', () => {
+  const tmp = makeTempDir('dsh-args-home-')
+  const fakeHome = path.join(tmp, 'home')
+  fs.mkdirSync(fakeHome, { recursive: true })
+  try {
+    const flagHome = path.join(tmp, 'flag-home')
+    const envHome = path.join(tmp, 'env-home')
+
+    // Flag wins over DSH_HOME; configDir and settingsPath follow the resolved dshHome
+    const fromFlag = parseCliArgs(['--dsh-home', flagHome], {
+      cwd: tmp,
+      env: { DSH_HOME: envHome },
+      homedir: fakeHome,
+    })
+    assert.equal(fromFlag.dshHome, flagHome)
+    assert.equal(fromFlag.configDir, path.join(flagHome, 'config', 'dsh-cli'))
+    assert.equal(fromFlag.settingsPath, path.join(flagHome, 'config', 'dsh-cli', 'settings.json'))
+    assert.equal(fromFlag.useEphemeralCredentials, false)
+    assert.equal(fromFlag.ephemeral, false)
+
+    // ~ expansion and relative path resolution
+    const tilde = parseCliArgs(['--dsh-home', '~/custom-dsh'], { cwd: tmp, env: {}, homedir: fakeHome })
+    assert.equal(tilde.dshHome, path.join(fakeHome, 'custom-dsh'))
+    assert.equal(tilde.configDir, path.join(fakeHome, 'custom-dsh', 'config', 'dsh-cli'))
+
+    const relative = parseCliArgs(['--dsh-home', 'rel-dsh'], { cwd: tmp, env: {}, homedir: fakeHome })
+    assert.equal(relative.dshHome, path.resolve('rel-dsh'))
+
+    // Priority: flag > env DSH_HOME > ~/.dsh
+    const fromEnv = parseCliArgs([], { cwd: tmp, env: { DSH_HOME: envHome }, homedir: fakeHome })
+    assert.equal(fromEnv.dshHome, envHome)
+    const fallback = parseCliArgs([], { cwd: tmp, env: {}, homedir: fakeHome })
+    assert.equal(fallback.dshHome, path.join(fakeHome, '.dsh'))
+    assert.equal(fallback.configDir, path.join(fakeHome, '.dsh', 'config', 'dsh-cli'))
+
+    // Missing or empty values throw CliArgError
+    for (const argv of [
+      ['--dsh-home'],
+      ['--dsh-home', ''],
+      ['--dsh-home', '   '],
+      ['--dsh-home', '--cwd', tmp],
+    ]) {
+      assert.throws(
+        () => parseCliArgs(argv, { cwd: tmp, env: {}, homedir: fakeHome }),
+        (e: unknown) => e instanceof CliArgError && e.code === 'MISSING_VALUE',
+      )
+    }
+
+    // Subcommands about/setting/login do not accept --dsh-home
+    for (const argv of [
+      ['about', '--dsh-home', flagHome],
+      ['setting', '--dsh-home', flagHome],
+      ['login', '--dsh-home', flagHome],
+    ]) {
+      assert.throws(
+        () => parseCliArgs(argv, { cwd: tmp, env: {}, homedir: fakeHome }),
+        (e: unknown) => e instanceof CliArgError && e.code === 'UNKNOWN_ARG',
+      )
+    }
+
+    // Help documents the flag in both locales
+    assert.match(formatHelpText('zh'), /--dsh-home <path>/)
+    assert.match(formatHelpText('en'), /--dsh-home <path>/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

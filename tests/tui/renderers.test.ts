@@ -1102,3 +1102,107 @@ function extractTruecolorCodes(line: string): string[] {
 function renderPlainTree(list: { render(w: number): readonly string[] }): string[] {
   return list.render(80).map(stripTerminalSequences)
 }
+
+test('TranscriptContainer.removeAssistantMarkdown removes the block and its separators without leaving blank blocks', () => {
+  const transcript = new TranscriptContainer()
+  const user = transcript.appendUserMessage('question')
+  const first = transcript.appendAssistantMarkdown('old attempt')
+  const second = transcript.appendAssistantMarkdown('new attempt')
+  assert.equal(transcript.blockCount, 3)
+  assert.equal(transcript.children.length, 5)
+
+  assert.equal(transcript.removeAssistantMarkdown(first), true)
+  assert.equal(transcript.blockCount, 2)
+  assert.equal(transcript.children.length, 3)
+  assert.equal(transcript.children[0], user)
+  assert.equal(transcript.children[2], second)
+  assert.deepEqual(transcript.children[1]?.render(40), [''])
+  assert.equal(transcript.removeAssistantMarkdown(first), false)
+  assert.equal(transcript.removeAssistantMarkdown(user), true)
+  assert.equal(transcript.blockCount, 1)
+  assert.equal(transcript.children.length, 1)
+  assert.equal(transcript.children[0], second)
+
+  const phased = new TranscriptContainer()
+  const phaseBlock: ProcessPhaseBlock = {
+    kind: 'phase',
+    hadThinking: true,
+    counts: { commands: 0, reads: 1, searches: 0, skills: 0, tools: 0 },
+    edits: [],
+    failures: [],
+  }
+  const processOne = phased.appendPhaseSummary(phaseBlock)
+  const middle = phased.appendAssistantMarkdown('middle')
+  const processTwo = phased.appendPhaseSummary(phaseBlock)
+  assert.equal(phased.blockCount, 3)
+  assert.equal(phased.children.length, 5)
+
+  assert.equal(phased.removeAssistantMarkdown(middle), true)
+  assert.equal(phased.blockCount, 2)
+  assert.equal(phased.children.length, 2, 'process blocks become adjacent without a separator blank')
+  assert.equal(phased.children[0], processOne)
+  assert.equal(phased.children[1], processTwo)
+  const processThree = phased.appendPhaseSummary(phaseBlock)
+  assert.equal(phased.blockCount, 3)
+  assert.equal(phased.children.length, 3)
+  assert.equal(phased.children[2], processThree)
+})
+
+test('LiveActivityBar.discardUnstartedToolDeltas clears attempt residue but keeps started tools, running timer and running flag', () => {
+  let clock = 1_000_000
+  const bar = new LiveActivityBar({ now: () => clock })
+  bar.setRunning(true)
+  bar.toolCallDelta('delta-hidden', 'bash', '{"command":"stale')
+  const internal = bar as unknown as {
+    active: Map<string, { started: boolean }>
+    heldActivity: unknown
+    thinkingActive: boolean
+    thinkingText: string
+    assistantOutputSeen: boolean
+    running: boolean
+    turnStartedAt: number
+  }
+  assert.equal(internal.active.get('delta-hidden')?.started, false)
+  bar.discardUnstartedToolDeltas()
+  assert.equal(bar.activeCount, 0)
+  assert.equal(internal.heldActivity, null, 'held activity pointing to a removed delta is reset')
+  const waiting = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(waiting.includes('Waiting…'), waiting)
+  assert.ok(!waiting.includes('stale'), waiting)
+  assert.equal(internal.running, true)
+  assert.equal(internal.turnStartedAt, 1_000_000)
+
+  bar.thinkingDelta('obsolete thinking residue')
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Thinking'))
+  bar.discardUnstartedToolDeltas()
+  assert.equal(internal.thinkingActive, false)
+  assert.equal(internal.thinkingText, '')
+  const afterThinking = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(afterThinking.includes('Waiting…'), afterThinking)
+  assert.ok(!afterThinking.includes('obsolete'), afterThinking)
+
+  bar.assistantDelta('old assistant output')
+  assert.equal(bar.render(80).length, 0)
+  bar.discardUnstartedToolDeltas()
+  assert.equal(internal.assistantOutputSeen, false)
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting…'))
+
+  clock += 100
+  bar.toolCallDelta('started-delta', 'read', '{"path":"a')
+  assert.equal(internal.active.get('started-delta')?.started, false)
+  bar.toolStarted('started-delta', 'read', '{"path":"a.ts"}')
+  assert.equal(internal.active.get('started-delta')?.started, true)
+  bar.toolCallDelta('started-delta', undefined, ' ')
+  assert.equal(internal.active.get('started-delta')?.started, true, 'toolCallDelta inherits started from previous state')
+  bar.toolStarted('live-tool', 'bash', '{"command":"sleep 1"}')
+  bar.toolCallDelta('unstarted-other', 'bash', '{"command":"rm')
+  bar.discardUnstartedToolDeltas()
+  assert.equal(bar.activeCount, 2)
+  assert.equal(internal.active.has('unstarted-other'), false)
+  assert.equal(internal.active.get('started-delta')?.started, true)
+  assert.equal(internal.running, true)
+  assert.equal(internal.turnStartedAt, 1_000_000)
+  const rendered = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(rendered.includes('Running') && rendered.includes('sleep 1'), rendered)
+  assert.ok(rendered.includes('(+1)'), rendered)
+})

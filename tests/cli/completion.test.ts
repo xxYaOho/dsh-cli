@@ -80,6 +80,26 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
   }
 })
 
+test('generated completion scripts complete --dsh-home as a directory for root options only', () => {
+  const zsh = generateCompletionScript('zsh')
+  assert.ok(zsh.includes("'--dsh-home[DSH data root]:directory:_files -/'"))
+  assert.equal(zsh.split('--dsh-home').length - 1, 1)
+
+  const bash = generateCompletionScript('bash')
+  assert.ok(bash.includes('--dsh-home'))
+  assert.match(bash, /--cwd\|--dsh-home\|--dir\|--bin-dir\)/)
+  assert.equal(bash.split('--dsh-home').length - 1, 2)
+
+  const fish = generateCompletionScript('fish')
+  assert.ok(
+    fish.includes(
+      'complete -c dsc -n "__fish_use_subcommand" -l dsh-home -r -a "(__fish_complete_directories)"',
+    ),
+  )
+  assert.equal(fish.split('--dsh-home').length - 1, 0)
+  assert.equal(fish.split(' -l dsh-home').length - 1, 1)
+})
+
 test('runCli handles dsc completion early-exit with explicit shell, SHELL autodetect, help and error', async () => {
   let out = ''
   let err = ''

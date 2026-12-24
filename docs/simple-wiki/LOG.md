@@ -8,6 +8,9 @@
 > ~~~
 
 ## 2026-12-24
+- code | code/INDEX.md | 同步代码地图至 27ceb3b（覆盖 dshCompat 单源、--dsh-home、流式 attempt 重置、辅助模型覆盖与上游跟进脚本）
+- ingest | DSH 0.4.0-alpha.1 跟进、兼容门禁与流式重置 | 收录 dshCompat 单源、存储备份、辅助模型 primary 覆盖与 attempt 重置长期决策及未验证边界
+- lint | release-workflow-and-conventions 等 | 修正 wiki 中过时 dst/bin/dst.js 名称，补充 check-changelog 版本边界说明并修正 context 漂移
 - ingest | release-workflow-and-conventions | 建立 dsh-cli 发版流程、宽松版本管理与 ASD-STE100 CHANGELOG 规范页
 - ingest | dsh-cordis-optional-service-and-deepseek-oauth-pitfalls | 收录 Cordis 可选服务 Proxy 抛错根因与 DSH DeepSeek OAuth 集成避坑及对应 raw 源材料
 - code | code/INDEX.md | 同步代码地图至 2dfa8d0（覆盖 dst login/logout、DeepSeek OAuth Bridge、4 协议自定义向导与首次启动引导）

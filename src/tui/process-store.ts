@@ -376,6 +376,25 @@ export class TurnProcessStore {
     return block === undefined ? [] : [block]
   }
 
+  discardCurrentAttemptSegment(): ProcessBlock[] {
+    if (this.active === null) return []
+    const active = this.active
+    let lastToolIndex = -1
+    for (let index = active.record.steps.length - 1; index >= 0; index -= 1) {
+      if (active.record.steps[index]?.kind === 'tool') {
+        lastToolIndex = index
+        break
+      }
+    }
+    active.record.steps.splice(lastToolIndex + 1)
+    active.thinking = null
+    for (const callId of [...active.toolDeltas.keys()]) {
+      if (!active.activeTools.has(callId)) active.toolDeltas.delete(callId)
+    }
+    const committedPhase = active.phase.take(this.now())
+    return committedPhase === undefined ? [] : [committedPhase]
+  }
+
   finishTurn(reason: ProcessTurnEndReason = 'completed'): ProcessBlock[] {
     if (this.active === null) return []
     const active = this.active

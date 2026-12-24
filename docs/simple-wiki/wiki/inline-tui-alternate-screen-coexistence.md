@@ -7,12 +7,12 @@ sources: [raw/2026-12-23-tui-quote-review-plan.md]
 topic: TUI 架构
 tags: [tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer]
 status: current
-context: 2
+context: 3
 ---
 
 # 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 
-> 2026-12-24 架构更新：本页原决策前提（主屏保持 `TuiMainScreen` Inline Normal Buffer、长文批注必须切入独立 Alternate Screen 分栏）已被取代。当前 `dst` 主对话屏运行于 `TuiAltScreen` 之上，副屏与主屏共享同一 Alternate Screen；仅独立子命令 `dst setting` 与首次启动引导继续使用 Inline Normal Buffer。`raw/` 原始材料保持原样不改。
+> 2026-12-24 架构更新：本页原决策前提（主屏保持 `TuiMainScreen` Inline Normal Buffer、长文批注必须切入独立 Alternate Screen 分栏）已被取代。当前 `dsc` 主对话屏运行于 `TuiAltScreen` 之上，副屏与主屏共享同一 Alternate Screen；仅独立子命令 `dsc setting` 与首次启动引导继续使用 Inline Normal Buffer。`raw/` 原始材料保持原样不改。
 
 ## 为什么放弃 Inline 主屏前提
 
@@ -27,7 +27,7 @@ context: 2
 - 布局根为 `VStack`（`src/tui/app.ts`）：
   - 上方 `ScrollView(transcript, { follow: 'end', primary: true, scrollbar: 'auto' })`，`grow: 1, shrink: 1, minSize: 1`，占据剩余全部高度；用户向上滚动即自动暂停跟底，底部显示轻量回底提示（`renderScrollToEndIndicator()`），后台流式输出不改动当前 `scrollTop`。
   - 下方 `bottomDock`（`WindowedToolBox` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `DshEditor` 输入框/Quote Mode + `StatusBar` 自适应 2 行状态栏），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置。
-- 退出 `dst` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
+- 退出 `dsc` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
 
 ### 2. 40ms 流式合帧节流与统一顺序屏障
 
@@ -56,7 +56,7 @@ context: 2
 - 长文上滚后 `bottomDock` 仍在视口末行，后台流式输出不改变用户 `scrollTop`。
 - 主屏 <-> Sidebar / Process Inspector 往返输出 `1049h = 0`、`1049l = 0`、`2J = 0`；副屏打开中直接 `dispose()` 退出也包含 `1049l` 且不向主屏倾倒对话。
 - 边界门禁 `scripts/check-boundaries.mjs` 不变：`src/tui/` 严禁引用 `@deepseek-ai/*`。
-- `dst setting`（`src/tui/setting-app.ts`）与首次启动引导（`src/tui/onboarding.ts`）仍是 `TuiMainScreen` Inline，适用各自的轻量配置页约束。
+- `dsc setting`（`src/tui/setting-app.ts`）与首次启动引导（`src/tui/onboarding.ts`）仍是 `TuiMainScreen` Inline，适用各自的轻量配置页约束。
 
 ## 历史背景（2026-12-23 原决策存档）
 

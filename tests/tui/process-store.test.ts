@@ -325,3 +325,102 @@ test('history phases fold the same way while importResumeHistory keeps every det
   store.clear()
   assert.equal(store.turns.length, 0)
 })
+
+test('discardCurrentAttemptSegment keeps committed steps and earlier turns while resetting attempt buffers', () => {
+  let now = 1000
+  const store = new TurnProcessStore({ now: () => now })
+  store.startTurn('turn-prev')
+  store.appendAssistantDelta('PREV_ANSWER')
+  assert.deepEqual(store.finishTurn(), [])
+
+  store.startTurn('turn-discard', 'ask')
+  store.recordToolStarted(readStarted('read-a'))
+  now = 1050
+  store.recordToolFinished(readFinished('read-a'))
+  now = 1100
+  store.appendThinkingDelta('OBSOLETE_THOUGHT')
+  store.recordToolDelta('pending-call', 'bash', '{"command":"stale"')
+  now = 1200
+  const flushed = firstPhase(store.appendAssistantDelta('OBSOLETE_ANSWER'))
+  assert.equal(flushed.counts.reads, 1)
+  assert.equal(flushed.hadThinking, true)
+  assert.deepEqual(store.turns[1]?.steps.map((step) => step.kind), ['tool', 'thinking', 'assistant'])
+
+  assert.deepEqual(store.discardCurrentAttemptSegment(), [])
+  const discardSteps = store.turns[1]?.steps ?? []
+  assert.deepEqual(discardSteps.map((step) => step.kind), ['tool'])
+  assert.equal(discardSteps[0]?.kind === 'tool' ? discardSteps[0].tool.callId : '', 'read-a')
+  assert.equal(store.turns[1]?.status, 'running')
+  assert.equal(store.turns[1]?.endedAt, undefined)
+  assert.equal(store.turns[1]?.userText, 'ask')
+  assert.deepEqual(store.flushPhase(), [], 'phase accumulator is reset and thinking buffer is discarded')
+
+  store.recordToolStarted({ callId: 'pending-call', name: 'bash', argumentsJson: '' })
+  const startedFromClearedDelta = store.turns[1]?.steps.at(-1)
+  assert.equal(
+    startedFromClearedDelta?.kind === 'tool' ? startedFromClearedDelta.tool.argumentsJson : 'missing',
+    '',
+    'unstarted tool delta residue must not be reused after discard',
+  )
+
+  now = 1300
+  assert.deepEqual(store.appendAssistantDelta('NEW_ANSWER'), [])
+  assert.deepEqual(store.turns[1]?.steps.map((step) => step.kind), ['tool', 'tool', 'assistant'])
+  const lastStep = store.turns[1]?.steps.at(-1)
+  assert.equal(lastStep?.kind === 'assistant' ? lastStep.text : '', 'NEW_ANSWER')
+  const ending = store.finishTurn()
+  assert.equal(firstPhase(ending).failures[0]?.callId, 'pending-call')
+  assert.equal(store.turns[1]?.status, 'completed')
+
+  const previous = store.turns[0]
+  assert.equal(previous?.status, 'completed')
+  assert.deepEqual(previous?.steps.map((step) => step.kind), ['assistant'])
+  assert.equal(previous?.steps[0]?.kind === 'assistant' ? previous.steps[0].text : '', 'PREV_ANSWER')
+})
+
+test('discardCurrentAttemptSegment removes every assistant and thinking step when no tool exists', () => {
+  let now = 500
+  const store = new TurnProcessStore({ now: () => now })
+  store.startTurn('turn-no-tool')
+  store.appendThinkingDelta('ONLY_THOUGHT')
+  now = 550
+  firstPhase(store.appendAssistantDelta('ONLY_ANSWER'))
+  store.appendThinkingDelta('UNCOMMITTED_BUFFER')
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['thinking', 'assistant'])
+
+  assert.deepEqual(store.discardCurrentAttemptSegment(), [])
+  assert.equal(store.turns[0]?.steps.length, 0)
+  assert.equal(store.turns[0]?.status, 'running')
+  assert.deepEqual(store.appendAssistantDelta('FRESH_ANSWER'), [])
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['assistant'])
+  const fresh = store.turns[0]?.steps[0]
+  assert.equal(fresh?.kind === 'assistant' ? fresh.text : '', 'FRESH_ANSWER')
+})
+
+test('discardCurrentAttemptSegment returns committed phase work and preserves started tools', () => {
+  let now = 1000
+  const store = new TurnProcessStore({ now: () => now })
+  store.startTurn('turn-started')
+  store.recordToolStarted(readStarted('done-read'))
+  now = 1050
+  store.recordToolFinished(readFinished('done-read'))
+  now = 1100
+  store.recordToolStarted(readStarted('live-read'))
+  store.appendThinkingDelta('OBSOLETE_THOUGHT')
+  now = 1200
+
+  const committed = store.discardCurrentAttemptSegment()
+  const phase = firstPhase(committed)
+  assert.equal(phase.counts.reads, 1)
+  assert.equal(store.turns[0]?.steps.length, 2)
+  assert.deepEqual(store.turns[0]?.steps.map((step) => step.kind), ['tool', 'tool'])
+  assert.equal(store.turns[0]?.status, 'running')
+
+  now = 1300
+  assert.deepEqual(store.recordToolFinished(readFinished('live-read')), [])
+  const liveStep = store.turns[0]?.steps[1]
+  assert.equal(liveStep?.kind === 'tool' ? liveStep.tool.finished : false, true)
+  assert.equal(liveStep?.kind === 'tool' ? liveStep.durationMs : -1, 200)
+  const tail = firstPhase(store.finishTurn())
+  assert.equal(tail.counts.reads, 1)
+})

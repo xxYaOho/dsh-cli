@@ -888,8 +888,27 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async 
       assert.equal(defaultSession.status.provider, 'smoke-a')
       assert.equal(defaultSession.status.model, 'model-main')
       assert.equal(defaultSession.status.effort, 'low')
-      await sendAndComplete(fixture, defaultSessionId, 'DEFAULT_HIT')
+      const defaultTurn = await sendAndComplete(fixture, defaultSessionId, 'DEFAULT_HIT')
       assert.equal(requestFor(fixture, 'DEFAULT_HIT').model, 'model-main')
+      const defaultTurnEvents = (() => {
+        const events = fixture.events.slice(defaultTurn.from)
+        const finishIndex = events.findIndex(
+          (event) => event.kind === 'turn.finished' && event.turnId === defaultTurn.turnId,
+        )
+        assert.ok(finishIndex !== -1, 'DEFAULT_HIT turn.finished event is recorded')
+        return events.slice(0, finishIndex + 1)
+      })()
+      const defaultDeltas = defaultTurnEvents.filter(
+        (event): event is Extract<BridgeEvent, { kind: 'text.delta' }> =>
+          event.kind === 'text.delta' && event.channel === 'assistant',
+      )
+      assert.ok(defaultDeltas.length >= 2, `expected multi-chunk loopback stream, got ${JSON.stringify(defaultDeltas)}`)
+      assert.equal(defaultDeltas.map((event) => event.text).join(''), 'ok done')
+      assert.equal(
+        defaultTurnEvents.some((event) => event.kind === 'turn.stream-reset'),
+        false,
+        'single-step ok done turn must not emit turn.stream-reset',
+      )
 
       const partial = await fixture.engine.createSession({
         cwd: fixture.workDir,

@@ -192,6 +192,7 @@ _dsc() {
     '--worktree[Create or enter git worktree]::worktree name:' \\
     '--cwd[Working directory]:directory:_files -/' \\
     '--dsh-bin[Path to dsh binary]:file:_files' \\
+    '--dsh-home[DSH data root]:directory:_files -/' \\
     '--startup-timeout-ms[Total startup timeout in ms]:milliseconds:' \\
     '(-v --version)'{-v,--version}'[Print version and exit]' \\
     '(-h --help)'{-h,--help}'[Print help and exit]'
@@ -219,7 +220,7 @@ _dsc_completions() {
   local permissions="read-only workspace-write auto danger-full-access"
   local efforts="off minimal low medium high xhigh max"
   local api_protocols="openai-completions openai-responses anthropic-messages google-generative-ai"
-  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --startup-timeout-ms -v --version -h --help"
+  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --startup-timeout-ms -v --version -h --help"
   local update_opts="-y --yes --upgrade-dsh --skip-dsh --ref --dir --bin-dir --repo --script-url --force -h --help"
 
   if [[ "\${COMP_CWORD}" -eq 1 ]]; then
@@ -244,7 +245,7 @@ _dsc_completions() {
       COMPREPLY=( $(compgen -W "\${api_protocols}" -- "\${cur}") )
       return 0
       ;;
-    --cwd|--dir|--bin-dir)
+    --cwd|--dsh-home|--dir|--bin-dir)
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
       ;;
@@ -344,6 +345,7 @@ complete -c dsc -n "__fish_use_subcommand" -s r -l resume -r -d "Resume specific
 complete -c dsc -n "__fish_use_subcommand" -l worktree -d "Create or enter git worktree"
 complete -c dsc -n "__fish_use_subcommand" -l cwd -r -a "(__fish_complete_directories)" -d "Working directory"
 complete -c dsc -n "__fish_use_subcommand" -l dsh-bin -r -d "Path to dsh binary"
+complete -c dsc -n "__fish_use_subcommand" -l dsh-home -r -a "(__fish_complete_directories)" -d "DSH data root"
 complete -c dsc -n "__fish_use_subcommand" -l startup-timeout-ms -r -d "Total startup timeout in ms"
 complete -c dsc -n "__fish_use_subcommand" -s v -l version -d "Print version and exit"
 complete -c dsc -s h -l help -d "Print help and exit"

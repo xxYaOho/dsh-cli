@@ -33,7 +33,7 @@ context: 1
 ### 症状与根因
 - 在 `auto` 权限下触发 `auto-review` 或 `sandbox` 审批时，进程未弹审批卡、未打印任何错误，约 60ms 后静默退回 shell；DSH 会话日志记录 `approval/asked` → 60ms 后 `approval/decided (cancelled)` + `turn/end (disposed)`。
 - **叠加根因 1（契约失配）**：DSH `ApprovalRequestEvent.displayReason` 实际类型为 `{ readonly en: string; readonly [locale: string]: string }` 而非 `string`。Bridge 侧直接透传对象，导致 `ApprovalCard.render()` 将对象传入 `wrapTextWithAnsi()` 抛出未捕获 `TypeError`。
-- **叠加根因 2（退出竞态吞错）**：`src/index.ts` 的 `onFatal` 调用 `closeAll().finally(() => { writeErr(...); process.exit(1) })`，但 `closeAll()` 内部提前调用 `resolveDone()`，唤醒 `bin/dst.js` 的 `await result.done; process.exit(process.exitCode ?? 0)` 抢先以退出码 0 终止进程，导致 `writeErr` 从未输出。
+- **叠加根因 2（退出竞态吞错）**：`src/index.ts` 的 `onFatal` 调用 `closeAll().finally(() => { writeErr(...); process.exit(1) })`，但 `closeAll()` 内部提前调用 `resolveDone()`，唤醒 `bin/dsc.js` 的 `await result.done; process.exit(process.exitCode ?? 0)` 抢先以退出码 0 终止进程，导致 `writeErr` 从未输出。
 
 ### 铁律与解法
 - Bridge 防腐层（`control-adapter.ts`）必须对所有 DSH 本地化文案字段做 `normalizeLocalizedText()` 归一化为纯 `string`，TUI 渲染层（`ApprovalCard`）同步做防御性字符串提取。

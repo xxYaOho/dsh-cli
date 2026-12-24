@@ -14,3 +14,7 @@ run = "pnpm run test:protocol && pnpm run test:bridge && pnpm run test:cli && pn
 [tasks."check:integration"]
 description = "Fail-loud real dsh Bridge smoke and full production E2E verification"
 run = "pnpm run check:integration"
+
+[tasks."dsh:upstream"]
+description = "Compare npm dist-tags of @deepseek-ai/dsh against dshCompat.recommended"
+run = "node scripts/check-dsh-upstream.mjs"

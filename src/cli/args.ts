@@ -111,6 +111,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
       '  --worktree [name]               启动时新建或进入 Git worktree',
       '  --cwd <dir>                     会话工作目录及项目配置/MCP 发现目录',
       '  --dsh-bin <path>                dsh 可执行文件路径（默认: dsh）',
+      '  --dsh-home <path>               本次运行的 DSH 数据根目录（默认: DSH_HOME 或 ~/.dsh）',
       '  --startup-timeout-ms <n>        启动总超时毫秒数（默认: 25000）',
       '  -v, --version                   显示版本号并退出',
       '  -h, --help                      显示帮助信息并退出',
@@ -154,6 +155,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  --worktree [name]               Create or enter git worktree on startup',
     '  --cwd <dir>                     Working directory for session & project config/MCP discovery',
     '  --dsh-bin <path>                Path to dsh binary (default: dsh)',
+    '  --dsh-home <path>               DSH data root for this run (default: DSH_HOME or ~/.dsh)',
     '  --startup-timeout-ms <n>        Total startup timeout in ms (default: 25000)',
     '  -v, --version                   Print version and exit',
     '  -h, --help                      Print help and exit',
@@ -294,6 +296,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let worktreeName: string | true | undefined
   let cliCwd: string | undefined
   let cliDshBin: string | undefined
+  let cliDshHome: string | undefined
   let cliStartupTimeoutMs: number | undefined
 
   const takeValue = (idx: number, flag: string): string => {
@@ -544,6 +547,16 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     } else if (arg === '--dsh-bin') {
       cliDshBin = takeValue(i, arg)
       i += 1
+    } else if (arg === '--dsh-home') {
+      if (settingCommand || authCommand) {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
+      }
+      const value = takeValue(i, arg).trim()
+      if (value.length === 0) {
+        throw new CliArgError('MISSING_VALUE', 'Option --dsh-home requires a non-empty value')
+      }
+      cliDshHome = value
+      i += 1
     } else if (arg === '--startup-timeout-ms') {
       cliStartupTimeoutMs = parsePositiveInt(takeValue(i, arg), arg)
       i += 1
@@ -553,7 +566,10 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   }
 
   const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
-  const dshHome = resolveDshHome(env, home)
+  const dshHome =
+    cliDshHome !== undefined
+      ? resolveDshHome({ ...env, DSH_HOME: cliDshHome }, home)
+      : resolveDshHome(env, home)
   const agentsHome = resolveAgentsHome(env, home)
   const { configDir, explicitOverride: explicitConfigDir } = resolveCliConfigDir(dshHome, env, home)
   const legacyPrefsCandidate = explicitConfigDir ? undefined : resolveLegacyPrefsPath(home)

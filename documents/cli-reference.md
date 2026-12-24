@@ -56,6 +56,7 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `--worktree [name]` | 启动时进入或新建 Git worktree | 省略 `name` 时自动创建；指定名称且已存在（匹配名称或分支）则直接进入 |
 | `--cwd <dir>` | 指定会话工作目录与项目级 MCP 发现目录 | 默认当前工作目录 `.` |
 | `--dsh-bin <path>` | 指定 `dsh` 可执行文件路径 | 默认 `dsh` |
+| `--dsh-home <path>` | 指定本次运行的 DSH 数据根目录（仅主对话；`about`/`setting`/`login` 不支持） | 优先于 `DSH_HOME`，缺省 `~/.dsh`；不触发凭据隔离 |
 | `--startup-timeout-ms <n>` | 启动总超时时间（正整数，毫秒） | 默认 `25000` |
 | `-v, --version` | 输出版本号并退出 | 读取 `package.json` |
 | `-h, --help` | 输出帮助信息并退出 | — |
@@ -86,7 +87,7 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_DSH_BIN` | `--dsh-bin` | `dsh` 可执行文件路径 |
 | `DSH_CLI_STARTUP_TIMEOUT_MS` | `--startup-timeout-ms` | 启动总超时（正整数，毫秒） |
 | `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `$DSH_HOME/config/dsh-cli`） |
-| `DSH_HOME` | — | 覆盖 DSH 主目录（默认 `~/.dsh`），同时传递给后台 `dsh` 进程 |
+| `DSH_HOME` | — | 覆盖 DSH 主目录（默认 `~/.dsh`），同时传递给后台 `dsh` 进程；主对话传 `--dsh-home` 时以参数为准 |
 | `DSH_AGENTS_HOME` | — | 覆盖共享 `.agents` 根目录（默认 `~/.agents`），同时传递给后台 `dsh` 进程 |
 
 注：`--no-reasoning`、`--context-window`、`--max-tokens`、`--auto`、`-c/--continue`、`-r/--resume`、`--worktree` 与 `--cwd` 仅通过命令行参数提供，没有对应的 `DSH_CLI_*` 环境变量。
@@ -168,7 +169,7 @@ CLI 参数
 
 `dsh-cli` 遵循“临时覆盖不污染全局状态”的原则：
 
-1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 不计入），本次运行即标记为 ephemeral。
+1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--dsh-home`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 不计入），本次运行即标记为 ephemeral。
 2. **禁止回写 `settings.json`**：在 ephemeral 模式下，交互过程中通过 `/models`、`/effort`、`/permission` 或 `Shift+Tab` 所做的调整仅对当前会话有效，**不会**写回 `$DSH_HOME/config/dsh-cli/settings.json`。
 3. **非 Ephemeral 模式**：未通过 CLI 或环境变量做上述覆盖时，交互中切换模型、推理强度或权限会将结果合并保存至 `settings.json` 的 `defaults`（完整保留已配置的 `providers`）。
 4. **对 `~/.dsh` 的零污染边界**：`dsc` 仅在 `$DSH_HOME/profiles/dsh-cli/package.json` 幂等准备一个最小运行 profile，运行时通过 `--patch` 传入权限为 `0600` 的临时补丁文件（退出即删除），绝不修改 `$DSH_HOME/cordis.patch.yml`、`$DSH_HOME/.credentials.yaml` 或其他已有的 DSH profile。
