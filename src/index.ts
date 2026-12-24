@@ -513,7 +513,7 @@ async function runSettingMode(
     fatalReported = true
     process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    fatalMessage = `\ndst setting fatal error: ${msg}\n`
+    fatalMessage = `\ndsc setting fatal error: ${msg}\n`
     void closeAll().catch(() => undefined)
   }
 
@@ -860,7 +860,7 @@ export async function runCli(
     fatalReported = true
     process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    fatalMessage = `\ndst fatal error: ${msg}\n`
+    fatalMessage = `\ndsc fatal error: ${msg}\n`
     void closeAll().catch(() => undefined)
   }
 
