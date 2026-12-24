@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `6748763`（working-tree: clean）
+- 验证快照：revision `4a6d887`（working-tree: clean）
 - 更新日期：2026-12-24
 - 覆盖范围：`bin/`, `src/`, `scripts/`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
@@ -21,8 +21,8 @@
 - **覆盖路径**：`bin/dsc.js`, `src/index.ts`, `src/cli/args.ts`, `src/cli/settings-store.ts`, `src/cli/browser-open.ts`, `tests/cli/args.test.ts`, `tests/cli/browser-open.test.ts`, `tests/cli/settings-store.test.ts`, `tests/cli/provider-selection.test.ts`
 - **F（职责）**：CLI 主入口、参数解析与五级优先级裁决、统一 `settings.json` / legacy prefs 读写、`dsc login`/`dsc logout`/`dsc setting [section]`（含 `dsc completion`）子命令分流、默认上一次 Provider 记忆与确定性回退、首次无可用 Provider 引导编排及跨平台无 shell 浏览器拉起；不直接渲染对话 TUI。
 - **R（关系）**：编排 `mcp-compiler`、`supervisor`、`DshTuiApp`、`DshSettingApp` 与 `DshOnboardingApp`；版本号仅从 `package.json` 动态读取。
-- **A（动作与入口）**：`runCli()`、`parseCliArgs()`、`readCliVersion()`、`loadUserSettings()`、`saveUserSettings()`、`upsertUserProvider()`、`removeUserProvider()`、`deriveProviderApiKeyEnv()`、`openUrlInBrowser()`、`resolveDefaultProviderSelection()`、`probeStartupAvailability()`。
-- **S（约束与状态）**：参数校验、MCP 编译、后端握手与会话建立全部成功后才进入 TTY raw mode；`ephemeral` 单次覆写禁止回写用户配置；settings 顶层/`defaults`/`providers[].models[]` 的未知键读入保留且保存无损回写（legacy 扁平 defaults 键迁移入 `defaults`），已知字段仍严格校验并抛 `SettingsStoreError`；`cliOverride.model` 在 project/user/account/firstCustom 各回退分支均作为首选模型；`probeStartupAvailability` 失败即抛出而不伪装 `signed-out`/空凭据，`runCli` 外层 `catch` 经 `closeAll()` 关停后端后重抛。
+- **A（动作与入口）**：`runCli()`、`parseCliArgs()`、`readCliVersion()`、`loadUserSettings()`、`saveUserSettings()`、`upsertUserProvider()`、`removeUserProvider()`、`resetUserDefaultKey()`、`deriveProviderApiKeyEnv()`、`openUrlInBrowser()`、`resolveDefaultProviderSelection()`、`probeStartupAvailability()`。
+- **S（约束与状态）**：参数校验、MCP 编译、后端握手与会话建立全部成功后才进入 TTY raw mode；`ephemeral` 单次覆写禁止回写用户配置；settings 顶层/`defaults`/`providers[].models[]` 的未知键读入保留且在保存、默认项重置（`resetUserDefaultKey`）、删服务商（`removeUserProvider`）时无损回写、空 `defaults`/`providers` 容器不落盘（legacy 扁平 defaults 键迁移入 `defaults`），已知字段仍严格校验并抛 `SettingsStoreError`；`cliOverride.model` 在 project/user/account/firstCustom 各回退分支均作为首选模型；`probeStartupAvailability` 失败即抛出而不伪装 `signed-out`/空凭据，`runCli` 外层 `catch` 经 `closeAll()` 关停后端后重抛。
 
 ### cli-mcp-and-supervisor
 
@@ -50,7 +50,7 @@
 - **F（职责）**：主对话屏基于 `DshAltScreenTui`（`TuiAltScreen`）+ `VStack` 布局：上方 `ScrollView(transcript, { follow: 'end', primary: true })` 独立滚动区（上滚暂停跟底并渲染 `renderScrollToEndIndicator()` 回底提示），下方 `bottomDock`（`WindowedToolBox` 浪花 + `InlineCardSlot` 卡片 + `DshEditor` + `StatusBar`）物理固定在视口底部；负责 Codex 风格过程折叠、`B1 Gentle Surf` 拍岸浪花与 3s 滞回、2 行自适应底栏、`Ctrl+L` 底部 Quote Mode（优先消费主屏活跃选区）、`Shift+→` 通用 `SidebarController`（`Quotes`/`Process` Tab）与 `Ctrl+T` `ProcessInspectorController`、Kitty Key Release 拦截、补全与浮层。
 - **R（关系）**：通过 `ClientEngine` 消费后端事件；`assistant-delta` 经 `StreamCoalescer`（40ms）合帧，非流式主屏写入经统一顺序屏障先 `flushNow()`；打开 Sidebar/Inspector 前调用 `tui.suspendForSubscreen()` 并以 `manageAltScreen: false` 共享同一 AltScreen，关闭后 `tui.resumeFromSubscreen()` 恢复；退出时 `tui.stop({ preserveScreen: true })`（副屏打开中退出走 `forceExitAltScreen()`）。
 - **A（动作与入口）**：`DshTuiApp`、`DshAltScreenTui`、`DshEditor`、`TranscriptContainer`、`WindowedToolBox`、`renderScrollToEndIndicator()`、`computeMutableBandBudget()`、`StatusBar`、`SidebarController`、`ProcessInspectorController`。
-- **S（约束与状态）**：启动期与运行期严格 `clear2J=0, clear3J=0`（含副屏共享 AltScreen 交接往返零 `1049h`/`1049l`/`2J`），DEC 2026 `\x1b[?2026h`/`\x1b[?2026l` 成对闭合，浪花 80ms 跳帧不改写上方 `ScrollView` 行，上滚后后台流式不抢 `scrollTop`；退出含 `\x1b[?1049l` 且不向主屏倾倒对话；副屏期间仍冻结 `activeAssistantMd` 并以 `deferredMainOps` 延迟重放；底部状态栏在 `rows <= 9` 或卡片态降级为 1 行。窄终端渲染不变量（T9）：`SidebarController` 发射帧行数 `<=` 真实终端行、每行宽度 `<=` 真实列（内部 20x6 虚拟网格不变，常规终端输出字节级一致）；`bottomLeftOverlayOptions` 宽度 `<= max(1, floor(termWidth)||1)`，各浮层组件 `render(width)` 与 `DshEditor` Quote 框输出行均 `truncateToWidth` 到传入宽度；`QuestionCard` 自定义输入按码点封顶 500 字（`Array.from`，不拆 surrogate 对），超限且编辑中时在头部追加可见警示 ` · [已达 500 字上限]`。独立 `dsc setting`（`setting-app.ts`）与 `onboarding.ts` 仍使用 `TuiMainScreen` Inline。
+- **S（约束与状态）**：启动期与运行期严格 `clear2J=0, clear3J=0`（含副屏共享 AltScreen 交接往返零 `1049h`/`1049l`/`2J`），DEC 2026 `\x1b[?2026h`/`\x1b[?2026l` 成对闭合，浪花 80ms 跳帧不改写上方 `ScrollView` 行，上滚后后台流式不抢 `scrollTop`；退出含 `\x1b[?1049l` 且不向主屏倾倒对话；副屏期间仍冻结 `activeAssistantMd` 并以 `deferredMainOps` 延迟重放；底部状态栏在 `rows <= 9` 或卡片态降级为 1 行。窄终端渲染不变量（T9）：`SidebarController` 发射帧行数 `<= max(1, floor(真实行))`、每行宽度 `<= max(1, floor(真实列))`（`0`/`NaN` 收敛为 1 而非回落 100x30；内部 20x6 虚拟网格不变，常规终端输出字节级一致）；`bottomLeftOverlayOptions` 宽度 `<= max(1, floor(termWidth)||1)`，各浮层组件 `render(width)` 与 `DshEditor` Quote 框输出行均 `truncateToWidth` 到传入宽度；`QuestionCard` 自定义输入按码点封顶 500 字（`Array.from`，不拆 surrogate 对），超限且编辑中时在头部追加可见警示 ` · [已达 500 字上限]`。独立 `dsc setting`（`setting-app.ts`）与 `onboarding.ts` 仍使用 `TuiMainScreen` Inline。
 
 ### tui-alt-screen-primitives
 
