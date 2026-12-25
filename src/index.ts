@@ -40,6 +40,7 @@ import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
 import { detectTerminalLocale } from './protocol/locale.js'
 import {
   type AccountStateResult,
+  type AuxiliarySettings,
   type ClientEngine,
   type DshCliSettings,
   type LaunchConfig,
@@ -539,6 +540,27 @@ async function runSettingMode(
   const resetDefaultKey = (key: keyof SettingsDefaults): DshCliSettings =>
     resetUserDefaultKey(config.configDir, key, { legacyPrefsPath })
 
+  const saveAuxiliary = (patch: Partial<AuxiliarySettings>): DshCliSettings => {
+    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
+    const auxiliary: AuxiliarySettings = { ...(current.auxiliary ?? {}), ...patch }
+    const next: DshCliSettings = { ...current, version: 1 }
+    if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
+    else delete next.auxiliary
+    saveUserSettings(config.configDir, next)
+    return next
+  }
+
+  const resetAuxiliaryModel = (): DshCliSettings => {
+    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
+    const auxiliary: AuxiliarySettings = { ...(current.auxiliary ?? {}) }
+    delete auxiliary.model
+    const next: DshCliSettings = { ...current, version: 1 }
+    if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
+    else delete next.auxiliary
+    saveUserSettings(config.configDir, next)
+    return next
+  }
+
   const settingApp = new DshSettingApp({
     version: readCliVersion(),
     initialSection: section,
@@ -553,6 +575,8 @@ async function runSettingMode(
     ...(options.terminal ? { terminal: options.terminal } : {}),
     onSaveDefaults: saveDefaults,
     onResetDefaults: resetDefaultKey,
+    onSaveAuxiliary: saveAuxiliary,
+    onResetAuxiliaryModel: resetAuxiliaryModel,
     onUpsertProvider: (id, spec) => upsertUserProvider(config.configDir, id, spec, { legacyPrefsPath }),
     onRemoveProvider: (id) => removeUserProvider(config.configDir, id, { legacyPrefsPath }),
     onRequestExit: async () => {

@@ -65,10 +65,22 @@ export interface SettingsDefaults {
   mode?: string
 }
 
+export type AuxiliaryModelTarget = string | { provider: string; model: string }
+
+export interface AuxiliarySettings {
+  model?: AuxiliaryModelTarget
+  reasoningEffort?: string
+  title?: AuxiliaryModelTarget
+  timeline?: AuxiliaryModelTarget
+  translation?: AuxiliaryModelTarget
+  autoReview?: AuxiliaryModelTarget
+}
+
 export interface DshCliSettings {
   version?: 1
   defaults?: SettingsDefaults
   providers?: Record<string, SettingsProviderConfig>
+  auxiliary?: AuxiliarySettings
 }
 
 export type SettingSection = 'home' | 'provider' | 'default' | 'mcp' | 'path'

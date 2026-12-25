@@ -24,6 +24,7 @@ import {
   PI_AI_PROTOCOL_OPTIONS,
   type AccountAttemptSnapshot,
   type AccountStateResult,
+  type AuxiliarySettings,
   type ClientEngine,
   type CredentialDescribeItem,
   type DiscoveredModelEntry,
@@ -63,6 +64,8 @@ export interface SettingAppContext {
   terminal?: Terminal
   onSaveDefaults: (patch: SettingsDefaults) => DshCliSettings
   onResetDefaults: (key: keyof SettingsDefaults) => DshCliSettings
+  onSaveAuxiliary: (patch: Partial<AuxiliarySettings>) => DshCliSettings
+  onResetAuxiliaryModel: () => DshCliSettings
   onUpsertProvider: (providerId: string, config: SettingsProviderConfig) => DshCliSettings
   onRemoveProvider: (providerId: string) => DshCliSettings
   onRequestExit?: () => Promise<void> | void
@@ -352,6 +355,7 @@ type ScreenView =
   | { kind: 'custom-wizard' }
   | { kind: 'default-list' }
   | { kind: 'default-model' }
+  | { kind: 'auxiliary-model' }
   | { kind: 'default-effort' }
   | { kind: 'default-permission' }
   | { kind: 'default-mode' }
@@ -1442,11 +1446,21 @@ export class DshSettingApp {
           defs.provider && defs.model
             ? `${defs.provider}/${defs.model}`
             : defs.model ?? 'DSH default'
+        const auxModel = this.settings.auxiliary?.model
+        const auxDescription =
+          auxModel === 'auto'
+            ? 'Auto (DSH default)'
+            : auxModel && typeof auxModel === 'object'
+              ? `${auxModel.provider}/${auxModel.model}`
+              : typeof auxModel === 'string' && auxModel.trim() && auxModel !== 'primary'
+                ? auxModel
+                : 'Follow main model (primary)'
         const items: SelectItem[] = [
           { value: 'model', label: 'Model', description: modelDisplay },
           { value: 'effort', label: 'Reasoning Effort', description: defs.effort ?? 'model default' },
           { value: 'permission', label: 'Permission', description: defs.permission ?? 'workspace-write (DSH default)' },
           { value: 'mode', label: 'Agent Mode', description: defs.mode ?? 'standard (DSH default)' },
+          { value: 'auxiliary', label: 'Auxiliary Model', description: auxDescription },
         ]
         this.view.showMenu({
           title: 'dsc setting · Defaults',
@@ -1458,6 +1472,76 @@ export class DshSettingApp {
             else if (item.value === 'effort') this.pushView({ kind: 'default-effort' })
             else if (item.value === 'permission') this.pushView({ kind: 'default-permission' })
             else if (item.value === 'mode') this.pushView({ kind: 'default-mode' })
+            else if (item.value === 'auxiliary') this.pushView({ kind: 'auxiliary-model' })
+          },
+        })
+        break
+      }
+
+      case 'auxiliary-model': {
+        const auxModel = this.settings.auxiliary?.model
+        const pairs: Array<{ provider: string; model: string }> = []
+        const items: SelectItem[] = [
+          { value: '__reset__', label: '(Reset to default)', description: '仅移除共享辅助模型设置，保留其它辅助子项' },
+          { value: 'primary', label: 'Follow main model (primary)', description: '辅助请求跟随当前会话主模型' },
+          { value: 'auto', label: 'Auto (DSH auxiliary default)', description: '使用 DSH 默认候选顺序自动选择模型' },
+        ]
+        for (const p of this.providers) {
+          for (const m of p.models) {
+            const idx = pairs.length
+            pairs.push({ provider: p.id, model: m.id })
+            const isCurrent =
+              (typeof auxModel === 'string' && auxModel === `${p.id}/${m.id}`) ||
+              (auxModel !== undefined &&
+                typeof auxModel === 'object' &&
+                auxModel.provider === p.id &&
+                auxModel.model === m.id)
+            items.push({
+              value: String(idx),
+              label: m.id,
+              description: `${p.displayName ?? p.id}${isCurrent ? ' · current' : ''}`,
+            })
+          }
+        }
+        let preselectValue: string | undefined
+        if (auxModel === 'primary' || auxModel === 'auto') {
+          preselectValue = auxModel
+        } else {
+          const curIdx = pairs.findIndex(
+            (x) =>
+              auxModel === `${x.provider}/${x.model}` ||
+              (auxModel !== undefined &&
+                typeof auxModel === 'object' &&
+                auxModel.provider === x.provider &&
+                auxModel.model === x.model),
+          )
+          if (curIdx >= 0) preselectValue = String(curIdx)
+        }
+        this.view.showMenu({
+          title: 'dsc setting · Defaults · Auxiliary Model',
+          subtitle: `保存至 ${settingsDisplay}`,
+          items,
+          preselectValue,
+          onSelect: (item) => {
+            if (item.value === '__reset__') {
+              this.settings = this.ctx.onResetAuxiliaryModel()
+              this.view.setNotice('success', '已重置共享辅助模型（保留其它辅助设置）')
+            } else if (item.value === 'primary') {
+              this.settings = this.ctx.onSaveAuxiliary({ model: 'primary' })
+              this.view.setNotice('success', '共享辅助模型已设为 Follow main model (primary)')
+            } else if (item.value === 'auto') {
+              this.settings = this.ctx.onSaveAuxiliary({ model: 'auto' })
+              this.view.setNotice('success', '共享辅助模型已设为 Auto (DSH auxiliary default)')
+            } else {
+              const pair = pairs[Number(item.value)]
+              if (pair) {
+                const target = `${pair.provider}/${pair.model}`
+                this.settings = this.ctx.onSaveAuxiliary({ model: target })
+                this.view.setNotice('success', `共享辅助模型已设为 ${target}`)
+              }
+            }
+            this.stack.pop()
+            this.renderCurrentScreen()
           },
         })
         break

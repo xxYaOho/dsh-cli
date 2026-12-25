@@ -16,6 +16,7 @@ import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import {
   PI_AI_PROTOCOL_OPTIONS,
   type AccountStateResult,
+  type AuxiliarySettings,
   type DshCliSettings,
   type SettingsDefaults,
   type SettingsProviderConfig,
@@ -25,6 +26,7 @@ import {
   DshSettingApp,
   formatAccountStatusLabel,
   buildSettingPathEntries,
+  type SettingScreenView,
   type WizardViewPort,
 } from '../../dist/tui/setting-app.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
@@ -81,12 +83,14 @@ function makeSettingContext(opts: {
   initialSection?: 'home' | 'provider' | 'default' | 'mcp' | 'path'
   openUrls?: string[]
   onExit?: () => void
+  initialSettings?: DshCliSettings
   onUpsert?: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => DshCliSettings
 }) {
   const { tmp, mt, engine, initResult } = opts
   const configDir = path.join(tmp, 'config', 'dsh-cli')
   const settingsPath = path.join(configDir, 'settings.json')
   const openUrls = opts.openUrls ?? []
+  if (opts.initialSettings) saveUserSettings(configDir, opts.initialSettings)
   return {
     settingsPath,
     configDir,
@@ -95,7 +99,7 @@ function makeSettingContext(opts: {
       initialSection: opts.initialSection ?? ('provider' as const),
       settingsPath,
       homeDir: tmp,
-      settings: { version: 1 as const },
+      settings: opts.initialSettings ? structuredClone(opts.initialSettings) : { version: 1 as const },
       projectProviders: {},
       openUrl: async (url: string) => {
         openUrls.push(url)
@@ -119,6 +123,25 @@ function makeSettingContext(opts: {
         const defs = { ...(cur.defaults ?? {}) }
         delete defs[key]
         const next: DshCliSettings = { ...cur, defaults: defs }
+        saveUserSettings(configDir, next)
+        return next
+      },
+      onSaveAuxiliary: (patch: Partial<AuxiliarySettings>) => {
+        const cur = loadUserSettings(configDir).settings
+        const auxiliary: AuxiliarySettings = { ...(cur.auxiliary ?? {}), ...patch }
+        const next: DshCliSettings = { ...cur, version: 1 }
+        if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
+        else delete next.auxiliary
+        saveUserSettings(configDir, next)
+        return next
+      },
+      onResetAuxiliaryModel: () => {
+        const cur = loadUserSettings(configDir).settings
+        const auxiliary: AuxiliarySettings = { ...(cur.auxiliary ?? {}) }
+        delete auxiliary.model
+        const next: DshCliSettings = { ...cur, version: 1 }
+        if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
+        else delete next.auxiliary
         saveUserSettings(configDir, next)
         return next
       },
@@ -839,4 +862,249 @@ test('formatAccountStatusLabel distinguishes unknown/unread state from signed-ou
     formatAccountStatusLabel({ status: 'credential-stored', attempt: null, webServerReady: true }),
     '已登录',
   )
+})
+
+type SettingMenuOptions = Parameters<SettingScreenView['showMenu']>[0]
+
+function captureSettingMenus(app: DshSettingApp): { current: () => SettingMenuOptions } {
+  let latest: SettingMenuOptions | null = null
+  const view = (app as unknown as { view: SettingScreenView }).view
+  const orig = view.showMenu.bind(view)
+  view.showMenu = (opts) => {
+    latest = opts
+    orig(opts)
+  }
+  return {
+    current: () => {
+      assert.ok(latest, 'expected a menu to be shown')
+      return latest!
+    },
+  }
+}
+
+async function enterAuxiliaryMenu(
+  app: DshSettingApp,
+  mt: MemoryTerminal,
+  menus: { current: () => SettingMenuOptions },
+): Promise<void> {
+  await app.start()
+  await waitFor(() => menus.current().title === 'dsc setting · Defaults', 2000, 'default-list menu')
+  const items = menus.current().items
+  const auxIdx = items.findIndex((i) => i.value === 'auxiliary')
+  assert.ok(auxIdx >= 0, 'default-list contains auxiliary item')
+  for (let i = 0; i < auxIdx; i += 1) {
+    mt.emitInput('\x1b[B')
+    await wait(15)
+  }
+  mt.emitInput('\r')
+  await waitFor(() => menus.current().title.includes('Auxiliary Model'), 2000, 'auxiliary-model menu')
+}
+
+test('DshSettingApp: default-list places Auxiliary Model after Agent Mode and submenu exposes no task items', async () => {
+  const tmp = makeTempDir('dsh-setting-aux-menu-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  const { ctx } = makeSettingContext({ tmp, mt, engine, initResult, initialSection: 'default' })
+  const app = new DshSettingApp(ctx)
+  const menus = captureSettingMenus(app)
+
+  try {
+    await enterAuxiliaryMenu(app, mt, menus)
+    const labels = menus.current().items.map((i) => i.label)
+    assert.deepEqual(labels, [
+      '(Reset to default)',
+      'Follow main model (primary)',
+      'Auto (DSH auxiliary default)',
+      'mock-pro',
+      'mock-lite',
+    ])
+    for (const forbidden of ['title', 'timeline', 'translation', 'autoReview', 'Session Title', 'Auto Review']) {
+      assert.equal(labels.includes(forbidden), false, `must not expose subtask item ${forbidden}`)
+    }
+
+    mt.emitInput('\x1b')
+    await waitFor(() => menus.current().title === 'dsc setting · Defaults', 2000, 'back to default-list')
+    assert.deepEqual(menus.current().items.map((i) => i.label), [
+      'Model',
+      'Reasoning Effort',
+      'Permission',
+      'Agent Mode',
+      'Auxiliary Model',
+    ])
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: Auxiliary Model primary selection persists and preserves other auxiliary subkeys', async () => {
+  const tmp = makeTempDir('dsh-setting-aux-primary-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  const initialSettings = {
+    version: 1 as const,
+    defaults: { model: 'keep-default-model' },
+    auxiliary: {
+      model: 'unlisted-old-model',
+      title: 'keep-title-model',
+      reasoningEffort: 'low',
+      customAuxKey: { keep: true },
+    } as AuxiliarySettings,
+  }
+  const { ctx, settingsPath } = makeSettingContext({
+    tmp,
+    mt,
+    engine,
+    initResult,
+    initialSection: 'default',
+    initialSettings,
+  })
+  const patches: Array<Partial<AuxiliarySettings>> = []
+  const baseSave = ctx.onSaveAuxiliary
+  ctx.onSaveAuxiliary = (patch) => {
+    patches.push(patch)
+    const next = baseSave(patch)
+    return { ...next, defaults: { ...(next.defaults ?? {}), mode: 'sentinel-from-callback' } }
+  }
+  const app = new DshSettingApp(ctx)
+  const menus = captureSettingMenus(app)
+
+  try {
+    await enterAuxiliaryMenu(app, mt, menus)
+    mt.emitInput('\x1b[B')
+    await wait(15)
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('共享辅助模型已设为 Follow main model (primary)'),
+      2000,
+      'success notice for primary',
+    )
+
+    assert.deepEqual(patches, [{ model: 'primary' }])
+    const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
+    assert.deepEqual(onDisk.auxiliary, {
+      model: 'primary',
+      title: 'keep-title-model',
+      reasoningEffort: 'low',
+      customAuxKey: { keep: true },
+    })
+    assert.deepEqual(onDisk.defaults, { model: 'keep-default-model' })
+    assert.equal(
+      (app as unknown as { settings: DshCliSettings }).settings.defaults?.mode,
+      'sentinel-from-callback',
+      'this.settings updated from callback return value',
+    )
+    assert.equal(menus.current().title, 'dsc setting · Defaults')
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: Auxiliary Model auto and provider model selections call onSaveAuxiliary and persist', async () => {
+  for (const scenario of [
+    { itemValue: 'auto', patch: { model: 'auto' } as Partial<AuxiliarySettings>, stored: 'auto' },
+    { itemValue: '1', patch: { model: 'mock-provider/mock-lite' } as Partial<AuxiliarySettings>, stored: 'mock-provider/mock-lite' },
+  ]) {
+    const tmp = makeTempDir('dsh-setting-aux-pick-')
+    const mt = new MemoryTerminal(120, 32)
+    const engine = new MockEngine()
+    const initResult = await engine.init()
+    const { ctx, settingsPath } = makeSettingContext({
+      tmp,
+      mt,
+      engine,
+      initResult,
+      initialSection: 'default',
+      initialSettings: { version: 1, auxiliary: { title: 'title-keep' } },
+    })
+    const patches: Array<Partial<AuxiliarySettings>> = []
+    const baseSave = ctx.onSaveAuxiliary
+    ctx.onSaveAuxiliary = (patch) => {
+      patches.push(patch)
+      return baseSave(patch)
+    }
+    const app = new DshSettingApp(ctx)
+    const menus = captureSettingMenus(app)
+
+    try {
+      await enterAuxiliaryMenu(app, mt, menus)
+      const target = menus.current().items.find((i) => i.value === scenario.itemValue)
+      assert.ok(target, `item ${scenario.itemValue} exists`)
+      menus.current().onSelect(target!)
+      await waitFor(() => fs.existsSync(settingsPath), 2000, 'settings.json written')
+
+      assert.deepEqual(patches, [scenario.patch])
+      const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { auxiliary?: Record<string, unknown> }
+      assert.equal(onDisk.auxiliary?.model, scenario.stored)
+      assert.equal(onDisk.auxiliary?.title, 'title-keep', 'title subkey preserved')
+    } finally {
+      await app.dispose()
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }
+})
+
+test('DshSettingApp: Auxiliary Model Reset calls onResetAuxiliaryModel and removes model key only', async () => {
+  const tmp = makeTempDir('dsh-setting-aux-reset-')
+  const mt = new MemoryTerminal(120, 32)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  const { ctx, settingsPath } = makeSettingContext({
+    tmp,
+    mt,
+    engine,
+    initResult,
+    initialSection: 'default',
+    initialSettings: {
+      version: 1,
+      auxiliary: { model: 'mock-provider/mock-pro', title: 'title-still-here', customSub: 'keep' } as AuxiliarySettings,
+    },
+  })
+  let resetCalls = 0
+  const baseReset = ctx.onResetAuxiliaryModel
+  ctx.onResetAuxiliaryModel = () => {
+    resetCalls += 1
+    return baseReset()
+  }
+  const app = new DshSettingApp(ctx)
+  const menus = captureSettingMenus(app)
+
+  try {
+    await enterAuxiliaryMenu(app, mt, menus)
+    menus.current().onSelect(menus.current().items[0]!)
+    await waitFor(() => resetCalls === 1, 2000, 'reset callback called once')
+
+    const onDisk = JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as { auxiliary?: Record<string, unknown> }
+    assert.deepEqual(onDisk.auxiliary, { title: 'title-still-here', customSub: 'keep' })
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+
+  const tmp2 = makeTempDir('dsh-setting-aux-reset-empty-')
+  const mt2 = new MemoryTerminal(120, 32)
+  const engine2 = new MockEngine()
+  const initResult2 = await engine2.init()
+  const second = makeSettingContext({
+    tmp: tmp2,
+    mt: mt2,
+    engine: engine2,
+    initResult: initResult2,
+    initialSection: 'default',
+    initialSettings: { version: 1, auxiliary: { model: 'only-model' } },
+  })
+  const app2 = new DshSettingApp(second.ctx)
+  const menus2 = captureSettingMenus(app2)
+  try {
+    await enterAuxiliaryMenu(app2, mt2, menus2)
+    menus2.current().onSelect(menus2.current().items[0]!)
+    const onDisk = JSON.parse(fs.readFileSync(second.settingsPath, 'utf8')) as Record<string, unknown>
+    assert.equal('auxiliary' in onDisk, false, 'empty auxiliary object omitted from settings.json')
+  } finally {
+    await app2.dispose()
+    fs.rmSync(tmp2, { recursive: true, force: true })
+  }
 })

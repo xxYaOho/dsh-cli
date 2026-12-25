@@ -11,6 +11,8 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   PI_AI_THINKING_LEVELS,
+  type AuxiliaryModelTarget,
+  type AuxiliarySettings,
   type DshCliSettings,
   type ModelInputModality,
   type PiAiThinkingLevel,
@@ -387,6 +389,41 @@ export function validateProviderEntry(
   return out
 }
 
+const AUXILIARY_TARGET_KEYS = ['model', 'title', 'timeline', 'translation', 'autoReview'] as const
+const AUXILIARY_KNOWN_KEYS = [...AUXILIARY_TARGET_KEYS, 'reasoningEffort'] as const
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function parseAuxiliaryTargetLenient(raw: unknown): AuxiliaryModelTarget | undefined {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim()
+    return trimmed ? trimmed : undefined
+  }
+  if (isPlainObject(raw)) {
+    const provider = raw.provider
+    const model = raw.model
+    if (typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim()) {
+      return { provider: provider.trim(), model: model.trim() }
+    }
+  }
+  return undefined
+}
+
+function parseAuxiliarySettingsLenient(raw: unknown): AuxiliarySettings | undefined {
+  if (!isPlainObject(raw)) return undefined
+  const out: Record<string, unknown> = omitKnownKeys(raw, AUXILIARY_KNOWN_KEYS)
+  for (const key of AUXILIARY_TARGET_KEYS) {
+    const target = parseAuxiliaryTargetLenient(raw[key])
+    if (target !== undefined) out[key] = target
+  }
+  if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim()) {
+    out.reasoningEffort = raw.reasoningEffort.trim()
+  }
+  return Object.keys(out).length > 0 ? (out as AuxiliarySettings) : undefined
+}
+
 export function parseSettingsDocument(
   raw: Record<string, unknown>,
   filePath = '<settings>',
@@ -420,11 +457,14 @@ export function parseSettingsDocument(
     }
   }
 
+  const auxiliary = parseAuxiliarySettingsLenient(raw.auxiliary)
+
   return {
-    ...omitKnownKeys(raw, ['version', 'defaults', 'providers', ...DEFAULT_KEYS]),
+    ...omitKnownKeys(raw, ['version', 'defaults', 'providers', 'auxiliary', ...DEFAULT_KEYS]),
     version: 1,
     ...(Object.keys(mergedDefaults).length > 0 ? { defaults: mergedDefaults } : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
+    ...(auxiliary ? { auxiliary } : {}),
   } as DshCliSettings
 }
 
@@ -489,9 +529,13 @@ export function saveUserSettings(configDir: string, settings: DshCliSettings): s
     ...(settings.providers && Object.keys(settings.providers).length > 0
       ? { providers: settings.providers }
       : {}),
+    ...(settings.auxiliary && Object.keys(settings.auxiliary).length > 0
+      ? { auxiliary: settings.auxiliary }
+      : {}),
   }
   if (!settings.defaults || Object.keys(settings.defaults).length === 0) delete payload.defaults
   if (!settings.providers || Object.keys(settings.providers).length === 0) delete payload.providers
+  if (!settings.auxiliary || Object.keys(settings.auxiliary).length === 0) delete payload.auxiliary
   const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`
   fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
   fs.chmodSync(tmpPath, 0o600)
