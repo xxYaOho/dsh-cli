@@ -293,17 +293,18 @@ describe('AboutScreenController auth menu and onboarding', () => {
     controller.open()
     controller.setAuthState('signed-in')
     const plain = controller.lastFrameLines.map((l) => stripTerminalSequences(l))
-    const closeLine = plain.find((l) => l.includes('Close')) ?? ''
-    const logoutLine = plain.find((l) => l.includes('Logout')) ?? ''
-    assert.ok(closeLine.includes('›  Close'), `expected Close focused by default, got: ${closeLine}`)
-    assert.equal(logoutLine.includes('›'), false)
+    const logoutIdx = plain.findIndex((l) => l.includes('Logout'))
+    const closeIdx = plain.findIndex((l) => l.includes('Close'))
+    assert.ok(logoutIdx >= 0 && closeIdx > logoutIdx, 'Logout must stay in the top slot above Close')
+    assert.equal(plain[logoutIdx]!.includes('›'), false)
+    assert.ok(plain[closeIdx]!.includes('›  Close'), `expected cursor on Close by default, got: ${plain[closeIdx]}`)
 
     // Pressing Enter immediately closes without logging out
     terminal.emitInput('\r')
     assert.equal(logoutCalls, 0)
     assert.equal(closed, 1)
 
-    // Re-open in signed-in state, navigate down to Logout, and confirm
+    // Re-open in signed-in state, move cursor UP to Logout, and confirm
     const controller2 = new AboutScreenController(terminal, {
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
@@ -321,7 +322,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
       onClose: () => {},
     })
     controller2.open()
-    terminal.emitInput('\x1b[B')
+    terminal.emitInput('\x1b[A')
     terminal.emitInput('\r')
     await new Promise((r) => setTimeout(r, 10))
     assert.equal(logoutCalls, 1)

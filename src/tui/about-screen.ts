@@ -643,7 +643,12 @@ export class AboutScreenController {
     this.coreVersion = options.coreVersion
     this.appearance = options.appearance ?? detectAppearanceFromEnv(options.env) ?? 'dark'
     this.authPhase = options.auth ? (options.auth.initialState ?? 'probing') : null
-    this.selectedIndex = 0
+    this.selectedIndex = this.defaultSelectedIndexForPhase(this.authPhase)
+  }
+
+  private defaultSelectedIndexForPhase(phase: AboutAuthPhase | null): number {
+    if (phase === 'signed-in' || phase === 'logging-in') return 1
+    return 0
   }
 
   get isOpen(): boolean {
@@ -674,8 +679,8 @@ export class AboutScreenController {
     if (this.authPhase === 'logging-in' || this.authPhase === 'logging-out') return
     this.authPhase = state
     this.authNotice = notice
-    // Always land on index 0: Login (signed-out), Close (signed-in, anti-misclick), Close (unavailable)
-    this.selectedIndex = 0
+    // Keep action positions stable: move cursor to Close (index 1) when signed-in to prevent accidental logout
+    this.selectedIndex = this.defaultSelectedIndexForPhase(state)
     if (this.active) this.render(0)
   }
 
@@ -751,8 +756,8 @@ export class AboutScreenController {
         ]
       case 'signed-in':
         return [
-          { id: 'close', label: 'Close' },
           { id: 'logout', label: 'Logout' },
+          { id: 'close', label: 'Close' },
         ]
       case 'logging-in':
         return [
@@ -894,7 +899,7 @@ export class AboutScreenController {
         if (result.ok) {
           this.authPhase = 'signed-in'
           this.authNotice = undefined
-          this.selectedIndex = 0 // Close
+          this.selectedIndex = this.defaultSelectedIndexForPhase('signed-in')
           auth.onLoginSuccess?.()
           if (auth.closeOnLoginSuccess) {
             this.close()
@@ -933,11 +938,11 @@ export class AboutScreenController {
         if (!this.active) return
         if (result.ok) {
           this.authPhase = 'signed-out'
-          this.selectedIndex = 0
+          this.selectedIndex = this.defaultSelectedIndexForPhase('signed-out')
           this.authNotice = undefined
         } else {
           this.authPhase = 'signed-in'
-          this.selectedIndex = 0
+          this.selectedIndex = this.defaultSelectedIndexForPhase('signed-in')
           this.authNotice = result.reason
         }
         this.render(0)
@@ -945,7 +950,7 @@ export class AboutScreenController {
       (err) => {
         if (!this.active) return
         this.authPhase = 'signed-in'
-        this.selectedIndex = 0
+        this.selectedIndex = this.defaultSelectedIndexForPhase('signed-in')
         this.authNotice = err instanceof Error ? err.message : String(err)
         this.render(0)
       },
