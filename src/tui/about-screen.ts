@@ -822,7 +822,9 @@ export class AboutScreenController {
           const noise = renderBrailleNoiseRow(ABOUT_CARD_WIDTH, this.simTime, palette, isLight)
           footerLines.push(this.formatActionLine(noise, isSelected, cardLeftPad, cols, palette))
         } else {
-          const label = isSelected ? item.label : fgRgb(palette.key, item.label)
+          const label = isSelected
+            ? fgRgb(BRAND_PRIMARY_RGB, item.label)
+            : fgRgb(palette.key, item.label)
           footerLines.push(this.formatActionLine(label, isSelected, cardLeftPad, cols, palette))
         }
       }
