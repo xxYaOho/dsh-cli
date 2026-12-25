@@ -351,3 +351,38 @@ export function resolveFinalAuxiliaryRows(input: {
 
   return { rows, warnings }
 }
+
+export const AUXILIARY_MANAGED_ROW_IDS: ReadonlySet<string> = new Set([
+  AUXILIARY_SHARED_ROW_ID,
+  ...Object.values(AUXILIARY_TASK_ROW_IDS),
+])
+
+export function diffAuxiliaryRows(
+  initialRows: ReadonlyArray<{ id: string; config: AuxiliaryRowConfig }>,
+  finalRows: ReadonlyArray<{ id: string; config: AuxiliaryRowConfig }>,
+): Array<{ id: string; config: AuxiliaryRowConfig }> {
+  const diff: Array<{ id: string; config: AuxiliaryRowConfig }> = []
+  for (const row of finalRows) {
+    const initial = initialRows.find((item) => item.id === row.id)
+    if (!initial || JSON.stringify(initial.config) !== JSON.stringify(row.config)) {
+      diff.push({ id: row.id, config: structuredClone(row.config) })
+    }
+  }
+  return diff
+}
+
+export function mergeAuxiliaryRowsIntoPatchDocument(
+  doc: unknown[],
+  finalAppliedRows: Array<{ id: string; config: AuxiliaryRowConfig }>,
+  managedIds: ReadonlySet<string>,
+): unknown[] {
+  const kept = doc.filter((item) => {
+    if (!isPlainObject(item)) return true
+    const id = item.id
+    return !(typeof id === 'string' && managedIds.has(id))
+  })
+  return [
+    ...kept,
+    ...finalAppliedRows.map((row) => ({ id: row.id, config: structuredClone(row.config) })),
+  ]
+}

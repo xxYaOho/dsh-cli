@@ -4,6 +4,9 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import {
+  AUXILIARY_MANAGED_ROW_IDS,
+  diffAuxiliaryRows,
+  mergeAuxiliaryRowsIntoPatchDocument,
   planAuxiliaryRows,
   resolveFinalAuxiliaryRows,
 } from '../../dist/cli/auxiliary-config.js'
@@ -255,4 +258,60 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     catalogProviders: CATALOG,
   })
   assert.ok(!byId(explicitPrimaryShared.rows, SHARED))
+})
+
+test('diffAuxiliaryRows compares config JSON by id and returns changed or new final rows in order', () => {
+  const initial = [
+    { id: TITLE, config: { model: 'primary' as const } },
+    { id: TIMELINE, config: { model: { provider: 'p1', model: 'm1' } } },
+  ]
+  const final = [
+    { id: TIMELINE, config: { model: { provider: 'p1', model: 'm1' } } },
+    { id: TITLE, config: { model: { provider: 'p1', model: 'm2' } } },
+    { id: TRANSLATION, config: { model: 'primary' as const } },
+  ]
+  const diff = diffAuxiliaryRows(initial, final)
+  assert.deepEqual(diff, [
+    { id: TITLE, config: { model: { provider: 'p1', model: 'm2' } } },
+    { id: TRANSLATION, config: { model: 'primary' } },
+  ])
+  assert.deepEqual(diffAuxiliaryRows(initial, initial), [])
+})
+
+test('mergeAuxiliaryRowsIntoPatchDocument replaces only managed top-level rows and never touches insert or non-managed rows', () => {
+  const insertBlock = {
+    insert: [
+      { id: TITLE, config: { model: 'keep-inside-insert' } },
+      { id: 'other-plugin', name: 'x' },
+    ],
+  }
+  const nonAuxRow = { id: 'agent-default-model', config: { provider: 'p', model: 'm' } }
+  const handwrittenAux = { id: SHARED, config: { model: 'automatic', candidates: [{ provider: 'p', model: 'm' }] } }
+  const doc: unknown[] = [
+    { id: TITLE, config: { model: 'primary' } },
+    insertBlock,
+    nonAuxRow,
+    handwrittenAux,
+    'literal-row',
+    null,
+  ]
+  const snapshotDoc = structuredClone(doc)
+  const merged = mergeAuxiliaryRowsIntoPatchDocument(
+    doc,
+    [{ id: TITLE, config: { model: { provider: 'p1', model: 'm2' } } }],
+    new Set([TITLE]),
+  )
+
+  assert.notEqual(merged, doc)
+  assert.deepEqual(doc, snapshotDoc, 'input doc must not be mutated')
+  assert.ok(merged.includes(insertBlock), 'insert block reference preserved untouched')
+  assert.ok(merged.includes(nonAuxRow), 'non-aux row preserved')
+  assert.ok(merged.includes(handwrittenAux), 'aux row not in managedIds preserved untouched')
+  assert.ok(merged.includes('literal-row') && merged.includes(null))
+  assert.equal(merged.filter((r) => (r as { id?: string })?.id === TITLE).length, 1)
+  assert.deepEqual(merged.at(-1), { id: TITLE, config: { model: { provider: 'p1', model: 'm2' } } })
+  assert.deepEqual(
+    [...AUXILIARY_MANAGED_ROW_IDS].sort(),
+    [SHARED, TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW].sort(),
+  )
 })

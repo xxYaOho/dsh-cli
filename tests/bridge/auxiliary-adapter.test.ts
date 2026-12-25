@@ -200,6 +200,10 @@ test('applyAuxiliaryRows updates nested volatile refs in memory without write AP
   assert.equal(sharedEffective.model.get(), 'automatic')
   assert.equal(sharedEffective.reasoningEffort.get(), 'low')
   assert.deepEqual(sharedEffective.candidates, [{ provider: 'keep-p', model: 'keep-m' }])
+  assert.deepEqual(result.appliedRawConfigs?.[SHARED_ID], shared.entry.fiber!.rawConfig)
+  assert.ok(
+    (result.appliedRawConfigs?.[SHARED_ID] as unknown as { candidates?: unknown[] })?.candidates?.length === 1,
+  )
 
   assert.equal(traps.resolve, 0)
   assert.equal(traps.loaderUpdate, 0)

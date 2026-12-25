@@ -429,3 +429,68 @@ test('--dsh-home overrides DSH_HOME for main conversation without triggering eph
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('parseCliArgs main chat extracts auxiliary env/settings/initial rows without triggering ephemeral overrides', () => {
+  const tmp = makeTempDir('dsc-aux-args-')
+  try {
+    const dshHome = path.join(tmp, 'dsh-home')
+    const configDir = path.join(dshHome, 'config', 'dsh-cli')
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(configDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        auxiliary: {
+          model: 'settings-shared',
+          title: 'settings-title',
+          reasoningEffort: 'low',
+        },
+      }),
+      { mode: 0o600 },
+    )
+    fs.writeFileSync(
+      path.join(dshHome, 'cordis.patch.yml'),
+      "- id: auxiliary-model-translation\n  config:\n    model: primary\n",
+      'utf8',
+    )
+
+    const baseEnv = {
+      DSH_HOME: dshHome,
+      DSH_CLI_AUXILIARY_MODEL: '  env-provider/env-shared  ',
+      DSH_CLI_AUXILIARY_TITLE_MODEL: '   ',
+      DSH_CLI_AUXILIARY_AUTO_REVIEW_MODEL: ' / ',
+    }
+    const cfg = parseCliArgs([], { cwd: tmp, env: baseEnv, homedir: tmp })
+    assert.deepEqual(cfg.auxiliaryEnv, {
+      DSH_CLI_AUXILIARY_MODEL: 'env-provider/env-shared',
+      DSH_CLI_AUXILIARY_AUTO_REVIEW_MODEL: '/',
+    })
+    assert.deepEqual(cfg.auxiliarySettings, {
+      model: 'settings-shared',
+      title: 'settings-title',
+      reasoningEffort: 'low',
+    })
+    assert.deepEqual(cfg.auxiliaryInitialRows, [
+      { id: 'auxiliary-model-session-title', config: { model: 'primary' } },
+      { id: 'auxiliary-model-timeline-report', config: { model: 'primary' } },
+      { id: 'auxiliary-model-auto-review', config: { model: 'primary' } },
+    ])
+    assert.equal(cfg.ephemeral, false)
+    assert.equal(cfg.useEphemeralCredentials, false)
+    assert.equal(cfg.routeSource, 'dsh default')
+    assert.deepEqual(cfg.selection, {})
+
+    const bare = parseCliArgs([], { cwd: tmp, env: { DSH_HOME: dshHome }, homedir: tmp })
+    assert.deepEqual(bare.auxiliaryEnv, {})
+    assert.deepEqual(bare.auxiliarySettings, { model: 'settings-shared', title: 'settings-title', reasoningEffort: 'low' })
+
+    for (const argv of [['setting', 'default'], ['login'], ['logout'], ['about'], ['--help']]) {
+      const sub = parseCliArgs(argv, { cwd: tmp, env: baseEnv, homedir: tmp })
+      assert.equal(sub.auxiliaryEnv, undefined, `${argv[0]} must not carry auxiliaryEnv`)
+      assert.equal(sub.auxiliarySettings, undefined, `${argv[0]} must not carry auxiliarySettings`)
+      assert.equal(sub.auxiliaryInitialRows, undefined, `${argv[0]} must not carry auxiliaryInitialRows`)
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

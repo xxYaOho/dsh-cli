@@ -79,6 +79,15 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
   完成后提醒用户通过 `dsc setting provider` 写入对应 `MY_PROVIDER_API_KEY` 凭据（或在启动时导出同名环境变量并附加 `--env-credentials`）。
 - **会话内临时切换**：使用 `/models`、`/effort`、`/permission`、`/mode`、`/plan`。
 
+**辅助模型（会话标题等）配置要点**
+
+- 默认会话标题跟随当前主模型（`primary`），不会静默切到 DeepSeek Flash 产生额外计费。
+- 临时覆盖用 shell `export` 传入 `DSH_CLI_AUXILIARY_MODEL`（共享）或 `DSH_CLI_AUXILIARY_TITLE_MODEL` / `DSH_CLI_AUXILIARY_TIMELINE_MODEL` / `DSH_CLI_AUXILIARY_TRANSLATION_MODEL` / `DSH_CLI_AUXILIARY_AUTO_REVIEW_MODEL`（任务级），仅本次启动生效、不回写设置、不触发凭据隔离。
+- 持久配置编辑用户级 `$DSH_HOME/config/dsh-cli/settings.json` 的 `auxiliary` 字段（`model` 共享、`reasoningEffort`、`title`/`timeline`/`translation`/`autoReview` 细粒度）；优先级为：任务 env > 任务 settings > 共享 env > 共享 settings > 默认 `primary`。
+- 取值支持 `model-id` 或 `/model-id`（省略 provider 时跟随主会话 provider）、`provider/model-id`、关键字 `primary`（共享/任务）、`auxiliary`（仅任务）、`auto`（仅共享）以及 settings 内的 `{ provider, model }` 对象；完整语法与优先级细节见 `documents/cli-reference.md`。
+- 配置了模型目录中不存在的模型 id 时不会阻断启动，而是在 TUI transcript 中显示警告并回退到主模型 `primary`。
+- **必须用 `export` 传环境变量，不要写进 `~/.dsh/.env` 或项目 `.env`**：DSH `loadLayeredEnv` 拒绝 `.env` 中的 `DSH_` 前缀 bootstrap-only 变量并中止启动。
+
 ### 3.3 配置 MCP 服务
 
 1. 项目级 MCP 优先写入 `.dsh/mcp.json`（或兼容共享的 `.agents/mcp.json` / `.mcp.json`）；跨项目共享写入 `~/.agents/mcp.json`。

@@ -174,6 +174,7 @@ export async function applyAuxiliaryRows(
   const applied: string[] = []
   const missing: string[] = []
   const appliedConfigs: Record<string, AuxiliaryRowConfig> = {}
+  const appliedRawConfigs: Record<string, AuxiliaryRowConfig> = {}
   const effectiveModels: Record<string, unknown> = {}
   const rows = Array.isArray(params?.rows) ? params.rows : []
 
@@ -211,11 +212,14 @@ export async function applyAuxiliaryRows(
       }
       applied.push(rowId)
       appliedConfigs[rowId] = structuredClone(row.config)
+      if (isPlainObject(entry.fiber?.rawConfig)) {
+        appliedRawConfigs[rowId] = structuredClone(entry.fiber.rawConfig) as AuxiliaryRowConfig
+      }
       if (outcome.modelSnapshot !== undefined) effectiveModels[rowId] = outcome.modelSnapshot
     } catch {
       missing.push(rowId)
     }
   }
 
-  return { applied, missing, appliedConfigs, effectiveModels }
+  return { applied, missing, appliedConfigs, appliedRawConfigs, effectiveModels }
 }

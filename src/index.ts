@@ -37,15 +37,24 @@ import {
   upsertUserProvider,
 } from './cli/settings-store.js'
 import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
+import {
+  AUXILIARY_MANAGED_ROW_IDS,
+  diffAuxiliaryRows,
+  mergeAuxiliaryRowsIntoPatchDocument,
+  resolveFinalAuxiliaryRows,
+} from './cli/auxiliary-config.js'
+import { collectUserConfiguredAuxiliaryRowIds } from './cli/auxiliary-patch-file.js'
 import { detectTerminalLocale } from './protocol/locale.js'
 import {
   type AccountStateResult,
+  type AuxiliaryRowConfig,
   type AuxiliarySettings,
   type ClientEngine,
   type DshCliSettings,
   type LaunchConfig,
   type ModelSelectionOverride,
   type ProviderCatalogEntry,
+  type RuntimeApplyAuxiliaryResult,
   type SessionCreateResult,
   type SessionResumeResult,
   type SettingsDefaults,
@@ -999,6 +1008,58 @@ export async function runCli(
     }
 
     const initialSession = await initializeSession(activeBackend, sessionConfig)
+    const initialAuxiliaryRows = activeConfig.auxiliaryInitialRows ?? []
+    const resolvedAuxiliary = resolveFinalAuxiliaryRows({
+      ...(activeConfig.auxiliarySettings !== undefined ? { settings: activeConfig.auxiliarySettings } : {}),
+      ...(activeConfig.auxiliaryEnv !== undefined ? { env: activeConfig.auxiliaryEnv } : {}),
+      initialRows: initialAuxiliaryRows,
+      userPatchRowIds: collectUserConfiguredAuxiliaryRowIds(activeConfig.dshHome),
+      catalogProviders: activeBackend.initResult.providers,
+      primaryProvider: initialSession.status.provider,
+    })
+    const startupNotices = [...resolvedAuxiliary.warnings]
+    const finalAuxiliaryRows = resolvedAuxiliary.rows
+    const diffRows = diffAuxiliaryRows(initialAuxiliaryRows, finalAuxiliaryRows)
+
+    if (diffRows.length > 0) {
+      const diffIds = new Set(diffRows.map((row) => row.id))
+      const res = await activeBackend.engine
+        .applyAuxiliary({ rows: diffRows })
+        .catch((): RuntimeApplyAuxiliaryResult => ({ applied: [], missing: diffRows.map((row) => row.id) }))
+      const appliedIds = new Set(res.applied.filter((id) => !res.missing.includes(id)))
+      if (res.missing.length > 0 || appliedIds.size < diffIds.size) {
+        const applyWarning = '部分辅助模型配置未能在当前运行环境生效，已保留原有设置'
+        if (!startupNotices.includes(applyWarning)) startupNotices.push(applyWarning)
+      }
+      const effectiveAppliedRows: Array<{ id: string; config: AuxiliaryRowConfig }> = [
+        ...initialAuxiliaryRows.filter((row) => !diffIds.has(row.id)),
+        ...finalAuxiliaryRows.filter((row) => appliedIds.has(row.id)),
+      ]
+      const managedIds = new Set(
+        [...initialAuxiliaryRows.map((row) => row.id), ...finalAuxiliaryRows.map((row) => row.id)].filter(
+          (id) => AUXILIARY_MANAGED_ROW_IDS.has(id),
+        ),
+      )
+      const patchRows = effectiveAppliedRows.map((row) => ({
+        id: row.id,
+        config: res.appliedRawConfigs?.[row.id] ?? row.config,
+      }))
+      try {
+        const patchPath = path.join(activeBackend.runDir, 'runtime.patch.json')
+        const doc: unknown = JSON.parse(fs.readFileSync(patchPath, 'utf8'))
+        if (Array.isArray(doc)) {
+          const nextDoc = mergeAuxiliaryRowsIntoPatchDocument(doc, patchRows, managedIds)
+          const tmpPatchPath = path.join(activeBackend.runDir, `.runtime.patch.json.${process.pid}.tmp`)
+          fs.writeFileSync(tmpPatchPath, `${JSON.stringify(nextDoc, null, 2)}\n`, { mode: 0o600 })
+          fs.chmodSync(tmpPatchPath, 0o600)
+          fs.renameSync(tmpPatchPath, patchPath)
+        }
+      } catch {
+        const syncWarning = '辅助模型临时补丁文件同步失败，配置热重载时可能恢复初始值'
+        if (!startupNotices.includes(syncWarning)) startupNotices.push(syncWarning)
+      }
+    }
+
     const app = new DshTuiApp(activeBackend.engine, activeBackend.initResult, initialSession, {
       version: readCliVersion(),
       terminal: options.terminal,
@@ -1006,6 +1067,7 @@ export async function runCli(
       ephemeral: activeConfig.ephemeral,
       homeDir: options.homedir,
       presetFiles: options.presetFiles,
+      ...(startupNotices.length > 0 ? { startupNotices } : {}),
       onSavePrefs: (prefs) => {
         saveUserPrefs(activeConfig.configDir, prefs, {
           ephemeral: activeConfig.ephemeral,

@@ -87,10 +87,82 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_DSH_BIN` | `--dsh-bin` | `dsh` 可执行文件路径 |
 | `DSH_CLI_STARTUP_TIMEOUT_MS` | `--startup-timeout-ms` | 启动总超时（正整数，毫秒） |
 | `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `$DSH_HOME/config/dsh-cli`） |
+| `DSH_CLI_AUXILIARY_MODEL` | 共享辅助模型覆盖（无 CLI 选项） | 取值为模型写法或 `primary`/`auto`；优先于 `auxiliary.model` 设置，低于任务级覆盖 |
+| `DSH_CLI_AUXILIARY_TITLE_MODEL` | 会话标题辅助模型覆盖 | 取值见下节；优先于共享模型与 `auxiliary.title`，仅本次启动生效 |
+| `DSH_CLI_AUXILIARY_TIMELINE_MODEL` | 时间线报告辅助模型覆盖 | 取值见下节；优先于共享模型与 `auxiliary.timeline`，仅本次启动生效 |
+| `DSH_CLI_AUXILIARY_TRANSLATION_MODEL` | 翻译辅助模型覆盖 | 取值见下节；优先于共享模型与 `auxiliary.translation`，仅本次启动生效 |
+| `DSH_CLI_AUXILIARY_AUTO_REVIEW_MODEL` | 自动审查辅助模型覆盖 | 取值见下节；优先于共享模型与 `auxiliary.autoReview`，仅本次启动生效 |
 | `DSH_HOME` | — | 覆盖 DSH 主目录（默认 `~/.dsh`），同时传递给后台 `dsh` 进程；主对话传 `--dsh-home` 时以参数为准 |
 | `DSH_AGENTS_HOME` | — | 覆盖共享 `.agents` 根目录（默认 `~/.agents`），同时传递给后台 `dsh` 进程 |
 
-注：`--no-reasoning`、`--context-window`、`--max-tokens`、`--auto`、`-c/--continue`、`-r/--resume`、`--worktree` 与 `--cwd` 仅通过命令行参数提供，没有对应的 `DSH_CLI_*` 环境变量。
+注：`--no-reasoning`、`--context-window`、`--max-tokens`、`--auto`、`-c/--continue`、`-r/--resume`、`--worktree` 与 `--cwd` 仅通过命令行参数提供，没有对应的 `DSH_CLI_*` 环境变量。5 个 `DSH_CLI_AUXILIARY_*` 变量同样没有对应 CLI 参数，且仅主对话生效（`dsc setting`/`login`/`about` 等子命令忽略）。
+
+### 辅助模型配置（`auxiliary`）
+
+DSH `0.4` 的辅助任务（会话标题 `title`、时间线报告 `timeline`、翻译 `translation`、自动审查 `autoReview`）默认由 `auxiliary-model` 候选自动选路。dsc 默认注入 `auxiliary-model-session-title: { model: 'primary' }` 使会话标题跟随主模型；其余辅助项未配置时不注入覆盖，保留上游默认行为。
+
+**取值语法**
+
+- `'model-id'`（不含 `/`）：指定 model id，省略 provider；provider 在会话建立时取主会话最终解析出的 provider（`initialSession.status.provider`）补全。
+- `'/model-id'`（单个前导 `/` 且 model 段非空）：与 `'model-id'` 完全等价。
+- `'provider/model-id'`：指定 provider 与 model（model id 内部可继续包含 `/`；若模型字面 id 恰为 `primary`/`auxiliary`/`auto`，须用此形式避免被当作关键字）。
+- 关键字：`'primary'`（共享与任务级均合法，跟随主模型）；`'auxiliary'`（仅任务级合法，表示跟随共享辅助模型；共享级写 `'auxiliary'` 视为非法）；`'auto'`（仅共享级合法，映射为 DSH 的 `'automatic'` 自动候选；任务级写 `'auto'` 视为非法，任务级应写 `'auxiliary'`）。
+- 对象形式（仅 `settings.json` 内）：`{ "provider": "...", "model": "..." }`，两者 trim 后均须非空，不支持空 provider 继承。
+
+**优先级与继承链**
+
+对每个辅助任务独立求值，完整优先级从高到低为：
+
+```text
+任务级环境变量（DSH_CLI_AUXILIARY_<TASK>_MODEL）
+  > 任务级 settings.json（auxiliary.title / timeline / translation / autoReview）
+    > 共享环境变量（DSH_CLI_AUXILIARY_MODEL）
+      > 共享 settings.json（auxiliary.model）
+        > 回退值 'primary'（跟随当前主模型）
+```
+
+- `autoReview` 省略规则：仅当 `autoReview` 与共享 `model` 在 env 和 `settings.json` 中都未显式配置时，不注入 `auxiliary-model-auto-review` 覆盖行（上游默认即 `primary`）；共享 `model` 显式配置时 `autoReview` 继承共享值。
+- 两阶段应用：启动 patch 先写入保守占位 `'primary'`（不写未校验的模型对象）；会话建立后用真实模型目录与主会话 provider 做目录校验并补全 provider，仅把与初始行有差异的行通过内存 RPC 一次性应用到运行中的后端，并同步重写 dsc 私有临时 `runtime.patch.json`（`0600` 原子替换），防止后续重挂载回退。差异为空时不发 RPC、不重写临时文件。
+
+**无效回退规则**
+
+- **语法级无效**（如 `'/'`、`'//x'`、空 provider、任务级写 `'auto'`、共享级写 `'auxiliary'`）：先按语法分级回退——任务级 env 语法无效时先回退 `settings.json` 该任务自身语法合法的值，无合法任务值则继承当前已生效的共享值；共享级 env 语法无效时先回退 `settings.json` 的 `auxiliary.model`（若语法合法），再回 `primary`。每次回退产生警告。
+- **模型目录未命中**（语法合法但模型 id 不在启动后的 `catalogProviders` 目录中，或 provider 省略而主会话 provider 缺失）：统一回退主模型 `'primary'`，不再回退其它候选，也不因该配置导致后端启动失败。进入 TUI 后 transcript 中会出现「辅助模型设置 ... 已回退为主模型 (primary)」警告提示。
+- 运行期内存应用若部分行未生效，同样保留安全设置并在 TUI 内提示「部分辅助模型配置未能在当前运行环境生效，已保留原有设置」。`auxiliary` 字段在 `settings.json`（及项目级 `.dsh/cli.json`）中采用宽松读入，非法字段被忽略而不会导致参数解析报错退出；项目级配置中的 `auxiliary` 不进入运行逻辑（只读取用户级 `settings.json`）。
+
+**`settings.json` 的 `auxiliary` 结构示例**
+
+```jsonc
+{
+  "version": 1,
+  "auxiliary": {
+    "model": "deepseek-flash",
+    "reasoningEffort": "low",
+    "title": "deepseek-account/deepseek-flash",
+    "timeline": "primary",
+    "translation": { "provider": "deepseek-account", "model": "deepseek-flash" },
+    "autoReview": "primary"
+  }
+}
+```
+
+- `dsc setting default` 设置面板仅提供共享项 `Auxiliary Model`（跟随主模型 / Auto / 模型列表选择 / 重置 `auxiliary.model`），四个子任务只能在 `settings.json` 或环境变量中配置。
+- `settings.json` 中的 `reasoningEffort`：仅当目标具体模型 `models[].reasoning.efforts` 声明包含该档位时才写入具体模型任务行；模型不支持或未声明该档位时忽略该值并输出警告（绝不因非法 effort 导致辅助请求报 `UNSUPPORTED_REASONING_EFFORT`）。任务行为 `'primary'` 或 `'auxiliary'` 时不附加任务级 `reasoningEffort`；共享行为 `'automatic'` 时可携带 `reasoningEffort`。
+
+**环境变量传递方式（重要：`export` 而非 `.env`）**
+
+这 5 个 `DSH_CLI_AUXILIARY_*` 环境变量**必须用 shell `export` 传入**（如 `export DSH_CLI_AUXILIARY_MODEL=deepseek-flash && dsc`），**不要写进 `~/.dsh/.env` 或项目目录 `.env` 文件**。
+
+原因：后台 `dsh` 启动时会调用 `dsh-app-boot` 的 `loadLayeredEnv` 读取项目 `.env` 与 `$DSH_HOME/.env`。其中 `isBootstrapOnly` 的前缀黑名单 `BOOTSTRAP_PREFIXES` 包含 `'DSH_'`（比较时转为大写，大小写不敏感），因此所有 `DSH_` 前缀变量都属于 bootstrap-only 变量；`loadLayeredEnv` 对 home 层 `.env` 的豁免名单 `isHomeLayerRouteName` 只包含 `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` 与 `DEEPSEEK_BASE_URL`/`DEEPSEEK_SEARCH_BASE_URL`，不包含任何 `DSH_` 变量。只要任一 `.env` 文件声明了 `DSH_CLI_AUXILIARY_*`，`loadLayeredEnv` 就会抛出「sets ... which only the launching environment may set ... export ... instead of putting it in a .env file」错误并中止 `dsh` 启动。通过 shell `export` 继承的进程环境不在拒绝范围内。
+
+**其它边界与手写 patch 保护**
+
+- **不触发凭据隔离、不回写设置**：`DSH_CLI_AUXILIARY_*` 不计入 `hasCliOverride`/`hasEnvOverride`，不改变 `ephemeral`、`routeSource` 与 `useEphemeralCredentials`，也不回写 `settings.json`；仅本次进程启动生效。
+- **手写 `cordis.patch.yml` 保护**：当某辅助行（共享行或任务行）在 dsc 的 env 与 `settings.json` 中均未显式配置时，若 `$DSH_HOME/cordis.patch.yml` 或 `$DSH_HOME/profiles/dsh-cli/cordis.patch.yml` 配置了对应行 id，dsc 不注入该行覆盖（含标题默认 `'primary'` 行也跳过）；一旦 env 或 `settings.json` 对对应项有显式配置（或共享显式配置 `model` 驱动继承任务），dsc 配置优先注入。扫描器建议手写标准 `- id: ...` 块格式：复杂跨多行 flow 数组或纯 YAML 锚点 `<<: *merge` 间接引用可能不被窄扫描识别。
+- **共享 `auto` 与 `candidates` 一致性**：共享模型选择 `'auto'` 时，Bridge 在运行内存以原 `rawConfig` 为基底合并更新（保留原有 `candidates`），且重写私有临时 `runtime.patch.json` 时把内存中合并后的完整配置（含保留的 `candidates`）一并写回，使后续重挂载读取临时 patch 时配置保持一致。整个过程只改内存与私有临时 patch，绝不写用户的 `cordis.patch.yml`。
+- **手写共享行 `reasoningEffort` 的作用域**：手写在 `cordis.patch.yml` 共享行 `auxiliary-model` 上的 `reasoningEffort` 对标题与翻译默认不生效（上游标题与翻译任务默认 `defaultEffort: 'lowest'`，即默认用最低推理档而非 `inherit`），主要影响时间线与自动审查等 `inherit` 任务。
+- **patch `config` 整体替换**：slot 任务行的 `config` 按 DSH patch 语义整体替换（非逐字段深合并），因此 dsc 任务行写出的 `config` 自包含最终 `model`（非共享 `auto` 场景不依赖共享行）。
+- **provider 继承解析一次**：省略 provider 的 `model-id` 只在本次会话建立时按主会话 provider 解析一次；之后用 `/models` 切换主会话模型不会动态重算省略 provider 的辅助值（`model: 'primary'` 的任务仍由 DSH 原生动态跟随主模型）。
 
 ---
 
@@ -169,7 +241,7 @@ CLI 参数
 
 `dsh-cli` 遵循“临时覆盖不污染全局状态”的原则：
 
-1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--dsh-home`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 不计入），本次运行即标记为 ephemeral。
+1. **何时处于 Ephemeral 模式**：只要本次启动传入了任意路由、模型、推理强度、权限、自定义路由或凭据隔离相关的 CLI 参数或 `DSH_CLI_*` 环境变量（`--cwd`、`--dsh-bin`、`--dsh-home`、`--startup-timeout-ms`、`-c`、`-r`、`--worktree` 以及全部 `DSH_CLI_AUXILIARY_*` 辅助模型变量均不计入），本次运行即标记为 ephemeral。
 2. **禁止回写 `settings.json`**：在 ephemeral 模式下，交互过程中通过 `/models`、`/effort`、`/permission` 或 `Shift+Tab` 所做的调整仅对当前会话有效，**不会**写回 `$DSH_HOME/config/dsh-cli/settings.json`。
 3. **非 Ephemeral 模式**：未通过 CLI 或环境变量做上述覆盖时，交互中切换模型、推理强度或权限会将结果合并保存至 `settings.json` 的 `defaults`（完整保留已配置的 `providers`）。
 4. **对 `~/.dsh` 的零污染边界**：`dsc` 仅在 `$DSH_HOME/profiles/dsh-cli/package.json` 幂等准备一个最小运行 profile，运行时通过 `--patch` 传入权限为 `0600` 的临时补丁文件（退出即删除），绝不修改 `$DSH_HOME/cordis.patch.yml`、`$DSH_HOME/.credentials.yaml` 或其他已有的 DSH profile。

@@ -15,6 +15,8 @@ import { fileURLToPath } from 'node:url'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
+  type AuxiliaryRowConfig,
+  type AuxiliarySettings,
   type CustomRouteConfig,
   type LaunchConfig,
   type ModelSelectionOverride,
@@ -34,6 +36,8 @@ import {
   resolveLegacyPrefsPath,
   saveUserDefaults,
 } from './settings-store.js'
+import { AUXILIARY_ENV_KEYS, planAuxiliaryRows } from './auxiliary-config.js'
+import { collectUserConfiguredAuxiliaryRowIds } from './auxiliary-patch-file.js'
 
 export class CliArgError extends Error {
   readonly code: string
@@ -786,6 +790,24 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (model !== undefined) selection.model = model
   if (effort !== undefined) selection.effort = effort
 
+  const isChatBranch = !settingCommand && !authCommand
+  let auxiliaryEnv: Record<string, string> | undefined
+  let auxiliarySettings: AuxiliarySettings | undefined
+  let auxiliaryInitialRows: Array<{ id: string; config: AuxiliaryRowConfig }> | undefined
+  if (isChatBranch) {
+    auxiliaryEnv = {}
+    for (const key of Object.values(AUXILIARY_ENV_KEYS)) {
+      const trimmed = env[key]?.trim()
+      if (trimmed) auxiliaryEnv[key] = trimmed
+    }
+    auxiliarySettings = loadedUser.settings.auxiliary
+    auxiliaryInitialRows = planAuxiliaryRows({
+      ...(auxiliarySettings !== undefined ? { settings: auxiliarySettings } : {}),
+      env: auxiliaryEnv,
+      userPatchRowIds: collectUserConfiguredAuxiliaryRowIds(dshHome),
+    })
+  }
+
   return {
     resolvedCwd,
     dshBin,
@@ -810,6 +832,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     worktreeName,
     ...(settingCommand ? { settingCommand } : {}),
     ...(authCommand ? { authCommand } : {}),
+    ...(auxiliaryEnv !== undefined ? { auxiliaryEnv } : {}),
+    ...(auxiliarySettings !== undefined ? { auxiliarySettings } : {}),
+    ...(auxiliaryInitialRows !== undefined ? { auxiliaryInitialRows } : {}),
     showHelp,
     showVersion,
   }

@@ -9,6 +9,7 @@ import test from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { stripTerminalSequences, type ProgramStatus, type Terminal } from '@earendil-works/pi-tui'
 import { loadUserPrefs, saveUserPrefs } from '../../dist/cli/args.js'
+import { collectUserConfiguredAuxiliaryRowIds } from '../../dist/cli/auxiliary-patch-file.js'
 import { runCli, type RunCliResult } from '../../dist/index.js'
 
 const DSH_BIN = process.env.DSH_CLI_DSH_BIN?.trim() || '/opt/homebrew/bin/dsh'
@@ -1088,6 +1089,240 @@ test(`full production CLI -> Bridge -> TUI end-to-end suite on real dsh ${DSH_VE
       await activeRun.close().catch(() => {})
     }
     await mock.close()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('auxiliary env fallback warning, valid override routing and handwritten patch protection', { timeout: 90_000 }, async (t) => {
+  const tmp = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-aux-e2e-')))
+  const workDir = path.join(tmp, 'work')
+  fs.mkdirSync(workDir, { recursive: true })
+
+  interface AuxHttpRequest { model: string; text: string }
+  const allRequests: AuxHttpRequest[] = []
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = []
+    req.on('data', (c) => chunks.push(c as Buffer))
+    req.on('end', () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}') as {
+        model?: string
+        messages?: Array<{ content?: unknown }>
+      }
+      const model = body.model ?? 'unknown'
+      const text = (body.messages ?? []).map((m) => extractText(m.content)).join('\n')
+      allRequests.push({ model, text })
+      res.writeHead(200, { 'content-type': 'text/event-stream; charset=utf-8' })
+      sendSse(res, model, { role: 'assistant', content: 'AUX OK' })
+      sendSse(res, model, {}, 'stop', { prompt_tokens: 5, completion_tokens: 3, total_tokens: 8 })
+      res.end('data: [DONE]\n\n')
+    })
+  })
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', () => resolve()))
+  const addr = server.address()
+  assert.ok(addr && typeof addr === 'object')
+  const baseUrl = `http://127.0.0.1:${addr.port}/v1`
+  const prevExitCode = process.exitCode
+
+  const makeIsolatedHome = (name: string, extraPatchRows: unknown[] = []): string => {
+    const home = path.join(tmp, name)
+    fs.mkdirSync(home, { recursive: true })
+    fs.writeFileSync(path.join(home, '.credentials.yaml'), 'version: 1\nrefs:\n  AUX_E2E_KEY: aux-e2e-secret\n', { mode: 0o600 })
+    fs.writeFileSync(
+      path.join(home, 'cordis.patch.yml'),
+      JSON.stringify(
+        [
+          { id: 'agent-default-model', config: { provider: 'aux-loop', model: 'default-m' } },
+          ...extraPatchRows,
+          {
+            insert: [
+              {
+                id: `aux-loop-provider-${name}`,
+                name: '@deepseek-ai/dsh-llm-pi-ai/provider',
+                config: {
+                  provider: 'aux-loop',
+                  displayName: 'Aux Loop',
+                  apiKeyEnv: 'AUX_E2E_KEY',
+                  api: 'openai-completions',
+                  baseURL: baseUrl,
+                  models: [
+                    { id: 'default-m', name: 'Default M', contextWindow: 128_000, maxTokens: 4096 },
+                    { id: 'alt-m', name: 'Alt M', contextWindow: 128_000, maxTokens: 4096 },
+                  ],
+                },
+              },
+            ],
+          },
+        ],
+        null,
+        2,
+      ),
+      'utf8',
+    )
+    return home
+  }
+
+  const runEnv = (home: string, extra: Record<string, string> = {}): NodeJS.ProcessEnv =>
+    cleanChildEnv({
+      DSH_HOME: home,
+      DSH_CLI_CONFIG_DIR: path.join(home, 'config', 'dsh-cli'),
+      DSH_AGENTS_HOME: path.join(tmp, `empty-agents-${path.basename(home)}`),
+      ...extra,
+    })
+
+  try {
+    await t.test('Scenario A1: invalid DSH_CLI_AUXILIARY_MODEL falls back to primary with visible transcript warning', async () => {
+      const home = makeIsolatedHome('aux-home-invalid')
+      const term = new E2eMemoryTerminal(100, 30)
+      const run = await runCli(['--cwd', workDir, '--dsh-bin', DSH_BIN], {
+        cwd: workDir,
+        homedir: tmp,
+        terminal: term,
+        attachProcessHandlers: false,
+        env: runEnv(home, { DSH_CLI_AUXILIARY_MODEL: 'nonexistent/model-does-not-exist' }),
+      })
+      try {
+        assert.equal(run.exitCode, 0)
+        assert.equal(run.earlyExit, false)
+        assert.ok(run.app && run.backend)
+        assert.equal(run.config?.ephemeral, false, 'auxiliary env must not mark run ephemeral')
+        assert.equal(run.config?.useEphemeralCredentials, false)
+        assert.equal(run.app.status.provider, 'aux-loop')
+        assert.equal(run.app.status.model, 'default-m')
+
+        const transcriptText = run.app.transcript
+          .render(400)
+          .map((line) => stripTerminalSequences(line))
+          .join('\n')
+        assert.ok(transcriptText.includes('回退'), `expected fallback notice in transcript, got: ${transcriptText.slice(0, 600)}`)
+        assert.ok(transcriptText.includes('primary'), `expected primary keyword in fallback notice: ${transcriptText.slice(0, 600)}`)
+        assert.ok(transcriptText.includes('nonexistent/model-does-not-exist'), 'fallback notice names invalid model target')
+
+        const patchPath = path.join(run.backend.runDir, 'runtime.patch.json')
+        const patchDoc = JSON.parse(fs.readFileSync(patchPath, 'utf8')) as Array<{ id?: string; config?: { model?: unknown } }>
+        const titleRows = patchDoc.filter((row) => row?.id === 'auxiliary-model-session-title')
+        assert.equal(titleRows.length, 1)
+        assert.deepEqual(titleRows[0]?.config, { model: 'primary' })
+        assert.equal(fs.statSync(patchPath).mode & 0o777, 0o600)
+
+        await run.app.submitPrompt('AUX_INVALID_MAIN_TURN ping')
+        await waitUntil(() => !run.app!.isRunning, 15_000, 'A1 main turn idle')
+        assert.ok(allRequests.some((r) => r.model === 'default-m' && r.text.includes('AUX_INVALID_MAIN_TURN')))
+      } finally {
+        await run.close()
+      }
+      assert.ok(prevExitCode === undefined || prevExitCode === 0, 'process.exitCode must not be set to failure')
+    })
+
+    await t.test('Scenario A2: valid DSH_CLI_AUXILIARY_TITLE_MODEL resolves provider and routes title request', async () => {
+      const home = makeIsolatedHome('aux-home-valid', [{ id: 'session-title-llm', disabled: false }])
+      const term = new E2eMemoryTerminal(100, 30)
+      const beforeCount = allRequests.length
+      const run = await runCli(['--cwd', workDir, '--dsh-bin', DSH_BIN], {
+        cwd: workDir,
+        homedir: tmp,
+        terminal: term,
+        attachProcessHandlers: false,
+        env: runEnv(home, { DSH_CLI_AUXILIARY_TITLE_MODEL: 'alt-m' }),
+      })
+      try {
+        assert.equal(run.exitCode, 0)
+        assert.ok(run.app && run.backend)
+        assert.equal(run.config?.ephemeral, false)
+        assert.equal(run.app.status.model, 'default-m')
+        const transcriptText = run.app.transcript
+          .render(400)
+          .map((line) => stripTerminalSequences(line))
+          .join('\n')
+        assert.ok(!transcriptText.includes('已回退为主模型'), `unexpected fallback warning: ${transcriptText}`)
+
+        const patchPath = path.join(run.backend.runDir, 'runtime.patch.json')
+        const patchDoc = JSON.parse(fs.readFileSync(patchPath, 'utf8')) as Array<{ id?: string; config?: { model?: unknown } }>
+        const titleRow = patchDoc.find((row) => row?.id === 'auxiliary-model-session-title')
+        assert.deepEqual(titleRow?.config, { model: { provider: 'aux-loop', model: 'alt-m' } })
+
+        await run.app.submitPrompt('AUX_VALID_MAIN_TURN hello')
+        await waitUntil(() => !run.app!.isRunning, 15_000, 'A2 main turn idle')
+        await waitUntil(
+          () => allRequests.slice(beforeCount).some((r) => r.model === 'alt-m'),
+          10_000,
+          'title request routed to alt-m after applyAuxiliary',
+        )
+        assert.ok(allRequests.slice(beforeCount).some((r) => r.model === 'default-m' && r.text.includes('AUX_VALID_MAIN_TURN')))
+      } finally {
+        await run.close()
+      }
+    })
+
+    await t.test('Scenario B: handwritten cordis.patch.yml auxiliary row is never overridden and file bytes stay identical', async () => {
+      const home = path.join(tmp, 'aux-home-handwritten')
+      fs.mkdirSync(home, { recursive: true })
+      fs.writeFileSync(path.join(home, '.credentials.yaml'), 'version: 1\nrefs:\n  AUX_E2E_KEY: aux-e2e-secret\n', { mode: 0o600 })
+      const handwrittenYaml = [
+        '- id: agent-default-model',
+        '  config:',
+        '    provider: aux-loop',
+        '    model: default-m',
+        '- id: auxiliary-model-session-title',
+        '  config:',
+        '    model:',
+        '      provider: smoke-like',
+        '      model: custom-title',
+        '- insert:',
+        '    - id: aux-loop-provider-handwritten',
+        `      name: '@deepseek-ai/dsh-llm-pi-ai/provider'`,
+        '      config:',
+        '        provider: aux-loop',
+        '        displayName: Aux Loop',
+        '        apiKeyEnv: AUX_E2E_KEY',
+        '        api: openai-completions',
+        `        baseURL: ${baseUrl}`,
+        '        models:',
+        '          - id: default-m',
+        '            name: Default M',
+        '            contextWindow: 128000',
+        '            maxTokens: 4096',
+        '',
+      ].join('\n')
+      const patchFile = path.join(home, 'cordis.patch.yml')
+      fs.writeFileSync(patchFile, handwrittenYaml, 'utf8')
+      const beforeBytes = fs.readFileSync(patchFile)
+
+      const ids = collectUserConfiguredAuxiliaryRowIds(home)
+      assert.ok(ids.has('auxiliary-model-session-title'))
+
+      const term = new E2eMemoryTerminal(100, 30)
+      const run = await runCli(['--cwd', workDir, '--dsh-bin', DSH_BIN], {
+        cwd: workDir,
+        homedir: tmp,
+        terminal: term,
+        attachProcessHandlers: false,
+        env: runEnv(home),
+      })
+      try {
+        assert.equal(run.exitCode, 0)
+        assert.ok(run.app && run.backend)
+        assert.deepEqual(run.config?.auxiliaryInitialRows, [], 'no default primary override planned over handwritten title row')
+
+        const runtimePatch = JSON.parse(
+          fs.readFileSync(path.join(run.backend.runDir, 'runtime.patch.json'), 'utf8'),
+        ) as Array<{ id?: string }>
+        assert.equal(
+          runtimePatch.some((row) => row?.id === 'auxiliary-model-session-title'),
+          false,
+          'runtime.patch.json must not override handwritten auxiliary-model-session-title',
+        )
+        const transcriptText = run.app.transcript
+          .render(400)
+          .map((line) => stripTerminalSequences(line))
+          .join('\n')
+        assert.ok(!transcriptText.includes('已回退为主模型'), `unexpected auxiliary warning: ${transcriptText}`)
+      } finally {
+        await run.close()
+      }
+      assert.deepEqual(fs.readFileSync(patchFile), beforeBytes, 'user handwritten cordis.patch.yml bytes must be identical')
+    })
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })

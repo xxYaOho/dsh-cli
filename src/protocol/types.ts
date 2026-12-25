@@ -89,6 +89,7 @@ export interface RuntimeApplyAuxiliaryResult {
   applied: string[]
   missing: string[]
   appliedConfigs?: Record<string, AuxiliaryRowConfig>
+  appliedRawConfigs?: Record<string, AuxiliaryRowConfig>
   effectiveModels?: Record<string, unknown>
 }
 
@@ -783,6 +784,8 @@ export interface LaunchConfig {
   enableWebServer?: boolean
   updateCommand?: UpdateCommandOptions
   completionCommand?: CompletionCommandOptions
+  auxiliaryEnv?: Record<string, string>
+  auxiliarySettings?: AuxiliarySettings
   auxiliaryInitialRows?: Array<{ id: string; config: AuxiliaryRowConfig }>
   showHelp: boolean
   showVersion: boolean

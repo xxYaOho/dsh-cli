@@ -89,6 +89,7 @@ export interface DshTuiAppOptions {
   presetFiles?: string[]
   readClipboard?: () => string
   writeClipboard?: (text: string) => boolean
+  startupNotices?: readonly string[]
 }
 
 interface FollowUpItem {
@@ -288,6 +289,13 @@ export class DshTuiApp {
 
     this.tui.setFocus(this.editor)
     this.applyBudget()
+
+    if (options.startupNotices && options.startupNotices.length > 0) {
+      for (const text of options.startupNotices) {
+        this.transcript.appendNotice(text)
+      }
+      this.scheduleRender()
+    }
   }
 
   get sessionId(): string {
