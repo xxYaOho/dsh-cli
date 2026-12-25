@@ -10,15 +10,47 @@
 - DeepSeek Harness CLI by Yatu (dsc)
 - 底层核心由 DSH 提供支持, dsc 则专注上层 TUI 和特性功能
 - 跟上 DSH 变更, 保持最新的支持
+- 短期内只支持 macOS 和 Linux，暂不发布到 npm
 
 ## Release and Changelog
 
-- 版本号仅在 `package.json` 定义，其他位置动态读取
-- 完整流程与 Release Spec 见 `docs/simple-wiki/wiki/release-workflow-and-conventions.md`：
-  - 采用 Trunk-Based（单 `main` 开发 + 正式 `vX.Y.Z` tag 发版）；`install.sh` 与 `dsc update` 默认拉取最新正式 tag，显式 `--ref main` 为开发版。
-  - 宽松版本模式：日常迭代用 `patch`，切 `minor`（如对外社区发布 `v0.2.0`）与 `major` 均须 Human 确认；短期不发 npm，仅声明支持 macOS 与 Linux。
-- `CHANGELOG.md` 遵循 ASD-STE100 硬约束：中文、无 Emoji、每条不超过 50 字且只写一个用户可观测变化、禁用括号插叙与多层分号、不写内部实现与文件/参数枚举。
-- 发版须在干净工作区通过验证门禁后单次原子提交并打 annotated tag `v<version>`；已推送 tag 视为不可变历史，事后仅追加文档提交修正。
+### 版本号
+
+只在 `package.json` 中定义版本号，其他位置动态读取。
+
+### 发版模式
+
+完整流程和 Release Spec 见 `docs/simple-wiki/wiki/release-workflow-and-conventions.md`。
+
+- 使用 Trunk-Based 模式，只在 `main` 上开发。
+- 使用正式 tag `vX.Y.Z` 发版。
+- `install.sh` 和 `dsc update` 默认拉取最新的正式 tag。
+- 如需使用开发版，显式指定 `--ref main`。
+
+### 版本升级
+
+- 日常迭代时，升级 `patch`。
+- 升级 `minor` 或 `major` 前，先获得 Human 确认。例如：向社区发布 `v0.2.0`。
+
+### CHANGELOG
+
+`CHANGELOG.md` 必须符合以下 ASD-STE100 硬约束：
+
+- 使用中文，不使用 Emoji。
+- 每条不超过 50 字，只写一个用户可观测的变化。
+- 不使用括号插叙和多层分号。
+- 不写内部实现，不枚举文件或参数。
+
+### 发版步骤
+
+1. 确认工作区干净。
+2. 通过验证门禁。
+3. 将全部发版改动放入一个原子提交。
+4. 创建 annotated tag `v<version>`。
+
+### 已推送的 tag
+
+不要更改已推送的 tag，事后修正只追加文档提交。
 
 ## Simple Wiki
 
