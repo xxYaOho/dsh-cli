@@ -5,6 +5,8 @@ import {
   truncateToWidth,
   type Terminal,
 } from '@earendil-works/pi-tui'
+import type { AccountStateResult, ClientEngine } from '../protocol/types.js'
+import { startAccountSignInFlow } from './setting-app.js'
 import { BRAND_PRIMARY_HEX } from './theme.js'
 
 export const ABOUT_CARD_WIDTH = 30
@@ -29,7 +31,6 @@ interface SurfPalette {
   wetSand: Rgb
   drySand: Rgb
   key: Rgb
-  hint: Rgb
 }
 
 const BRAILLE_BITS = [
@@ -57,7 +58,6 @@ const DARK_THEMES: Record<'day' | 'night', SurfPalette> = {
     wetSand: [34, 68, 76],
     drySand: [64, 62, 56],
     key: [115, 128, 144],
-    hint: [90, 98, 112],
   },
   night: {
     deep: [12, 42, 112],
@@ -67,7 +67,6 @@ const DARK_THEMES: Record<'day' | 'night', SurfPalette> = {
     wetSand: [30, 56, 94],
     drySand: [52, 58, 70],
     key: [115, 128, 148],
-    hint: [90, 98, 112],
   },
 }
 
@@ -81,7 +80,6 @@ const LIGHT_THEMES: Record<'day' | 'night', SurfPalette> = {
     wetSand: [142, 172, 180],
     drySand: [200, 194, 182],
     key: [100, 116, 139],
-    hint: [132, 144, 160],
   },
   night: {
     deep: [15, 46, 110],
@@ -91,7 +89,6 @@ const LIGHT_THEMES: Record<'day' | 'night', SurfPalette> = {
     wetSand: [146, 168, 194],
     drySand: [198, 194, 188],
     key: [100, 116, 139],
-    hint: [132, 144, 160],
   },
 }
 
@@ -148,7 +145,6 @@ function blendPalette(day: SurfPalette, night: SurfPalette, nightWeight: number)
     wetSand: lerpRgb(day.wetSand, night.wetSand, nightWeight),
     drySand: lerpRgb(day.drySand, night.drySand, nightWeight),
     key: lerpRgb(day.key, night.key, nightWeight),
-    hint: lerpRgb(day.hint, night.hint, nightWeight),
   }
 }
 
@@ -478,6 +474,35 @@ function formatKvRow(key: string, value: string, width: number, keyRgb: Rgb): st
   return `${fgRgb(keyRgb, key)}${' '.repeat(gap)}${value}`
 }
 
+export function renderBrailleNoiseRow(
+  width: number,
+  timeSec: number,
+  palette: SurfPalette,
+  isLight: boolean,
+): string {
+  const tick = Math.floor(timeSec * 12)
+  let out = ''
+  for (let col = 0; col < width; col += 1) {
+    let mask = 0
+    for (let dy = 0; dy < 4; dy += 1) {
+      const bits = BRAILLE_BITS[dy]!
+      for (let dx = 0; dx < 2; dx += 1) {
+        const n = hash2(col * 3 + dx + tick * 7, dy * 11 + tick * 13)
+        if (n > 0.24) {
+          mask |= bits[dx]!
+        }
+      }
+    }
+    if (mask === 0) mask = 0x40
+    const shimmer = 0.5 + 0.5 * Math.sin(timeSec * 3.2 - col * 0.28)
+    const baseRgb = isLight ? palette.key : palette.wetSand
+    const accentRgb = isLight ? palette.mid : palette.shallow
+    const rgb = lerpRgb(baseRgb, accentRgb, shimmer * 0.42)
+    out += fgRgb(rgb, String.fromCharCode(0x2800 + mask))
+  }
+  return out
+}
+
 export interface RenderAboutCardOptions {
   version: string
   coreVersion?: string
@@ -541,6 +566,34 @@ export function formatStaticAboutText(options: {
   return lines.join('\n')
 }
 
+export type AboutAuthPhase =
+  | 'probing'
+  | 'signed-out'
+  | 'signed-in'
+  | 'logging-in'
+  | 'logging-out'
+  | 'unavailable'
+
+export interface AboutLoginCallbacks {
+  onUpdate: (info: { authorizeUrl?: string; phaseLabel?: string }) => void
+}
+
+export interface AboutLoginHandle {
+  done: Promise<{ ok: boolean; reason?: string }>
+  cancel: () => Promise<void>
+}
+
+export interface AboutAuthOptions {
+  initialState?: 'probing' | 'signed-out' | 'signed-in' | 'unavailable'
+  /** Label for the close/exit action (default: 'Close'; onboarding uses 'Esc'). */
+  closeLabel?: 'Esc' | 'Close'
+  /** Automatically close the about screen once login succeeds (used by first-run onboarding). */
+  closeOnLoginSuccess?: boolean
+  onLogin?: (callbacks: AboutLoginCallbacks) => AboutLoginHandle
+  onLogout?: () => Promise<{ ok: boolean; reason?: string }>
+  onLoginSuccess?: () => void
+}
+
 export interface AboutScreenOptions {
   version: string
   coreVersion?: string
@@ -551,11 +604,19 @@ export interface AboutScreenOptions {
   appearance?: TerminalAppearance
   /** Probe terminal background via OSC 11 on open (default: true when appearance is omitted). */
   probeAppearance?: boolean
+  /** Optional interactive auth action menu (Login / Logout / probing noise). */
+  auth?: AboutAuthOptions
   /** Clock provider for deterministic testing. */
   now?: () => Date
   /** Disable animation timer for deterministic tests. */
   animate?: boolean
   env?: NodeJS.ProcessEnv
+}
+
+interface MenuItemSpec {
+  id: 'noise' | 'login' | 'logout' | 'close' | 'cancel'
+  label: string
+  isNoise?: boolean
 }
 
 export class AboutScreenController {
@@ -570,12 +631,19 @@ export class AboutScreenController {
   private lastWall = 0
   private oscBuffer = ''
   private frameLines: string[] = []
+  private authPhase: AboutAuthPhase | null
+  private selectedIndex = 0
+  private activeLogin: AboutLoginHandle | null = null
+  private loginUrl: string | undefined
+  private authNotice: string | undefined
 
   constructor(terminal: Terminal, options: AboutScreenOptions) {
     this.terminal = terminal
     this.options = options
     this.coreVersion = options.coreVersion
     this.appearance = options.appearance ?? detectAppearanceFromEnv(options.env) ?? 'dark'
+    this.authPhase = options.auth ? (options.auth.initialState ?? 'probing') : null
+    this.selectedIndex = 0
   }
 
   get isOpen(): boolean {
@@ -586,6 +654,10 @@ export class AboutScreenController {
     return this.appearance
   }
 
+  get currentAuthPhase(): AboutAuthPhase | null {
+    return this.authPhase
+  }
+
   get lastFrameLines(): readonly string[] {
     return this.frameLines
   }
@@ -593,6 +665,17 @@ export class AboutScreenController {
   setCoreVersion(version: string | undefined): void {
     if (this.coreVersion === version) return
     this.coreVersion = version
+    if (this.active) this.render(0)
+  }
+
+  setAuthState(state: 'signed-out' | 'signed-in' | 'unavailable', notice?: string): void {
+    if (!this.options.auth) return
+    // Do not clobber an in-flight user login/logout transition
+    if (this.authPhase === 'logging-in' || this.authPhase === 'logging-out') return
+    this.authPhase = state
+    this.authNotice = notice
+    // Always land on index 0: Login (signed-out), Close (signed-in, anti-misclick), Close (unavailable)
+    this.selectedIndex = 0
     if (this.active) this.render(0)
   }
 
@@ -631,19 +714,81 @@ export class AboutScreenController {
 
   close(): void {
     if (!this.active) return
+    this.cancelInFlightLogin()
     this.restoreTerminal()
     this.options.onClose()
   }
 
   dispose(): void {
     if (!this.active) return
+    this.cancelInFlightLogin()
     this.restoreTerminal()
+  }
+
+  private cancelInFlightLogin(): void {
+    const login = this.activeLogin
+    this.activeLogin = null
+    this.loginUrl = undefined
+    if (login) {
+      void login.cancel().catch(() => undefined)
+    }
+  }
+
+  private getMenuItems(): MenuItemSpec[] {
+    const auth = this.options.auth
+    if (!auth || !this.authPhase) return []
+    const closeLabel = auth.closeLabel ?? 'Close'
+    switch (this.authPhase) {
+      case 'probing':
+        return [
+          { id: 'noise', label: '', isNoise: true },
+          { id: 'close', label: closeLabel },
+        ]
+      case 'signed-out':
+        return [
+          { id: 'login', label: 'Login DeepSeek Account' },
+          { id: 'close', label: closeLabel },
+        ]
+      case 'signed-in':
+        return [
+          { id: 'close', label: 'Close' },
+          { id: 'logout', label: 'Logout' },
+        ]
+      case 'logging-in':
+        return [
+          { id: 'noise', label: '', isNoise: true },
+          { id: 'cancel', label: closeLabel === 'Esc' ? 'Esc' : 'Cancel' },
+        ]
+      case 'logging-out':
+        return [
+          { id: 'noise', label: '', isNoise: true },
+        ]
+      case 'unavailable':
+        return [{ id: 'close', label: closeLabel }]
+    }
+  }
+
+  private formatActionLine(
+    text: string,
+    selected: boolean,
+    cardLeftPad: number,
+    cols: number,
+    palette: SurfPalette,
+  ): string {
+    const pointer = selected ? fgRgb(BRAND_PRIMARY_RGB, '›', true) : ' '
+    if (cardLeftPad >= 3) {
+      const prefix = `${' '.repeat(cardLeftPad - 3)}${pointer}  `
+      return truncateToWidth(`${prefix}${text}`, cols, '')
+    }
+    const prefix = selected ? `${fgRgb(BRAND_PRIMARY_RGB, '›', true)} ` : '  '
+    return truncateToWidth(`${prefix}${text}`, cols, '')
   }
 
   render(dtSec = 0): void {
     if (!this.active) return
     const cols = Math.max(1, Math.floor(this.terminal.columns || 80))
     const rows = Math.max(1, Math.floor(this.terminal.rows || 24))
+    const isLight = this.appearance === 'light'
 
     const { lines: cardLines, palette } = renderAboutCardLines({
       version: this.options.version,
@@ -655,12 +800,41 @@ export class AboutScreenController {
       waveEngine: this.engine,
     })
 
-    const hintRaw = 'esc / q to close'
-    const showHint = rows >= cardLines.length + 3
-    const contentHeight = cardLines.length + (showHint ? 2 : 0)
-    const topPad = Math.max(0, Math.floor((rows - contentHeight) / 2))
     const cardLeftPad = Math.max(0, Math.floor((cols - ABOUT_CARD_WIDTH) / 2))
     const cardIndent = ' '.repeat(cardLeftPad)
+
+    const menuItems = this.getMenuItems()
+    const footerLines: string[] = []
+    if (menuItems.length > 0) {
+      const clampedIdx = Math.min(this.selectedIndex, menuItems.length - 1)
+      this.selectedIndex = Math.max(0, clampedIdx)
+
+      footerLines.push('')
+      for (let i = 0; i < menuItems.length; i += 1) {
+        const item = menuItems[i]!
+        const isSelected = i === this.selectedIndex
+        if (item.isNoise) {
+          const noise = renderBrailleNoiseRow(ABOUT_CARD_WIDTH, this.simTime, palette, isLight)
+          footerLines.push(this.formatActionLine(noise, isSelected, cardLeftPad, cols, palette))
+        } else {
+          const label = isSelected ? item.label : fgRgb(palette.key, item.label)
+          footerLines.push(this.formatActionLine(label, isSelected, cardLeftPad, cols, palette))
+        }
+      }
+
+      if (this.authPhase === 'logging-in' && this.loginUrl) {
+        footerLines.push('')
+        const urlText = truncateToWidth(this.loginUrl, Math.max(1, cols - 4), '…')
+        const urlPad = Math.max(0, Math.floor((cols - urlText.length) / 2))
+        footerLines.push(truncateToWidth(`${' '.repeat(urlPad)}${fgRgb(palette.key, urlText)}`, cols, ''))
+      } else if (this.authNotice) {
+        footerLines.push('')
+        footerLines.push(truncateToWidth(`${cardIndent}${fgRgb(palette.key, this.authNotice)}`, cols, ''))
+      }
+    }
+
+    const totalHeight = cardLines.length + footerLines.length
+    const topPad = Math.max(0, Math.floor((rows - totalHeight) / 2))
 
     const frame = Array<string>(rows).fill('')
     for (let i = 0; i < cardLines.length; i += 1) {
@@ -669,12 +843,10 @@ export class AboutScreenController {
         frame[targetRow] = truncateToWidth(`${cardIndent}${cardLines[i]!}`, cols, '')
       }
     }
-
-    if (showHint) {
-      const hintRow = topPad + cardLines.length + 1
-      if (hintRow >= 0 && hintRow < rows) {
-        const hintPad = Math.max(0, Math.floor((cols - hintRaw.length) / 2))
-        frame[hintRow] = truncateToWidth(`${' '.repeat(hintPad)}${fgRgb(palette.hint, hintRaw)}`, cols, '')
+    for (let i = 0; i < footerLines.length; i += 1) {
+      const targetRow = topPad + cardLines.length + i
+      if (targetRow >= 0 && targetRow < rows) {
+        frame[targetRow] = footerLines[i]!
       }
     }
 
@@ -686,6 +858,111 @@ export class AboutScreenController {
     }
     buffer += '\x1b[?2026l'
     this.terminal.write(buffer)
+  }
+
+  private triggerLogin(): void {
+    const auth = this.options.auth
+    if (!auth?.onLogin) {
+      this.authNotice = 'Login is unavailable here'
+      this.render(0)
+      return
+    }
+    this.authPhase = 'logging-in'
+    this.selectedIndex = 1 // focus Cancel/Esc while signing in
+    this.loginUrl = undefined
+    this.authNotice = undefined
+    this.render(0)
+
+    let handle: AboutLoginHandle | null = null
+    handle = auth.onLogin({
+      onUpdate: (info) => {
+        if (!this.active) return
+        if (handle !== null && this.activeLogin !== handle) return
+        if (info.authorizeUrl !== undefined && info.authorizeUrl !== this.loginUrl) {
+          this.loginUrl = info.authorizeUrl
+          this.render(0)
+        }
+      },
+    })
+    this.activeLogin = handle
+
+    void handle.done.then(
+      (result) => {
+        if (!this.active || this.activeLogin !== handle) return
+        this.activeLogin = null
+        this.loginUrl = undefined
+        if (result.ok) {
+          this.authPhase = 'signed-in'
+          this.authNotice = undefined
+          this.selectedIndex = 0 // Close
+          auth.onLoginSuccess?.()
+          if (auth.closeOnLoginSuccess) {
+            this.close()
+            return
+          }
+          this.render(0)
+        } else {
+          this.authPhase = 'signed-out'
+          this.selectedIndex = 0 // Login DeepSeek Account
+          this.authNotice = result.reason
+          this.render(0)
+        }
+      },
+      (err) => {
+        if (!this.active || this.activeLogin !== handle) return
+        this.activeLogin = null
+        this.loginUrl = undefined
+        this.authPhase = 'signed-out'
+        this.selectedIndex = 0
+        this.authNotice = err instanceof Error ? err.message : String(err)
+        this.render(0)
+      },
+    )
+  }
+
+  private triggerLogout(): void {
+    const auth = this.options.auth
+    if (!auth?.onLogout) return
+    this.authPhase = 'logging-out'
+    this.selectedIndex = 0
+    this.authNotice = undefined
+    this.render(0)
+
+    void auth.onLogout().then(
+      (result) => {
+        if (!this.active) return
+        if (result.ok) {
+          this.authPhase = 'signed-out'
+          this.selectedIndex = 0
+          this.authNotice = undefined
+        } else {
+          this.authPhase = 'signed-in'
+          this.selectedIndex = 0
+          this.authNotice = result.reason
+        }
+        this.render(0)
+      },
+      (err) => {
+        if (!this.active) return
+        this.authPhase = 'signed-in'
+        this.selectedIndex = 0
+        this.authNotice = err instanceof Error ? err.message : String(err)
+        this.render(0)
+      },
+    )
+  }
+
+  private cancelCurrentLogin(): void {
+    const login = this.activeLogin
+    this.activeLogin = null
+    this.loginUrl = undefined
+    if (login) {
+      void login.cancel().catch(() => undefined)
+    }
+    this.authPhase = 'signed-out'
+    this.selectedIndex = 0
+    this.authNotice = undefined
+    this.render(0)
   }
 
   handleInput(data: string): void {
@@ -712,18 +989,85 @@ export class AboutScreenController {
     // Ignore mouse wheel / motion SGR events
     if (data.startsWith('\x1b[<')) return
 
-    if (
-      data === '\x1b' ||
-      data === 'q' ||
-      data === 'Q' ||
-      data === '\r' ||
-      data === '\n' ||
-      data === '\x03' ||
-      matchesKey(data, 'escape') ||
-      matchesKey(data, 'enter') ||
-      matchesKey(data, 'ctrl+c')
-    ) {
+    // Pure card mode (no auth menu)
+    if (!this.options.auth) {
+      if (
+        data === '\x1b' ||
+        data === 'q' ||
+        data === 'Q' ||
+        data === '\r' ||
+        data === '\n' ||
+        data === '\x03' ||
+        matchesKey(data, 'escape') ||
+        matchesKey(data, 'enter') ||
+        matchesKey(data, 'ctrl+c')
+      ) {
+        this.close()
+      }
+      return
+    }
+
+    // Ctrl+C always exits immediately (cancels any active login)
+    if (data === '\x03' || matchesKey(data, 'ctrl+c')) {
       this.close()
+      return
+    }
+
+    // Esc / q
+    if (data === '\x1b' || data === 'q' || data === 'Q' || matchesKey(data, 'escape')) {
+      if (this.authPhase === 'logging-in') {
+        if (this.options.auth.closeOnLoginSuccess) {
+          this.close()
+        } else {
+          this.cancelCurrentLogin()
+        }
+        return
+      }
+      this.close()
+      return
+    }
+
+    const items = this.getMenuItems()
+    if (items.length === 0) return
+
+    // Navigation: Up / Down / j / k / Tab
+    if (data === '\x1b[A' || data === 'k' || matchesKey(data, 'up')) {
+      if (items.length > 1) {
+        this.selectedIndex = (this.selectedIndex - 1 + items.length) % items.length
+        this.render(0)
+      }
+      return
+    }
+    if (data === '\x1b[B' || data === 'j' || data === '\t' || matchesKey(data, 'down') || matchesKey(data, 'tab')) {
+      if (items.length > 1) {
+        this.selectedIndex = (this.selectedIndex + 1) % items.length
+        this.render(0)
+      }
+      return
+    }
+
+    // Confirm: Enter
+    if (data === '\r' || data === '\n' || matchesKey(data, 'enter')) {
+      const selected = items[this.selectedIndex]
+      if (!selected || selected.isNoise) return
+      switch (selected.id) {
+        case 'close':
+          this.close()
+          return
+        case 'cancel':
+          if (this.options.auth.closeOnLoginSuccess) {
+            this.close()
+          } else {
+            this.cancelCurrentLogin()
+          }
+          return
+        case 'login':
+          this.triggerLogin()
+          return
+        case 'logout':
+          this.triggerLogout()
+          return
+      }
     }
   }
 
@@ -736,5 +1080,110 @@ export class AboutScreenController {
     this.terminal.stop()
     const manageAltScreen = this.options.manageAltScreen ?? true
     this.terminal.write(manageAltScreen ? LEAVE_ALT_SCREEN : LEAVE_SHARED_SCREEN)
+  }
+}
+
+export function mapAccountStatusToAboutPhase(
+  state: Pick<AccountStateResult, 'status'>,
+): 'signed-in' | 'signed-out' {
+  return state.status === 'credential-stored' ? 'signed-in' : 'signed-out'
+}
+
+export interface CreateAboutAuthAdapterOptions {
+  getEngine: () => ClientEngine | null
+  initialState?: 'probing' | 'signed-out' | 'signed-in' | 'unavailable'
+  closeLabel?: 'Esc' | 'Close'
+  closeOnLoginSuccess?: boolean
+  locale?: 'zh' | 'en'
+  openUrl?: (url: string) => Promise<boolean>
+  onLoginSuccess?: () => void
+  onLogoutSuccess?: () => void
+}
+
+function formatSignInFailure(state: AccountStateResult, locale: 'zh' | 'en'): string {
+  const phase = state.attempt?.phase
+  if (phase === 'cancelled') return locale === 'zh' ? '已取消授权' : 'Sign-in cancelled'
+  if (phase === 'expired') return locale === 'zh' ? '授权链接已过期' : 'Sign-in link expired'
+  if (phase === 'failed') {
+    return locale === 'zh'
+      ? `授权失败${state.attempt?.errorCode ? ` (${state.attempt.errorCode})` : ''}`
+      : `Sign-in failed${state.attempt?.errorCode ? ` (${state.attempt.errorCode})` : ''}`
+  }
+  return locale === 'zh' ? '登录未完成，请重试' : 'Sign-in did not complete'
+}
+
+export function createAboutAuthAdapter(options: CreateAboutAuthAdapterOptions): AboutAuthOptions {
+  const locale = options.locale ?? 'zh'
+  return {
+    initialState: options.initialState ?? 'probing',
+    closeLabel: options.closeLabel ?? 'Close',
+    closeOnLoginSuccess: options.closeOnLoginSuccess ?? false,
+    ...(options.onLoginSuccess ? { onLoginSuccess: options.onLoginSuccess } : {}),
+    onLogin: ({ onUpdate }) => {
+      const engine = options.getEngine()
+      if (!engine) {
+        return {
+          done: Promise.resolve({
+            ok: false,
+            reason: locale === 'zh' ? '后端未就绪，请运行 dsc login' : 'Backend unavailable; run dsc login',
+          }),
+          cancel: async () => {},
+        }
+      }
+      const flow = startAccountSignInFlow(engine, {
+        ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+        locale,
+        onUpdate: (state) => {
+          onUpdate({
+            ...(state.attempt?.authorizeUrl ? { authorizeUrl: state.attempt.authorizeUrl } : {}),
+            ...(state.attempt?.phase ? { phaseLabel: state.attempt.phase } : {}),
+          })
+        },
+      })
+      const done = flow.done
+        .then((finalState) => {
+          flow.dispose()
+          if (finalState.status === 'credential-stored' || finalState.attempt?.phase === 'succeeded') {
+            return { ok: true }
+          }
+          return { ok: false, reason: formatSignInFailure(finalState, locale) }
+        })
+        .catch((err) => {
+          flow.dispose()
+          const raw = err instanceof Error ? err.message : String(err)
+          const hint = /webServer|web server|listen|callback/i.test(raw)
+            ? locale === 'zh'
+              ? '请退出后运行 dsc login 完成登录'
+              : 'Exit and run dsc login to sign in'
+            : raw
+          return { ok: false, reason: hint }
+        })
+      return {
+        done,
+        cancel: async () => {
+          await flow.cancel().catch(() => null)
+          flow.dispose()
+        },
+      }
+    },
+    onLogout: async () => {
+      const engine = options.getEngine()
+      if (!engine) {
+        return {
+          ok: false,
+          reason: locale === 'zh' ? '后端未就绪，请运行 dsc logout' : 'Backend unavailable; run dsc logout',
+        }
+      }
+      try {
+        await engine.accountSignOut({ locale })
+        options.onLogoutSuccess?.()
+        return { ok: true }
+      } catch (err) {
+        return {
+          ok: false,
+          reason: err instanceof Error ? err.message : String(err),
+        }
+      }
+    },
   }
 }

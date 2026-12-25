@@ -39,7 +39,11 @@ import {
 } from './clipboard.js'
 import { isQuoteTriggerKey, parseUserInput, type BuiltinName } from './input-parser.js'
 import { ProcessInspectorController } from './process-inspector.js'
-import { AboutScreenController } from './about-screen.js'
+import {
+  AboutScreenController,
+  createAboutAuthAdapter,
+  mapAccountStatusToAboutPhase,
+} from './about-screen.js'
 import {
   foldProcessStepsForDisplay,
   TurnProcessStore,
@@ -998,12 +1002,37 @@ export class DshTuiApp {
       version: this.options.version,
       coreVersion: this.initResult.dshVersion,
       manageAltScreen: false,
+      auth: createAboutAuthAdapter({
+        getEngine: () => this.engine,
+        initialState: 'probing',
+        closeLabel: 'Close',
+        locale: this.options.locale,
+        onLoginSuccess: () => {
+          void this.engine.refreshProviders().catch(() => undefined)
+        },
+        onLogoutSuccess: () => {
+          void this.engine.refreshProviders().catch(() => undefined)
+        },
+      }),
       onClose: () => {
         this.resumeFromAboutScreen()
       },
     })
     this.aboutView = aboutView
     aboutView.open()
+
+    void this.engine
+      .accountState({ includeDetails: false })
+      .then((state) => {
+        if (this.aboutView === aboutView && aboutView.isOpen) {
+          aboutView.setAuthState(mapAccountStatusToAboutPhase(state))
+        }
+      })
+      .catch(() => {
+        if (this.aboutView === aboutView && aboutView.isOpen) {
+          aboutView.setAuthState('unavailable')
+        }
+      })
   }
 
   private resumeFromAboutScreen(): void {

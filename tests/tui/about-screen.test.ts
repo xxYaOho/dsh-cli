@@ -163,7 +163,7 @@ describe('AboutScreenController', () => {
     controller.setCoreVersion('0.3.0-rc.4')
     const renderedPlain = controller.lastFrameLines.map((l) => stripTerminalSequences(l)).join('\n')
     assert.ok(renderedPlain.includes('v0.3.0-rc.4'))
-    assert.ok(renderedPlain.includes('esc / q to close'))
+    assert.ok(!renderedPlain.includes('esc / q to close'))
 
     // Esc closes cleanly without touching 1049l in shared mode
     terminal.emitInput('\x1b')
@@ -220,5 +220,207 @@ describe('CLI and slash command integration', () => {
     assert.ok(plain.includes('core'))
     assert.ok(plain.includes('author'))
     assert.ok(plain.includes('MIT'))
+  })
+})
+
+describe('AboutScreenController auth menu and onboarding', () => {
+  it('shows braille noise while probing and ignores Enter on noise row', () => {
+    const terminal = new MockTerminal(80, 24)
+    let loginCalls = 0
+    let closed = 0
+    const controller = new AboutScreenController(terminal, {
+      version: '0.1.4',
+      coreVersion: '0.4.0-alpha.1',
+      manageAltScreen: false,
+      animate: false,
+      appearance: 'dark',
+      auth: {
+        initialState: 'probing',
+        closeLabel: 'Esc',
+        onLogin: () => {
+          loginCalls += 1
+          return { done: Promise.resolve({ ok: true }), cancel: async () => {} }
+        },
+      },
+      onClose: () => {
+        closed += 1
+      },
+    })
+
+    controller.open()
+    assert.equal(controller.currentAuthPhase, 'probing')
+    const plain = controller.lastFrameLines.map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(/[\u2800-\u28ff]{30}/.test(plain), 'expected 30-col braille noise row while probing')
+    assert.ok(plain.includes('Esc'))
+    assert.equal(plain.includes('Login DeepSeek Account'), false)
+
+    // Enter on noise row is a no-op
+    terminal.emitInput('\r')
+    assert.equal(loginCalls, 0)
+    assert.equal(closed, 0)
+    assert.equal(controller.isOpen, true)
+
+    // Move down to Esc and confirm closes cleanly
+    terminal.emitInput('\x1b[B')
+    terminal.emitInput('\r')
+    assert.equal(closed, 1)
+    assert.equal(controller.isOpen, false)
+  })
+
+  it('defaults focus to Close when signed-in to prevent accidental logout, and supports explicit Logout', async () => {
+    const terminal = new MockTerminal(80, 24)
+    let logoutCalls = 0
+    let closed = 0
+    const controller = new AboutScreenController(terminal, {
+      version: '0.1.4',
+      coreVersion: '0.4.0-alpha.1',
+      manageAltScreen: false,
+      animate: false,
+      appearance: 'dark',
+      auth: {
+        initialState: 'probing',
+        closeLabel: 'Close',
+        onLogout: async () => {
+          logoutCalls += 1
+          return { ok: true }
+        },
+      },
+      onClose: () => {
+        closed += 1
+      },
+    })
+
+    controller.open()
+    controller.setAuthState('signed-in')
+    const plain = controller.lastFrameLines.map((l) => stripTerminalSequences(l))
+    const closeLine = plain.find((l) => l.includes('Close')) ?? ''
+    const logoutLine = plain.find((l) => l.includes('Logout')) ?? ''
+    assert.ok(closeLine.includes('›  Close'), `expected Close focused by default, got: ${closeLine}`)
+    assert.equal(logoutLine.includes('›'), false)
+
+    // Pressing Enter immediately closes without logging out
+    terminal.emitInput('\r')
+    assert.equal(logoutCalls, 0)
+    assert.equal(closed, 1)
+
+    // Re-open in signed-in state, navigate down to Logout, and confirm
+    const controller2 = new AboutScreenController(terminal, {
+      version: '0.1.4',
+      coreVersion: '0.4.0-alpha.1',
+      manageAltScreen: false,
+      animate: false,
+      appearance: 'dark',
+      auth: {
+        initialState: 'signed-in',
+        closeLabel: 'Close',
+        onLogout: async () => {
+          logoutCalls += 1
+          return { ok: true }
+        },
+      },
+      onClose: () => {},
+    })
+    controller2.open()
+    terminal.emitInput('\x1b[B')
+    terminal.emitInput('\r')
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(logoutCalls, 1)
+    assert.equal(controller2.currentAuthPhase, 'signed-out')
+    const afterPlain = controller2.lastFrameLines.map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(afterPlain.includes('Login DeepSeek Account'))
+    controller2.dispose()
+  })
+
+  it('supports login cancellation and onboarding auto-close on login success', async () => {
+    const terminal = new MockTerminal(80, 24)
+    let cancelCount = 0
+    let successCount = 0
+    let closedCount = 0
+    let resolveLogin!: (res: { ok: boolean; reason?: string }) => void
+
+    const controller = new AboutScreenController(terminal, {
+      version: '0.1.4',
+      coreVersion: '0.4.0-alpha.1',
+      manageAltScreen: true,
+      animate: false,
+      appearance: 'dark',
+      auth: {
+        initialState: 'signed-out',
+        closeLabel: 'Esc',
+        closeOnLoginSuccess: true,
+        onLogin: ({ onUpdate }) => {
+          onUpdate({ authorizeUrl: 'https://auth.example.test/oauth' })
+          return {
+            done: new Promise((resolve) => {
+              resolveLogin = resolve
+            }),
+            cancel: async () => {
+              cancelCount += 1
+            },
+          }
+        },
+        onLoginSuccess: () => {
+          successCount += 1
+        },
+      },
+      onClose: () => {
+        closedCount += 1
+      },
+    })
+
+    controller.open()
+    const initialPlain = controller.lastFrameLines.map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(initialPlain.includes('›  Login DeepSeek Account'))
+    assert.ok(initialPlain.includes('Esc'))
+
+    // Start login
+    terminal.emitInput('\r')
+    assert.equal(controller.currentAuthPhase, 'logging-in')
+    const signingPlain = controller.lastFrameLines.map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(signingPlain.includes('https://auth.example.test/oauth'))
+
+    // Complete login -> auto-close in onboarding mode
+    resolveLogin({ ok: true })
+    await new Promise((r) => setTimeout(r, 10))
+    assert.equal(successCount, 1)
+    assert.equal(closedCount, 1)
+    assert.equal(controller.isOpen, false)
+    assert.equal(cancelCount, 0)
+  })
+
+  it('cancels in-flight login on Esc in non-onboarding mode and stays within narrow width', () => {
+    const terminal = new MockTerminal(20, 16)
+    let cancelCount = 0
+    const controller = new AboutScreenController(terminal, {
+      version: '0.1.4',
+      coreVersion: '0.4.0-alpha.1',
+      manageAltScreen: false,
+      animate: false,
+      appearance: 'dark',
+      auth: {
+        initialState: 'signed-out',
+        closeLabel: 'Close',
+        onLogin: () => ({
+          done: new Promise(() => {}),
+          cancel: async () => {
+            cancelCount += 1
+          },
+        }),
+      },
+      onClose: () => {},
+    })
+
+    controller.open()
+    for (const line of controller.lastFrameLines) {
+      assert.ok(visibleWidth(stripTerminalSequences(line)) <= 20)
+    }
+
+    terminal.emitInput('\r')
+    assert.equal(controller.currentAuthPhase, 'logging-in')
+    terminal.emitInput('\x1b')
+    assert.equal(cancelCount, 1)
+    assert.equal(controller.currentAuthPhase, 'signed-out')
+    assert.equal(controller.isOpen, true)
+    controller.dispose()
   })
 })

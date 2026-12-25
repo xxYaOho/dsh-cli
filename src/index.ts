@@ -63,11 +63,12 @@ import {
 import { DshTuiApp } from './tui/app.js'
 import {
   AboutScreenController,
+  createAboutAuthAdapter,
   detectAppearanceFromEnv,
   formatStaticAboutText,
+  mapAccountStatusToAboutPhase,
   probeCoreVersion,
 } from './tui/about-screen.js'
-import { DshOnboardingApp } from './tui/onboarding.js'
 import {
   DshSettingApp,
   buildSettingPathEntries,
@@ -612,6 +613,7 @@ async function runAboutMode(
   options: RunCliOptions,
   writeOut: (text: string) => void,
   attachHandlers: boolean,
+  locale: 'zh' | 'en',
 ): Promise<RunCliResult> {
   const version = readCliVersion()
   const isTty =
@@ -637,7 +639,9 @@ async function runAboutMode(
   })
 
   let closed = false
+  let closingPromise: Promise<void> | null = null
   let controllerRef: AboutScreenController | null = null
+  let backendRef: RunningBackend | null = null
 
   const removeSignalHandlers = (): void => {
     if (!attachHandlers) return
@@ -646,13 +650,22 @@ async function runAboutMode(
     process.off('SIGHUP', onSignal)
   }
 
-  const closeAll = async (): Promise<void> => {
-    if (closed) return
+  const closeAll = (): Promise<void> => {
+    if (closingPromise) return closingPromise
     closed = true
-    removeSignalHandlers()
-    controllerRef?.dispose()
-    controllerRef = null
-    resolveDone()
+    closingPromise = (async () => {
+      removeSignalHandlers()
+      controllerRef?.dispose()
+      controllerRef = null
+      const backend = backendRef
+      backendRef = null
+      if (backend) {
+        await backend.shutdown().catch(() => undefined)
+      }
+    })().finally(() => {
+      resolveDone()
+    })
+    return closingPromise
   }
 
   const onSignal = (): void => {
@@ -672,12 +685,15 @@ async function runAboutMode(
     version,
     manageAltScreen: true,
     env: options.env,
+    auth: createAboutAuthAdapter({
+      getEngine: () => backendRef?.engine ?? null,
+      initialState: 'probing',
+      closeLabel: 'Close',
+      locale,
+      ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+    }),
     onClose: () => {
-      if (closed) return
-      closed = true
-      removeSignalHandlers()
-      controllerRef = null
-      resolveDone()
+      void closeAll()
     },
   })
   controllerRef = controller
@@ -688,6 +704,43 @@ async function runAboutMode(
       controller.setCoreVersion(coreVersion)
     }
   })
+
+  const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
+  const supervisor = new DshSupervisor({
+    config: { ...config, enableWebServer: true },
+    mcpServers: compiledMcp.servers,
+    env: options.env,
+    keepLogsOnExit: options.keepLogsOnExit,
+    enableWebServer: true,
+  })
+
+  void supervisor
+    .start()
+    .then(async (backend) => {
+      if (closed) {
+        await backend.shutdown().catch(() => undefined)
+        return
+      }
+      backendRef = backend
+      if (backend.initResult.dshVersion) {
+        controller.setCoreVersion(backend.initResult.dshVersion)
+      }
+      try {
+        const state = await backend.engine.accountState({ includeDetails: false })
+        if (!closed && controller.isOpen) {
+          controller.setAuthState(mapAccountStatusToAboutPhase(state))
+        }
+      } catch {
+        if (!closed && controller.isOpen) {
+          controller.setAuthState('unavailable')
+        }
+      }
+    })
+    .catch(() => {
+      if (!closed && controller.isOpen) {
+        controller.setAuthState('unavailable')
+      }
+    })
 
   return {
     exitCode: 0,
@@ -753,7 +806,7 @@ export async function runCli(
   }
 
   if (config.aboutCommand) {
-    return runAboutMode(config, options, writeOut, attachHandlers)
+    return runAboutMode(config, options, writeOut, attachHandlers, locale)
   }
 
   if (config.completionCommand) {
@@ -838,7 +891,7 @@ export async function runCli(
   let fatalReported = false
   let fatalMessage: string | null = null
   let appRef: DshTuiApp | null = null
-  let onboardingAppRef: DshOnboardingApp | null = null
+  let onboardingAboutRef: AboutScreenController | null = null
 
   const removeSignalHandlers = (): void => {
     if (!attachHandlers) return
@@ -854,8 +907,9 @@ export async function runCli(
     closingPromise = (async () => {
       removeSignalHandlers()
       try {
-        if (onboardingAppRef) {
-          await onboardingAppRef.dispose()
+        if (onboardingAboutRef) {
+          onboardingAboutRef.dispose()
+          onboardingAboutRef = null
         }
         if (appRef) {
           await appRef.dispose()
@@ -942,21 +996,35 @@ export async function runCli(
         activeBackend = await startBackend(true)
       }
 
-      const onboardingApp = new DshOnboardingApp({
-        engine: activeBackend.engine,
-        configDir: activeConfig.configDir,
-        version: readCliVersion(),
-        locale,
-        ...(options.openUrl ? { openUrl: options.openUrl } : {}),
-        ...(options.terminal ? { terminal: options.terminal } : {}),
-        onUpsertProvider: (id, spec) =>
-          upsertUserProvider(activeConfig.configDir, id, spec, { legacyPrefsPath }),
+      const terminal = options.terminal ?? new ProcessTerminal()
+      const loggedIn = await new Promise<boolean>((resolve) => {
+        let didLogin = false
+        const aboutController = new AboutScreenController(terminal, {
+          version: readCliVersion(),
+          coreVersion: activeBackend.initResult.dshVersion,
+          manageAltScreen: true,
+          env: options.env,
+          auth: createAboutAuthAdapter({
+            getEngine: () => activeBackend.engine,
+            initialState: 'signed-out',
+            closeLabel: 'Esc',
+            closeOnLoginSuccess: true,
+            locale,
+            ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+            onLoginSuccess: () => {
+              didLogin = true
+            },
+          }),
+          onClose: () => {
+            onboardingAboutRef = null
+            resolve(didLogin)
+          },
+        })
+        onboardingAboutRef = aboutController
+        aboutController.open()
       })
-      onboardingAppRef = onboardingApp
-      const outcome = await onboardingApp.run()
-      onboardingAppRef = null
 
-      if (outcome.outcome === 'cancelled') {
+      if (!loggedIn) {
         await closeAll()
         return {
           exitCode: 0,
@@ -967,43 +1035,16 @@ export async function runCli(
         }
       }
 
-      if (outcome.outcome === 'deepseek-account') {
-        const refreshed = await activeBackend.engine.refreshProviders()
-        activeBackend = {
-          ...activeBackend,
-          initResult: { ...activeBackend.initResult, providers: refreshed.providers },
-        }
-        const accountModel =
-          refreshed.providers.find((p) => p.id === 'deepseek-account')?.models[0]?.id ?? 'deepseek-flash'
-        sessionConfig = {
-          ...activeConfig,
-          selection: { ...activeConfig.selection, provider: 'deepseek-account', model: accountModel },
-        }
-      } else {
-        const current = loadUserSettings(activeConfig.configDir, { legacyPrefsPath }).settings
-        saveUserSettings(activeConfig.configDir, {
-          ...current,
-          defaults: {
-            ...(current.defaults ?? {}),
-            provider: outcome.providerId,
-            model: outcome.modelId,
-          },
-        })
-        await activeBackend.shutdown()
-        activeConfig = parseCliArgs(argv, {
-          cwd: options.cwd,
-          env: options.env,
-          homedir: options.homedir,
-        })
-        activeBackend = await startBackend(false)
-        sessionConfig = {
-          ...activeConfig,
-          selection: {
-            ...activeConfig.selection,
-            provider: outcome.providerId,
-            model: outcome.modelId,
-          },
-        }
+      const refreshed = await activeBackend.engine.refreshProviders()
+      activeBackend = {
+        ...activeBackend,
+        initResult: { ...activeBackend.initResult, providers: refreshed.providers },
+      }
+      const accountModel =
+        refreshed.providers.find((p) => p.id === 'deepseek-account')?.models[0]?.id ?? 'deepseek-flash'
+      sessionConfig = {
+        ...activeConfig,
+        selection: { ...activeConfig.selection, provider: 'deepseek-account', model: accountModel },
       }
     }
 
