@@ -18,9 +18,9 @@ context: 2
 
 - **唯一版本定义**：`package.json` 的 `version` 字段为仓库唯一版本源（格式 `major.minor.patch`）；`dsc --version`、启动 Banner 与其余代码全部从该来源动态读取，禁止在多处手写固定版本号。
 - **宽松版本语义**：`dsh-cli` 为 `"private": true` 终端应用，版本号仅标记发布节奏，不承诺库级 SemVer 兼容性：
-  - `patch`：一次日常发布，可包含多项功能、优化与修复；
-  - `minor`：值得写进发布标题的一批结构性变化；
-  - `major`：破坏性大版本，升级前须经 Human 明确确认（`minor` 与 `patch` 可由 Agent 依变更性质建议或执行）。
+  - `patch`：一次日常迭代发布，可包含多项功能、优化与修复；
+  - `minor`：值得写进对外发布标题的一批结构性变化（如 `v0.2.0` 社区公开版本），切 `minor` 的时机由 Human 最终确认；
+  - `major`：破坏性大版本，升级前须经 Human 明确确认。
 - **展示规则**：向用户展示版本号时，默认省略值为 `0` 的 `patch`（仅在内部校验与 git tag 中保留完整 `v<major.minor.patch>`）。
 
 ## 2. `CHANGELOG.md` 写作与机械校验契约
@@ -45,7 +45,22 @@ context: 2
 4. **本地打标**：在当前 `HEAD` 创建带注释标签 `git tag -a v<version> -m "Release v<version>"`，核对 `git show --no-patch --oneline v<version>`。
 5. **显式推送**：由维护者确认后推送分支与标签（`git push origin main && git push origin v<version>`）。
 
-## 4. 事后修正与当前自动化边界
+## 4. 分发通道与对外发布规范（Release Spec）
+
+- **Trunk-Based 与稳定版/开发版分离**：
+  - 仓库维护单一 `main` 主干分支，持续保持可构建与门禁全绿，但 `main` 上的未打标提交不自动面向外部用户放量。
+  - 正式稳定版以带注释标签 `v<major>.<minor>.<patch>`（不含 prerelease 后缀）界定。
+  - `install.sh` 与 `dsc update` 默认通过 `git ls-remote --tags --refs` 解析并安装最新正式 `vX.Y.Z` tag（无正式 tag 时回退 `main`）；显式传入 `--ref main` 可切换至最新开发版。
+- **分发形态与平台边界**：
+  - 短期内保持 `"private": true`，不发布 npm 包，统一走 `install.sh` 一键安装与 Git 手动构建。
+  - 仅声明支持 macOS 与 Linux；Windows 暂不支持（依赖 POSIX 进程组与 bash 安装脚本）。
+  - 面向社区作为独立第三方终端客户端分享（GitHub Discussions / Issues），不改造为 DSH 插件市场 `dsh.bundle`。
+- **对外口径与信任信号**：
+  - 文档按动作界定 `~/.dsh` 写边界：对话运行期仅管理 `$DSH_HOME/profiles/dsh-cli/` 与 `$DSH_HOME/config/dsh-cli/settings.json`，绝不改写 `cordis.patch.yml` 或其他 profile；仅在用户主动执行 `dsc login` / `dsc logout` 或 `dsc setting provider` 时通过 DSH 凭据服务读写 `~/.dsh/.credentials.yaml`。
+  - 切换全局 `dsh` 前自动备份 `workspace.json`（及存在的 `schedule.json`），文档须明确说明副作用及 `--dsh-home` 隔离方式。
+  - GitHub Actions（`.github/workflows/ci.yml`）在 `push` 到 `main` 与 PR 时于 `ubuntu-latest` 自动执行 `git diff --check && pnpm run check`，配合 `.github/ISSUE_TEMPLATE/bug_report.yml` 形成最小验证与反馈闭环。
+
+## 5. 事后修正与当前自动化边界
 
 - **不可变标签原则**：已对外推送的发版 tag 原则上视为不可变历史，不强推或移动；事后调整已发版本日志措辞时，向 `main` 追加文档提交并同步 Release 正文（仅在刚发布且确认无外部消费时，经 Human 明确授权方可删标重打）。
-- **当前自动化现状**：本仓尚未配置 GitHub Actions 自动创建 Release 工作流，也未在 `mise.toml` 中封装 `mise run release` 自动打标任务；上述第 3 节步骤目前按手动/Agent 顺序执行，未来接入自动化后再更新本页。
+- **当前自动化现状**：已接入 `.github/workflows/ci.yml` 自动门禁；尚未配置 GitHub Actions 自动创建 Release 工作流，也未在 `mise.toml` 中封装 `mise run release` 自动打标任务，发版按第 3 节顺序执行。

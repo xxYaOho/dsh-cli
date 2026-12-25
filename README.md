@@ -21,7 +21,7 @@
 
 ---
 
-如果你习惯常驻终端写代码，又想直接用上 DeepSeek Harness 的原生能力，`dsh-cli`（命令 `dsc`）就是为这个场景准备的。它把 `dsh` 隔离在独立后台进程组中运行，前台以克制、低噪音、适配浅色与深色终端的界面承接长对话与工程协作——不改写全局 `~/.dsh` 配置，退出时连同项目级 MCP 子进程一并回收干净。
+如果你习惯常驻终端写代码，又想直接用上 DeepSeek Harness 的原生能力，`dsh-cli`（命令 `dsc`）就是为这个场景准备的。它把 `dsh` 隔离在独立后台进程组中运行，前台以克制、低噪音、适配浅色与深色终端的界面承接长对话与工程协作——对话运行期不改写全局 `cordis.patch.yml` 或其他 profile，退出时连同项目级 MCP 子进程一并回收干净。
 
 <p align="center">
   <img src="./images/dsh-cli-launcher.png" alt="dsh-cli 启动界面预览" width="820" />
@@ -39,6 +39,7 @@
 
 ### 前置要求
 
+- 操作系统：macOS 或 Linux（暂不支持 Windows）
 - `git`
 - Node.js `^24.22.3 || >=26.13.1`（已安装 `pnpm >= 10` 时优先使用，否则自动回退 `npm`）
 <!-- dsh-compat:range:start -->
@@ -48,20 +49,27 @@
 
 ### 方式一：一键安装（推荐）
 
-自动完成环境校验、仓库克隆至 `~/.local/share/dsh-cli`、依赖构建、软链至 `~/.local/bin/dsc`，并在缺少 `dsh` 时询问是否安装推荐版本：
+自动完成环境校验、拉取最新正式发布版本（`vX.Y.Z` tag）至 `~/.local/share/dsh-cli`、依赖构建、软链至 `~/.local/bin/dsc` 并写入当前 Shell 补全；缺少或不兼容 `dsh` 时会询问是否切换至推荐版本：
 
 ```bash
-# 安装或更新
+# 安装或更新至最新稳定版
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
 
-# 日常更新（自动拉取最新 install.sh 并 fast-forward 升级）
+# 日常更新（自动拉取最新 install.sh 并切至最新稳定版）
 dsc update
+
+# 可选：切换到最新开发版（main 分支）
+dsc update --ref main
 
 # 仅卸载 dsh-cli（保留 dsh 本体与 ~/.dsh 配置）
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
 ```
 
-常用参数：`--yes`（非交互自动安装缺失的 `dsh`）、`--upgrade-dsh`（将不兼容的 `dsh` 切换至推荐版本）、`--skip-dsh`（跳过 `dsh` 检查）、`--dir <path>`、`--bin-dir <dir>`、`--ref <branch|tag>`。
+常用参数：`--yes`（非交互自动安装缺失的 `dsh`）、`--upgrade-dsh`（将不兼容的 `dsh` 切换至推荐版本）、`--skip-dsh`（跳过 `dsh` 检查）、`--dir <path>`、`--bin-dir <dir>`、`--ref <tag|branch>`（默认最新正式 tag，传 `main` 切至开发版）。
+
+> **目录与副作用说明**：
+> - 切换全局 `dsh` 前，脚本会自动备份 `~/.dsh/storages/workspace.json`（及存在的 `schedule.json`）至 `.compat-backup/`；若与旧版 Desktop 共享 `~/.dsh`，启动主对话时可通过 `--dsh-home <path>` 隔离数据目录。
+> - `dsc` 自身配置写入 `$DSH_HOME/config/dsh-cli/settings.json` 与独立 profile `$DSH_HOME/profiles/dsh-cli/`；仅在主动执行 `dsc login` / `dsc logout` 或 `dsc setting provider` 时通过 DSH 凭据服务读写 `~/.dsh/.credentials.yaml`，绝不修改全局 `cordis.patch.yml` 或其他 profile。
 
 ### 方式二：分步手动安装
 

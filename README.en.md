@@ -21,7 +21,7 @@
 
 ---
 
-If you live in your terminal and want direct access to DeepSeek Harness with a calm, low-noise interface, `dsh-cli` (`dsc`) is built for that workflow. It runs `dsh` in an isolated background POSIX process group while presenting a light/dark-adaptive terminal UI in front—leaving global `~/.dsh` untouched and cleanly reaping project MCP subprocesses on exit.
+If you live in your terminal and want direct access to DeepSeek Harness with a calm, low-noise interface, `dsh-cli` (`dsc`) is built for that workflow. It runs `dsh` in an isolated background POSIX process group while presenting a light/dark-adaptive terminal UI in front—leaving global `cordis.patch.yml` and other profiles untouched, and cleanly reaping project MCP subprocesses on exit.
 
 <p align="center">
   <img src="./images/dsh-cli-launcher.png" alt="dsh-cli launcher preview" width="820" />
@@ -39,6 +39,7 @@ When a response is long and you want to comment on multiple excerpts without cop
 
 ### Prerequisites
 
+- OS: macOS or Linux (Windows is not currently supported)
 - `git`
 - Node.js `^24.22.3 || >=26.13.1` (`pnpm >= 10` is preferred when present, with automatic `npm` fallback)
 <!-- dsh-compat:range:start -->
@@ -48,20 +49,27 @@ When a response is long and you want to comment on multiple excerpts without cop
 
 ### Option 1: One-Line Installer (Recommended)
 
-Checks prerequisites, clones to `~/.local/share/dsh-cli`, builds, symlinks `~/.local/bin/dsc`, and offers to install the recommended `dsh` version if missing:
+Checks prerequisites, installs the latest stable release tag (`vX.Y.Z`) to `~/.local/share/dsh-cli`, builds, symlinks `~/.local/bin/dsc`, writes shell completion, and prompts before installing or switching `dsh`:
 
 ```bash
-# Install or update
+# Install or update to the latest stable release
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
 
-# Update anytime via online install.sh (fast-forward)
+# Update anytime via online install.sh (tracks latest stable release tag)
 dsc update
+
+# Optional: switch to the latest development branch (main)
+dsc update --ref main
 
 # Uninstall dsh-cli only (keeps dsh binary and ~/.dsh untouched)
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
 ```
 
-Useful flags: `--yes` (non-interactive install of missing `dsh`), `--upgrade-dsh` (switch incompatible `dsh` to recommended version), `--skip-dsh`, `--dir <path>`, `--bin-dir <dir>`, `--ref <branch|tag>`.
+Useful flags: `--yes` (non-interactive install of missing `dsh`), `--upgrade-dsh` (switch incompatible `dsh` to recommended version), `--skip-dsh`, `--dir <path>`, `--bin-dir <dir>`, `--ref <tag|branch>` (defaults to latest release tag; pass `main` for dev).
+
+> **Directories & side effects**:
+> - Before switching global `dsh`, the installer backs up `~/.dsh/storages/workspace.json` (and `schedule.json` if present) under `.compat-backup/`. If you share `~/.dsh` with an older Desktop build, pass `--dsh-home <path>` to isolate data.
+> - `dsc` stores its own settings in `$DSH_HOME/config/dsh-cli/settings.json` and manages only `$DSH_HOME/profiles/dsh-cli/`. `~/.dsh/.credentials.yaml` is only modified via DSH credentials service when you explicitly run `dsc login` / `dsc logout` or `dsc setting provider`; global `cordis.patch.yml` and other profiles are never modified.
 
 ### Option 2: Step-by-Step Manual Installation
 

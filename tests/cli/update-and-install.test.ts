@@ -725,3 +725,114 @@ test('dshCompat single source stays in sync across package.json, CLI constants, 
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('install.sh defaults to latest stable release tag and supports explicit --ref main for dev', () => {
+  const tmp = makeTempDir('dsh-install-tags-')
+  const fakeHome = path.join(tmp, 'home')
+  const dshHome = path.join(fakeHome, '.dsh')
+  const installDir = path.join(fakeHome, '.local', 'share', 'dsh-cli')
+  const binDir = path.join(fakeHome, '.local', 'bin')
+  const mockBinDir = path.join(tmp, 'mock-bin')
+  fs.mkdirSync(mockBinDir, { recursive: true })
+
+  writeExecutable(path.join(mockBinDir, 'npm'), '#!/usr/bin/env bash\nexit 0\n')
+  writeExecutable(
+    path.join(mockBinDir, 'dsh'),
+    `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then echo "${DSH_COMPAT.recommended}"; fi\n`,
+  )
+
+  const nodeDir = path.dirname(process.execPath)
+  const shimToolsDir = createSystemShims(tmp)
+  const basePath = `${mockBinDir}:${shimToolsDir}:${nodeDir}`
+
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: 'Test',
+    GIT_AUTHOR_EMAIL: 'test@example.com',
+    GIT_COMMITTER_NAME: 'Test',
+    GIT_COMMITTER_EMAIL: 'test@example.com',
+  }
+
+  try {
+    const { bareDir, workDir } = setupMockUpstreamRepo(tmp)
+
+    // Tag v0.1.0 as stable release
+    assert.equal(spawnSync('git', ['tag', '-a', 'v0.1.0', '-m', 'Release v0.1.0'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['push', 'origin', 'v0.1.0'], { cwd: workDir, env: gitEnv }).status, 0)
+
+    // Push an untagged dev commit + a prerelease tag onto main
+    fs.writeFileSync(
+      path.join(workDir, 'package.json'),
+      JSON.stringify(
+        { name: 'dsh-cli', version: '0.2.0-dev', type: 'module', dshCompat: DSH_COMPAT, scripts: { build: 'node -e "process.exit(0)"' } },
+        null,
+        2,
+      ),
+    )
+    assert.equal(spawnSync('git', ['add', 'package.json'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['commit', '-m', 'dev work'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['tag', '-a', 'v0.2.0-alpha.1', '-m', 'Pre'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['push', 'origin', 'main', 'v0.2.0-alpha.1'], { cwd: workDir, env: gitEnv }).status, 0)
+
+    const runInstaller = (extraArgs: string[]) =>
+      spawnSync(
+        'bash',
+        [INSTALL_SCRIPT, '--repo', bareDir, '--dir', installDir, '--bin-dir', binDir, ...extraArgs],
+        {
+          encoding: 'utf8',
+          env: {
+            HOME: fakeHome,
+            DSH_HOME: dshHome,
+            PATH: basePath,
+            SHELL: '/bin/zsh',
+            NO_COLOR: '1',
+            DST_NON_INTERACTIVE: '1',
+          },
+        },
+      )
+
+    // 1. Default install resolves to latest stable tag v0.1.0 (ignores untagged main & prerelease tag)
+    const first = runInstaller([])
+    assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`)
+    assert.match(first.stdout, /Resolved latest stable release tag: v0\.1\.0/)
+    assert.match(first.stdout, /Installed dsh-cli v0\.1\.0/)
+
+    // 2. Tag v0.1.2 on upstream and verify default update upgrades to v0.1.2
+    fs.writeFileSync(
+      path.join(workDir, 'package.json'),
+      JSON.stringify(
+        { name: 'dsh-cli', version: '0.1.2', type: 'module', dshCompat: DSH_COMPAT, scripts: { build: 'node -e "process.exit(0)"' } },
+        null,
+        2,
+      ),
+    )
+    assert.equal(spawnSync('git', ['add', 'package.json'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['commit', '-m', 'release 0.1.2'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['tag', '-a', 'v0.1.2', '-m', 'Release v0.1.2'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['push', 'origin', 'main', 'v0.1.2'], { cwd: workDir, env: gitEnv }).status, 0)
+
+    const upgraded = runInstaller([])
+    assert.equal(upgraded.status, 0, `${upgraded.stdout}\n${upgraded.stderr}`)
+    assert.match(upgraded.stdout, /Resolved latest stable release tag: v0\.1\.2/)
+    assert.match(upgraded.stdout, /Updated dsh-cli: v0\.1\.0 .* -> v0\.1\.2/)
+
+    // 3. Explicit --ref main switches to dev branch with further untagged commit
+    fs.writeFileSync(
+      path.join(workDir, 'package.json'),
+      JSON.stringify(
+        { name: 'dsh-cli', version: '0.1.3-dev', type: 'module', dshCompat: DSH_COMPAT, scripts: { build: 'node -e "process.exit(0)"' } },
+        null,
+        2,
+      ),
+    )
+    assert.equal(spawnSync('git', ['add', 'package.json'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['commit', '-m', 'next dev'], { cwd: workDir, env: gitEnv }).status, 0)
+    assert.equal(spawnSync('git', ['push', 'origin', 'main'], { cwd: workDir, env: gitEnv }).status, 0)
+
+    const devSwitch = runInstaller(['--ref', 'main'])
+    assert.equal(devSwitch.status, 0, `${devSwitch.stdout}\n${devSwitch.stderr}`)
+    assert.match(devSwitch.stdout, /Updated dsh-cli: v0\.1\.2 .* -> v0\.1\.3-dev/)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

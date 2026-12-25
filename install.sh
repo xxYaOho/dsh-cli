@@ -12,7 +12,8 @@ set -euo pipefail
 # Release & compatibility metadata
 # ---------------------------------------------------------------------------
 DSC_REPO_URL="${DSC_REPO_URL:-${DST_REPO_URL:-https://github.com/xxYaOho/dsh-cli.git}}"
-DSC_REF="${DSC_REF:-${DST_REF:-main}}"
+# Empty by default: resolves to the latest stable release tag (vX.Y.Z), falling back to main.
+DSC_REF="${DSC_REF:-${DST_REF:-}}"
 DSC_INSTALL_DIR="${DSC_INSTALL_DIR:-${DST_INSTALL_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/dsh-cli}}"
 DSC_BIN_DIR="${DSC_BIN_DIR:-${DST_BIN_DIR:-$HOME/.local/bin}}"
 
@@ -77,7 +78,7 @@ Options:
       --skip-dsh      Skip dsh presence and version checks
       --dir <path>    Install/checkout directory (default: $DSC_INSTALL_DIR)
       --bin-dir <dir> Symlink directory for 'dsc' (default: $DSC_BIN_DIR)
-      --ref <ref>     Git branch or tag to install/update (default: $DSC_REF)
+      --ref <ref>     Git tag or branch to install/update (default: latest release tag, fallback: main)
       --repo <url>    Git repository URL (default: $DSC_REPO_URL)
       --uninstall     Uninstall dsh-cli only (keeps dsh and ~/.dsh untouched)
   -h, --help          Show this help message
@@ -618,12 +619,57 @@ read_checkout_version() {
 
 PREV_VERSION=""
 IS_UPDATE=0
+RESOLVED_REF=""
+
+# Resolve latest stable release tag (vX.Y.Z) from remote via git ls-remote.
+# Falls back to 'main' when the repository has no stable release tags yet.
+resolve_target_ref() {
+  if [ -n "$DSC_REF" ]; then
+    RESOLVED_REF="$DSC_REF"
+    return 0
+  fi
+
+  local remote_tags=""
+  remote_tags="$(git ls-remote --tags --refs "$DSC_REPO_URL" 2>/dev/null || true)"
+  local latest_tag=""
+  if [ -n "$remote_tags" ]; then
+    latest_tag="$(node -e '
+      const lines = (process.argv[1] || "").split(/\r?\n/);
+      const versions = [];
+      for (const line of lines) {
+        const m = /\trefs\/tags\/(v(\d+)\.(\d+)\.(\d+))$/.exec(line.trim());
+        if (!m) continue;
+        versions.push({
+          tag: m[1],
+          major: Number(m[2]),
+          minor: Number(m[3]),
+          patch: Number(m[4]),
+        });
+      }
+      versions.sort((a, b) =>
+        b.major - a.major || b.minor - a.minor || b.patch - a.patch
+      );
+      if (versions.length > 0) process.stdout.write(versions[0].tag);
+    ' "$remote_tags" 2>/dev/null || true)"
+  fi
+
+  if [ -n "$latest_tag" ]; then
+    RESOLVED_REF="$latest_tag"
+    info "Resolved latest stable release tag: $RESOLVED_REF (use --ref main for dev)"
+  else
+    RESOLVED_REF="main"
+    info "No stable release tag found in remote; falling back to branch: main"
+  fi
+}
 
 sync_repository() {
+  resolve_target_ref
+  local target_ref="$RESOLVED_REF"
+
   if [ ! -e "$DSC_INSTALL_DIR" ]; then
-    info "Cloning dsh-cli ($DSC_REF) into $DSC_INSTALL_DIR..."
+    info "Cloning dsh-cli ($target_ref) into $DSC_INSTALL_DIR..."
     mkdir -p "$(dirname "$DSC_INSTALL_DIR")"
-    git clone --branch "$DSC_REF" "$DSC_REPO_URL" "$DSC_INSTALL_DIR"
+    git clone --branch "$target_ref" "$DSC_REPO_URL" "$DSC_INSTALL_DIR"
     return 0
   fi
 
@@ -640,22 +686,24 @@ sync_repository() {
     fail "$DSC_INSTALL_DIR has uncommitted local changes. Commit/stash them or remove the directory before updating."
   fi
 
-  info "Updating dsh-cli in $DSC_INSTALL_DIR ($DSC_REF)..."
+  info "Updating dsh-cli in $DSC_INSTALL_DIR ($target_ref)..."
   git -C "$DSC_INSTALL_DIR" fetch --tags origin
 
-  if git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$DSC_REF"; then
-    if git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/heads/$DSC_REF"; then
-      git -C "$DSC_INSTALL_DIR" checkout -q "$DSC_REF"
+  if git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/tags/$target_ref"; then
+    git -C "$DSC_INSTALL_DIR" checkout -q --detach "refs/tags/$target_ref"
+  elif git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/remotes/origin/$target_ref"; then
+    if git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/heads/$target_ref"; then
+      git -C "$DSC_INSTALL_DIR" checkout -q "$target_ref"
     else
-      git -C "$DSC_INSTALL_DIR" checkout -q -B "$DSC_REF" "origin/$DSC_REF"
+      git -C "$DSC_INSTALL_DIR" checkout -q -B "$target_ref" "origin/$target_ref"
     fi
-    if ! git -C "$DSC_INSTALL_DIR" merge --ff-only "origin/$DSC_REF"; then
-      fail "Cannot fast-forward $DSC_INSTALL_DIR to origin/$DSC_REF (local history diverged)."
+    if ! git -C "$DSC_INSTALL_DIR" merge --ff-only "origin/$target_ref"; then
+      fail "Cannot fast-forward $DSC_INSTALL_DIR to origin/$target_ref (local history diverged)."
     fi
-  elif git -C "$DSC_INSTALL_DIR" rev-parse --verify --quiet "$DSC_REF^{commit}" >/dev/null; then
-    git -C "$DSC_INSTALL_DIR" checkout -q --detach "$DSC_REF"
+  elif git -C "$DSC_INSTALL_DIR" rev-parse --verify --quiet "$target_ref^{commit}" >/dev/null; then
+    git -C "$DSC_INSTALL_DIR" checkout -q --detach "$target_ref"
   else
-    fail "Ref '$DSC_REF' was not found in $DSC_REPO_URL."
+    fail "Ref '$target_ref' was not found in $DSC_REPO_URL."
   fi
 }
 

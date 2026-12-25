@@ -1,0 +1,35 @@
+name: Bug Report
+description: 反馈 dsh-cli (dsc) 的异常行为或渲染问题
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: 问题描述
+      description: 清晰描述实际行为与预期行为。
+    validations:
+      required: true
+
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤
+      placeholder: |
+        1. 运行命令 `dsc ...`
+        2. 执行操作 ...
+        3. 出现报错或异常
+    validations:
+      required: true
+
+  - type: textarea
+    id: env
+    attributes:
+      label: 运行环境
+      description: 请贴出版本与终端信息，便于快速定位。
+      value: |
+        - `dsc --version`:
+        - `dsh --version`:
+        - `node --version`:
+        - OS & Terminal (e.g. macOS 15 / Ghostty 1.1):
+    validations:
+      required: true
