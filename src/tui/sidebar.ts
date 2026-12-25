@@ -2,17 +2,21 @@ import {
   decodePrintableKey,
   isKeyRelease,
   matchesKey,
-  replaceControlCharacters,
-  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
   type Terminal,
 } from '@earendil-works/pi-tui'
-import type { HistoryToolEntry } from '../protocol/types.js'
-import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
 import { formatFullDiffLines } from './diff-lines.js'
-import type { ProcessStep, ProcessTurnRecord } from './process-store.js'
+import {
+  buildProcessTreeNodes,
+  computeProcessViewportScroll,
+  inlineProcessText,
+  processTreeNodeTitle,
+  sanitizeProcessText,
+  type ProcessTreeNode,
+} from './process-tree-model.js'
+import type { ProcessTurnRecord } from './process-store.js'
 import type { QuoteHistoryMessage, QuoteItem, QuoteStore } from './quote-store.js'
 import { BRAND_PRIMARY_HEX, semantic } from './theme.js'
 
@@ -119,17 +123,6 @@ interface SidebarLayout {
   rightLines: RightVisualLine[]
 }
 
-interface ProcessNode {
-  id: string
-  turnIndex: number
-  stepIndex: number
-  kind: ProcessStep['kind']
-  thinkingText?: string
-  thinkingDurationMs?: number
-  tool?: HistoryToolEntry
-  assistantText?: string
-}
-
 function charWidth(ch: string): number {
   return visibleWidth(ch)
 }
@@ -167,28 +160,6 @@ function padRight(str: string, width: number): string {
   return truncated + ' '.repeat(pad)
 }
 
-function sanitize(text: string): string {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => replaceControlCharacters(stripTerminalSequences(line)))
-    .join('\n')
-}
-
-function inlineText(text: string): string {
-  return sanitize(text).replace(/\s+/g, ' ').trim()
-}
-
-function firstLine(text: string): string {
-  return text.split('\n').find((line) => line.trim() !== '')?.trim() ?? ''
-}
-
-function formatDuration(durationMs: number | undefined): string {
-  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0) return '0s'
-  if (durationMs < 1000) return `${Math.round(durationMs)}ms`
-  return `${(durationMs / 1000).toFixed(durationMs < 10_000 ? 1 : 0)}s`
-}
-
 function buildLeftVisualLines(
   history: readonly QuoteHistoryMessage[],
   contentWidth: number,
@@ -220,66 +191,6 @@ function buildLeftVisualLines(
   return { lines, lastAssistantStartRow }
 }
 
-function buildProcessNodes(turns: readonly ProcessTurnRecord[]): ProcessNode[] {
-  const nodes: ProcessNode[] = []
-  turns.forEach((turn, turnIndex) => {
-    turn.steps.forEach((step, stepIndex) => {
-      if (step.kind === 'assistant') {
-        const previous = nodes[nodes.length - 1]
-        if (previous?.turnIndex === turnIndex && previous.kind === 'assistant') {
-          previous.assistantText = `${previous.assistantText ?? ''}${step.text}`
-          return
-        }
-        nodes.push({
-          id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-          turnIndex,
-          stepIndex,
-          kind: 'assistant',
-          assistantText: step.text,
-        })
-        return
-      }
-      if (step.kind === 'thinking') {
-        nodes.push({
-          id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-          turnIndex,
-          stepIndex,
-          kind: 'thinking',
-          thinkingText: step.text,
-          thinkingDurationMs: step.durationMs,
-        })
-        return
-      }
-      nodes.push({
-        id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-        turnIndex,
-        stepIndex,
-        kind: 'tool',
-        tool: step.tool,
-      })
-    })
-  })
-  return nodes
-}
-
-function processNodeTitle(node: ProcessNode): string {
-  if (node.kind === 'thinking') {
-    const text = sanitize(node.thinkingText ?? '')
-    const headline = extractThinkingHeadline(text) ?? firstLine(text)
-    return headline === ''
-      ? `Thought · ${formatDuration(node.thinkingDurationMs)}`
-      : `Thought · ${formatDuration(node.thinkingDurationMs)} · ${headline}`
-  }
-  if (node.kind === 'assistant') {
-    const preview = firstLine(sanitize(node.assistantText ?? ''))
-    return preview === '' ? 'Assistant' : `Assistant · ${preview}`
-  }
-  const tool = node.tool
-  if (!tool) return 'Tool'
-  const target = classifyToolActivity(tool.name, tool.argumentsJson).target
-  return target === undefined ? inlineText(tool.name) : `${inlineText(tool.name)} · ${inlineText(target)}`
-}
-
 export class SidebarController {
   private readonly terminal: Terminal
   private readonly store: QuoteStore
@@ -308,7 +219,7 @@ export class SidebarController {
   private clearConfirmTimer: ReturnType<typeof setTimeout> | null = null
 
   // Process tab state
-  private processNodes: ProcessNode[] = []
+  private processNodes: ProcessTreeNode[] = []
   private processExpanded = new Set<string>()
   private processFocusId: string | undefined
   private processScroll = 0
@@ -346,7 +257,7 @@ export class SidebarController {
     this.rightScroll = 0
     this.processScroll = 0
     this.processRevealFocus = true
-    this.processNodes = buildProcessNodes(this.options.getTurns?.() ?? [])
+    this.processNodes = buildProcessTreeNodes(this.options.getTurns?.() ?? [])
     this.processFocusId = this.processNodes[this.processNodes.length - 1]?.id
     this.clearTimers()
 
@@ -710,7 +621,7 @@ export class SidebarController {
     ranges: Map<string, { start: number; end: number }>
   } {
     const turns = this.options.getTurns?.() ?? []
-    const nodes = buildProcessNodes(turns)
+    const nodes = buildProcessTreeNodes(turns)
     this.processNodes = nodes
     const ranges = new Map<string, { start: number; end: number }>()
     const lines: string[] = []
@@ -730,7 +641,7 @@ export class SidebarController {
       if (node.turnIndex !== lastTurn) {
         if (lastTurn !== -1) lines.push('')
         const turn = turns[node.turnIndex]
-        const userPreview = turn ? inlineText(turn.userText) : ''
+        const userPreview = turn ? inlineProcessText(turn.userText) : ''
         lines.push(
           truncateToWidth(
             `  ${semantic.bold(`Turn ${node.turnIndex + 1}`)}${userPreview ? ` · ${semantic.muted(userPreview)}` : ''}`,
@@ -745,31 +656,31 @@ export class SidebarController {
       const expanded = this.processExpanded.has(node.id)
       const marker = focused ? theme.amberBold + '▸ ' + RESET : '  '
       const caret = expanded ? '▾' : '▸'
-      const title = processNodeTitle(node)
+      const title = processTreeNodeTitle(node)
       const rowText = `${marker}${caret} ${focused ? theme.accentBold + title + RESET : title}`
       lines.push(truncateToWidth(rowText, width, '…'))
 
       if (expanded) {
         const innerW = Math.max(8, width - 4)
         if (node.kind === 'thinking') {
-          const body = sanitize(node.thinkingText ?? '') || '(empty)'
+          const body = sanitizeProcessText(node.thinkingText ?? '') || '(empty)'
           for (const l of wrapTextWithAnsi(body, innerW)) {
             lines.push(`    ${theme.muted}${l}${RESET}`)
           }
         } else if (node.kind === 'assistant') {
-          const body = sanitize(node.assistantText ?? '') || '(empty)'
+          const body = sanitizeProcessText(node.assistantText ?? '') || '(empty)'
           for (const l of wrapTextWithAnsi(body, innerW)) {
             lines.push(`    ${l}`)
           }
         } else if (node.tool) {
           const t = node.tool
           if (t.summary) {
-            for (const l of wrapTextWithAnsi(sanitize(t.summary), innerW)) {
+            for (const l of wrapTextWithAnsi(sanitizeProcessText(t.summary), innerW)) {
               lines.push(`    ${theme.muted}${l}${RESET}`)
             }
           }
           if (t.error) {
-            for (const l of wrapTextWithAnsi(sanitize(t.error), innerW)) {
+            for (const l of wrapTextWithAnsi(sanitizeProcessText(t.error), innerW)) {
               lines.push(`    ${theme.red}${l}${RESET}`)
             }
           }
@@ -853,16 +764,17 @@ export class SidebarController {
     } else {
       const pBodyH = Math.max(1, bodyH - 2)
       const built = this.buildProcessLines(sideInnerW)
-      this.processMaxScroll = Math.max(0, built.lines.length - pBodyH)
       const focusedRange = this.processFocusId ? built.ranges.get(this.processFocusId) : undefined
-      if (this.processRevealFocus && focusedRange && pBodyH > 0) {
-        if (focusedRange.start < this.processScroll) this.processScroll = focusedRange.start
-        if (focusedRange.start >= this.processScroll + pBodyH) {
-          this.processScroll = focusedRange.start - pBodyH + 1
-        }
-      }
+      const viewport = computeProcessViewportScroll({
+        scroll: this.processScroll,
+        bodyHeight: pBodyH,
+        lineCount: built.lines.length,
+        focusRange: focusedRange,
+        revealFocus: this.processRevealFocus,
+      })
+      this.processScroll = viewport.scroll
+      this.processMaxScroll = viewport.maxScroll
       this.processRevealFocus = false
-      this.processScroll = Math.max(0, Math.min(this.processScroll, this.processMaxScroll))
 
       const procHint = this.options.isRunning?.()
         ? `${theme.muted}↑↓ 移动 · Enter 展开 · Ctrl+C 取消本轮 · ⇧←/Esc 返回${RESET}`
