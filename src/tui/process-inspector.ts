@@ -2,16 +2,21 @@ import {
   decodePrintableKey,
   isKeyRelease,
   matchesKey,
-  replaceControlCharacters,
-  stripTerminalSequences,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
   type Terminal,
 } from '@earendil-works/pi-tui'
-import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
 import { formatFullDiffLines } from './diff-lines.js'
-import type { ProcessStep, ProcessTurnRecord } from './process-store.js'
+import {
+  buildProcessTreeNodes,
+  computeProcessViewportScroll,
+  inlineProcessText,
+  processTreeNodeTitle,
+  sanitizeProcessText,
+  type ProcessTreeNode,
+} from './process-tree-model.js'
+import type { ProcessTurnRecord } from './process-store.js'
 import { semantic } from './theme.js'
 import type { HistoryToolEntry } from '../protocol/types.js'
 
@@ -23,25 +28,9 @@ export interface ProcessInspectorOptions {
   manageAltScreen?: boolean
 }
 
-interface InspectorNode {
-  id: string
-  turnIndex: number
-  stepIndex: number
-  kind: ProcessStep['kind']
-  thinkingText?: string
-  thinkingDurationMs?: number
-  tool?: HistoryToolEntry
-  assistantText?: string
-}
-
-interface NodeRange {
-  start: number
-  end: number
-}
-
 interface ContentLayout {
   lines: string[]
-  ranges: Map<string, NodeRange>
+  ranges: Map<string, { start: number; end: number }>
 }
 
 const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
@@ -50,30 +39,8 @@ const ENTER_SHARED_SCREEN = '\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
 const LEAVE_SHARED_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'
 const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
-function sanitize(text: string): string {
-  return text
-    .replace(/\r\n?/g, '\n')
-    .split('\n')
-    .map((line) => replaceControlCharacters(stripTerminalSequences(line)))
-    .join('\n')
-}
-
-function inlineText(text: string): string {
-  return sanitize(text).replace(/\s+/g, ' ').trim()
-}
-
 function singleLineText(text: string): string {
-  return sanitize(text).replace(/\n/g, ' ')
-}
-
-function firstLine(text: string): string {
-  return text.split('\n').find((line) => line.trim() !== '')?.trim() ?? ''
-}
-
-function formatDuration(durationMs: number | undefined): string {
-  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs <= 0) return '0s'
-  if (durationMs < 1000) return `${Math.round(durationMs)}ms`
-  return `${(durationMs / 1000).toFixed(durationMs < 10_000 ? 1 : 0)}s`
+  return sanitizeProcessText(text).replace(/\n/g, ' ')
 }
 
 function appendWrappedText(
@@ -82,7 +49,7 @@ function appendWrappedText(
   cols: number,
   indent = '    ',
 ): void {
-  const clean = sanitize(text)
+  const clean = sanitizeProcessText(text)
   const wrapWidth = Math.max(1, cols - visibleWidth(indent))
   for (const line of wrapTextWithAnsi(clean, wrapWidth)) lines.push(`${indent}${line}`)
 }
@@ -90,48 +57,6 @@ function appendWrappedText(
 function appendField(lines: string[], label: string, text: string, cols: number): void {
   lines.push(semantic.muted(`    ${label}`))
   appendWrappedText(lines, text === '' ? '(empty)' : text, cols)
-}
-
-function buildNodes(turns: readonly ProcessTurnRecord[]): InspectorNode[] {
-  const nodes: InspectorNode[] = []
-  turns.forEach((turn, turnIndex) => {
-    turn.steps.forEach((step, stepIndex) => {
-      if (step.kind === 'assistant') {
-        const previous = nodes[nodes.length - 1]
-        if (previous?.turnIndex === turnIndex && previous.kind === 'assistant') {
-          previous.assistantText = `${previous.assistantText ?? ''}${step.text}`
-          return
-        }
-        nodes.push({
-          id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-          turnIndex,
-          stepIndex,
-          kind: 'assistant',
-          assistantText: step.text,
-        })
-        return
-      }
-      if (step.kind === 'thinking') {
-        nodes.push({
-          id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-          turnIndex,
-          stepIndex,
-          kind: 'thinking',
-          thinkingText: step.text,
-          thinkingDurationMs: step.durationMs,
-        })
-        return
-      }
-      nodes.push({
-        id: `${turnIndex}:${turn.turnId}:${stepIndex}`,
-        turnIndex,
-        stepIndex,
-        kind: 'tool',
-        tool: step.tool,
-      })
-    })
-  })
-  return nodes
 }
 
 function toolState(tool: HistoryToolEntry): { label: string; styled: string } {
@@ -142,31 +67,12 @@ function toolState(tool: HistoryToolEntry): { label: string; styled: string } {
   return { label: 'done', styled: semantic.success('✓ done') }
 }
 
-function nodeTitle(node: InspectorNode): string {
-  if (node.kind === 'thinking') {
-    const text = sanitize(node.thinkingText ?? '')
-    const headline = extractThinkingHeadline(text) ?? firstLine(text)
-    return headline === ''
-      ? `Thought · ${formatDuration(node.thinkingDurationMs)}`
-      : `Thought · ${formatDuration(node.thinkingDurationMs)} · ${headline}`
-  }
-  if (node.kind === 'assistant') {
-    const text = sanitize(node.assistantText ?? '')
-    const preview = firstLine(text)
-    return preview === '' ? 'Assistant' : `Assistant · ${preview}`
-  }
-  const tool = node.tool
-  if (tool === undefined) return 'Tool'
-  const target = classifyToolActivity(tool.name, tool.argumentsJson).target
-  return target === undefined ? inlineText(tool.name) : `${inlineText(tool.name)} · ${inlineText(target)}`
-}
-
 export class ProcessInspectorController {
   private readonly terminal: Terminal
   private readonly options: ProcessInspectorOptions
   private readonly expanded = new Set<string>()
   private frameLines: string[] = []
-  private nodes: InspectorNode[] = []
+  private nodes: ProcessTreeNode[] = []
   private focusId: string | undefined
   private scroll = 0
   private maxScroll = 0
@@ -201,7 +107,7 @@ export class ProcessInspectorController {
     this.expanded.clear()
     this.scroll = 0
     this.revealFocus = true
-    this.nodes = buildNodes(this.options.getTurns())
+    this.nodes = buildProcessTreeNodes(this.options.getTurns())
     this.focusId = this.nodes[this.nodes.length - 1]?.id
     this.terminal.write(this.options.manageAltScreen === false ? ENTER_SHARED_SCREEN : ENTER_ALT_SCREEN)
     this.terminal.start(
@@ -231,7 +137,7 @@ export class ProcessInspectorController {
     const cols = Math.max(1, Math.floor(this.terminal.columns || 100))
     const rows = Math.max(1, Math.floor(this.terminal.rows || 30))
     const turns = this.options.getTurns()
-    const newNodes = buildNodes(turns)
+    const newNodes = buildProcessTreeNodes(turns)
     const previousFocusIndex = this.focusId === undefined
       ? -1
       : this.nodes.findIndex((node) => node.id === this.focusId)
@@ -254,17 +160,18 @@ export class ProcessInspectorController {
     const header = this.buildHeader(newNodes, cols)
     const footer = this.buildFooter(cols)
     this.bodyHeight = Math.max(0, rows - 2)
-    this.maxScroll = Math.max(0, content.lines.length - this.bodyHeight)
 
     const focusedRange = this.focusId === undefined ? undefined : content.ranges.get(this.focusId)
-    if (this.revealFocus && focusedRange !== undefined && this.bodyHeight > 0) {
-      if (focusedRange.start < this.scroll) this.scroll = focusedRange.start
-      if (focusedRange.start >= this.scroll + this.bodyHeight) {
-        this.scroll = focusedRange.start - this.bodyHeight + 1
-      }
-    }
+    const viewport = computeProcessViewportScroll({
+      scroll: this.scroll,
+      bodyHeight: this.bodyHeight,
+      lineCount: content.lines.length,
+      focusRange: focusedRange,
+      revealFocus: this.revealFocus,
+    })
+    this.scroll = viewport.scroll
+    this.maxScroll = viewport.maxScroll
     this.revealFocus = false
-    this.scroll = Math.max(0, Math.min(this.scroll, this.maxScroll))
 
     const frame: string[] = []
     if (rows === 1) {
@@ -395,7 +302,7 @@ export class ProcessInspectorController {
     this.render()
   }
 
-  private buildHeader(nodes: readonly InspectorNode[], cols: number): string {
+  private buildHeader(nodes: readonly ProcessTreeNode[], cols: number): string {
     const focusIndex = this.focusId === undefined
       ? -1
       : nodes.findIndex((node) => node.id === this.focusId)
@@ -416,12 +323,12 @@ export class ProcessInspectorController {
   }
 
   private buildContent(
-    nodes: readonly InspectorNode[],
+    nodes: readonly ProcessTreeNode[],
     turns: readonly ProcessTurnRecord[],
     cols: number,
   ): ContentLayout {
     const lines: string[] = []
-    const ranges = new Map<string, NodeRange>()
+    const ranges = new Map<string, { start: number; end: number }>()
     if (nodes.length === 0) {
       lines.push(semantic.muted('暂无过程记录 · Run a turn, then press Ctrl+T again.'))
       return { lines, ranges }
@@ -436,7 +343,7 @@ export class ProcessInspectorController {
       previousTurnIndex = turnIndex
       const user = turn.userText.trim()
       lines.push(
-        `${semantic.accentBold(`Turn ${turnIndex + 1}`)} ${semantic.muted(inlineText(turn.turnId))} · ${inlineText(turn.status)}${user === '' ? '' : ` · ${inlineText(user)}`}`,
+        `${semantic.accentBold(`Turn ${turnIndex + 1}`)} ${semantic.muted(inlineProcessText(turn.turnId))} · ${inlineProcessText(turn.status)}${user === '' ? '' : ` · ${inlineProcessText(user)}`}`,
       )
       if (turnNodes.length === 0) {
         lines.push(semantic.muted('  (no process nodes)'))
@@ -449,8 +356,8 @@ export class ProcessInspectorController {
 
   private appendNode(
     lines: string[],
-    ranges: Map<string, NodeRange>,
-    node: InspectorNode,
+    ranges: Map<string, { start: number; end: number }>,
+    node: ProcessTreeNode,
     cols: number,
   ): void {
     const start = lines.length
@@ -466,14 +373,14 @@ export class ProcessInspectorController {
       state = semantic.accent('•')
     }
     const marker = focused ? semantic.accentBold('›') : ' '
-    const title = truncateToWidth(sanitize(nodeTitle(node)), Math.max(1, cols - 8), '')
+    const title = truncateToWidth(sanitizeProcessText(processTreeNodeTitle(node)), Math.max(1, cols - 8), '')
     lines.push(`${marker} ${disclosure} ${state} ${focused ? semantic.bold(title) : title}`)
 
     if (expanded) this.appendNodeDetails(lines, node, cols)
     ranges.set(node.id, { start, end: Math.max(start, lines.length - 1) })
   }
 
-  private appendNodeDetails(lines: string[], node: InspectorNode, cols: number): void {
+  private appendNodeDetails(lines: string[], node: ProcessTreeNode, cols: number): void {
     if (node.kind === 'thinking') {
       lines.push(semantic.muted('    thinking:'))
       appendWrappedText(lines, node.thinkingText ?? '', cols)
