@@ -148,11 +148,20 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
       id: 'agent-default-model',
       config: { provider: 'deepseek-account', model: 'deepseek-flash' },
     },
-    {
-      id: 'auxiliary-model-session-title',
-      config: { model: 'primary' },
-    },
   ]
+  const auxiliaryInitialRows = config.auxiliaryInitialRows ?? [
+    { id: 'auxiliary-model-session-title', config: { model: 'primary' as const } },
+  ]
+  const topLevelIds = new Set(
+    patchDocument
+      .map((row) => (row as { id?: unknown }).id)
+      .filter((id): id is string => typeof id === 'string'),
+  )
+  for (const row of auxiliaryInitialRows) {
+    if (!row || typeof row.id !== 'string' || topLevelIds.has(row.id)) continue
+    topLevelIds.add(row.id)
+    patchDocument.push({ id: row.id, config: row.config })
+  }
   let ephemeralCredentialsPath: string | null = null
 
   if (config.useEphemeralCredentials) {

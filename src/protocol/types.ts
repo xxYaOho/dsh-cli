@@ -76,6 +76,22 @@ export interface AuxiliarySettings {
   autoReview?: AuxiliaryModelTarget
 }
 
+export type AuxiliaryRowConfig = {
+  model: 'primary' | 'auxiliary' | 'automatic' | { provider: string; model: string }
+  reasoningEffort?: string
+}
+
+export interface RuntimeApplyAuxiliaryParams {
+  rows: Array<{ id: string; config: AuxiliaryRowConfig }>
+}
+
+export interface RuntimeApplyAuxiliaryResult {
+  applied: string[]
+  missing: string[]
+  appliedConfigs?: Record<string, AuxiliaryRowConfig>
+  effectiveModels?: Record<string, unknown>
+}
+
 export interface DshCliSettings {
   version?: 1
   defaults?: SettingsDefaults
@@ -556,6 +572,7 @@ export interface BridgeMethodMap {
   'account.signOut': { params: AccountSignOutParams; result: AccountStateResult }
   'provider.discoverModels': { params: ProviderDiscoverModelsParams; result: ProviderDiscoverModelsResult }
   'runtime.refreshProviders': { params: Record<string, never>; result: RuntimeRefreshProvidersResult }
+  'runtime.applyAuxiliary': { params: RuntimeApplyAuxiliaryParams; result: RuntimeApplyAuxiliaryResult }
 }
 
 export type BridgeMethod = keyof BridgeMethodMap
@@ -586,6 +603,7 @@ export const BRIDGE_METHODS = [
   'account.signOut',
   'provider.discoverModels',
   'runtime.refreshProviders',
+  'runtime.applyAuxiliary',
 ] as const satisfies readonly BridgeMethod[]
 
 export type BridgeEvent =
@@ -672,6 +690,7 @@ export interface ClientEngine {
   accountSignOut(params?: AccountSignOutParams): Promise<AccountStateResult>
   discoverModels(params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult>
   refreshProviders(): Promise<RuntimeRefreshProvidersResult>
+  applyAuxiliary(params: RuntimeApplyAuxiliaryParams): Promise<RuntimeApplyAuxiliaryResult>
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void
   onDisconnect(listener: (info: DisconnectInfo) => void): () => void
   close(): void
@@ -764,6 +783,7 @@ export interface LaunchConfig {
   enableWebServer?: boolean
   updateCommand?: UpdateCommandOptions
   completionCommand?: CompletionCommandOptions
+  auxiliaryInitialRows?: Array<{ id: string; config: AuxiliaryRowConfig }>
   showHelp: boolean
   showVersion: boolean
 }

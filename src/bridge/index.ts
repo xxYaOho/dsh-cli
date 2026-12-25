@@ -10,6 +10,7 @@ import type {
   RuntimeShutdownResult,
 } from '../protocol/types.js'
 import { NdjsonSocketServer } from '../protocol/ndjson.js'
+import { applyAuxiliaryRows } from './auxiliary-adapter.js'
 import { registerBundledSkills } from './bundled-skills.js'
 import { createControlAdapter, type ControlAdapter } from './control-adapter.js'
 import { getOptionalService, type DshContext, type DshLoader, type DshMcpManager } from './dsh-types.js'
@@ -281,6 +282,11 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
         return await control.discoverModels(params as BridgeMethodMap['provider.discoverModels']['params']) as BridgeMethodMap[M]['result']
       case 'runtime.refreshProviders':
         return await control.refreshProviders() as BridgeMethodMap[M]['result']
+      case 'runtime.applyAuxiliary':
+        return await applyAuxiliaryRows(
+          ctx,
+          params as BridgeMethodMap['runtime.applyAuxiliary']['params'],
+        ) as BridgeMethodMap[M]['result']
       default: {
         const unreachable: never = method
         throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)

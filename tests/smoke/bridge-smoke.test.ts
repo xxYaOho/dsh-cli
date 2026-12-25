@@ -55,6 +55,8 @@ interface RequestRecord {
   readonly skillMarkers: readonly string[]
   readonly toolNames: readonly string[]
   readonly currentToolTexts: readonly string[]
+  readonly isTitleRequest: boolean
+  readonly allText: string
 }
 
 interface MockFixture {
@@ -249,6 +251,8 @@ async function startMockServer(workDir: string, context: {
         ],
         toolNames: (body as { tools?: Array<{ function?: { name?: string }; name?: string }> }).tools?.map((tool) => tool.function?.name ?? tool.name ?? '') ?? [],
         currentToolTexts,
+        isTitleRequest: allText.includes('Generate the session title from this JSON array of human messages:'),
+        allText,
       }
       requests.push(record)
       response.writeHead(200, {
@@ -356,6 +360,27 @@ async function startMockServer(workDir: string, context: {
         server.closeAllConnections()
       })
     },
+  }
+}
+
+function snapshotConfigFiles(home: string, profileName: string): Map<string, Buffer | null> {
+  const files = [
+    path.join(home, 'cordis.yml'),
+    path.join(home, 'cordis.patch.yml'),
+    path.join(home, 'profiles', profileName, 'cordis.yml'),
+    path.join(home, 'profiles', profileName, 'cordis.patch.yml'),
+  ]
+  return new Map(files.map((file) => [file, fs.existsSync(file) ? fs.readFileSync(file) : null]))
+}
+
+function assertConfigFilesUnchanged(before: ReadonlyMap<string, Buffer | null>): void {
+  for (const [file, expected] of before) {
+    if (expected === null) {
+      assert.equal(fs.existsSync(file), false, `configuration file must not be created: ${file}`)
+    } else {
+      assert.ok(fs.existsSync(file), `configuration file must still exist: ${file}`)
+      assert.ok(fs.readFileSync(file).equals(expected), `configuration file bytes changed: ${file}`)
+    }
   }
 }
 
@@ -799,6 +824,7 @@ async function initRuntime(fixture: BridgeFixture, timeoutMs = 4000): Promise<{ 
 
 test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async (t) => {
   const fixture = await launchFixture({ failOnceNormalMcp: true, slowMcpDelayMs: 650 })
+  const initialConfigFiles = snapshotConfigFiles(fixture.home, 'smoke-base')
   let currentSessionId = ''
   let defaultSessionId = ''
   let partialSessionId = ''
@@ -1151,6 +1177,67 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async 
       assert.ok((afterTurns.status.contextPercent ?? 0) > 0)
       const compacted = await fixture.engine.compactSession({ sessionId: currentSessionId })
       assert.equal(typeof compacted.compacted, 'boolean')
+    })
+
+    await t.test('11b runtime.applyAuxiliary routes real title request in memory with zero disk writes', async () => {
+      const titleRowId = 'auxiliary-model-session-title'
+      const targetModel = { provider: 'smoke-a', model: 'model-low' }
+      assert.equal(fixture.requests.some((entry) => entry.model === 'model-low'), false)
+      try {
+        const applied = await fixture.engine.applyAuxiliary({
+          rows: [{ id: titleRowId, config: { model: targetModel } }],
+        })
+        assert.deepEqual(applied.applied, [titleRowId])
+        assert.deepEqual(applied.missing, [])
+        assert.deepEqual(applied.appliedConfigs, { [titleRowId]: { model: targetModel } })
+        assert.deepEqual(applied.effectiveModels?.[titleRowId], targetModel)
+
+        const rejected = await fixture.engine.applyAuxiliary({
+          rows: [
+            { id: 'auxiliary-model-timeline-report', config: { model: 'automatic' } },
+            { id: 'auxiliary-model', config: { model: 'primary' } },
+          ],
+        })
+        assert.deepEqual(rejected.applied, [])
+        assert.deepEqual(rejected.missing, ['auxiliary-model-timeline-report', 'auxiliary-model'])
+
+        const uniqueToken = `AUX_TITLE_PROBE_${crypto.randomBytes(5).toString('hex')}`
+        const clean = await fixture.engine.createSession({
+          cwd: fixture.workDir,
+          initialSelection: { provider: 'smoke-a', model: 'model-main', effort: 'low' },
+        })
+        assert.equal(clean.status.model, 'model-main')
+        await sendAndComplete(fixture, clean.sessionId, uniqueToken)
+
+        await waitUntil(
+          () => fixture.requests.some(
+            (entry) => entry.isTitleRequest && entry.model === 'model-low' && entry.allText.includes(uniqueToken),
+          ),
+          10_000,
+          'title generation request routed to model-low',
+        )
+        const sessionTitleRequests = fixture.requests.filter(
+          (entry) => entry.isTitleRequest && entry.allText.includes(uniqueToken),
+        )
+        assert.ok(sessionTitleRequests.length > 0, 'expected a title generation request for the clean session')
+        assert.ok(
+          sessionTitleRequests.every((entry) => entry.model === 'model-low'),
+          `all title requests must hit target model, got ${JSON.stringify(sessionTitleRequests.map((entry) => entry.model))}`,
+        )
+        const mainRequests = fixture.requests.filter(
+          (entry) => !entry.isTitleRequest && entry.allText.includes(uniqueToken),
+        )
+        assert.ok(mainRequests.length > 0, 'expected a main conversation request')
+        assert.ok(mainRequests.every((entry) => entry.model === 'model-main'))
+      } finally {
+        const restored = await fixture.engine.applyAuxiliary({
+          rows: [{ id: titleRowId, config: { model: 'primary' } }],
+        })
+        assert.deepEqual(restored.applied, [titleRowId])
+        assert.deepEqual(restored.missing, [])
+        assert.equal(restored.effectiveModels?.[titleRowId], 'primary')
+        assertConfigFilesUnchanged(initialConfigFiles)
+      }
     })
 
     await t.test('12 runtime.shutdown exits zero and removes socket/MCP processes', async () => {

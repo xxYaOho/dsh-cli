@@ -40,6 +40,8 @@ import {
   type ProviderDiscoverModelsResult,
   type QuestionRespondParams,
   type ReasoningEffortOption,
+  type RuntimeApplyAuxiliaryParams,
+  type RuntimeApplyAuxiliaryResult,
   type RuntimeInitParams,
   type RuntimeInitResult,
   type SessionCompactParams,
@@ -860,6 +862,15 @@ export class MockEngine implements ClientEngine {
       this.initSnapshot.providers = structuredClone(this.onRefreshProviders())
     }
     return { providers: structuredClone(this.initSnapshot.providers) }
+  }
+
+  async applyAuxiliary(params: RuntimeApplyAuxiliaryParams): Promise<RuntimeApplyAuxiliaryResult> {
+    this.assertOpen()
+    return {
+      applied: params.rows.map((row) => row.id),
+      missing: [],
+      appliedConfigs: Object.fromEntries(params.rows.map((row) => [row.id, structuredClone(row.config)])),
+    }
   }
 
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void {

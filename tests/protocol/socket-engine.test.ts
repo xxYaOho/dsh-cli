@@ -7,6 +7,7 @@ import {
   createPrivateSocketPath,
 } from '../../dist/protocol/ndjson.js'
 import { createSocketClientEngine } from '../../dist/protocol/socket-engine.js'
+import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import {
   BRIDGE_METHODS,
   type BridgeEvent,
@@ -25,12 +26,12 @@ const sampleStatus: StatusSnapshot = {
   branch: 'main',
 }
 
-test('createSocketClientEngine covers all 25 Bridge RPC methods and event dispatch over Unix Socket', async () => {
+test('createSocketClientEngine covers all 26 Bridge RPC methods and event dispatch over Unix Socket', async () => {
   const runDir = createPrivateSocketPath('dsh-eng-')
   const server = new NdjsonSocketServer(runDir.socketPath)
   const calledMethods: BridgeMethod[] = []
 
-  server.onRequest(async (method) => {
+  server.onRequest(async (method, params) => {
     calledMethods.push(method)
     switch (method) {
       case 'runtime.init':
@@ -105,6 +106,11 @@ test('createSocketClientEngine covers all 25 Bridge RPC methods and event dispat
         return { models: [{ id: 'm1', name: 'Model 1' }] } as never
       case 'runtime.refreshProviders':
         return { providers: [] } as never
+      case 'runtime.applyAuxiliary':
+        return {
+          applied: (params as { rows: Array<{ id: string }> }).rows.map((row) => row.id),
+          missing: [],
+        } as never
       default: {
         const exhaustive: never = method
         throw new Error(`Unexpected method: ${String(exhaustive)}`)
@@ -151,6 +157,10 @@ test('createSocketClientEngine covers all 25 Bridge RPC methods and event dispat
     assert.equal((await engine.accountSignOut({ locale: 'zh' })).status, 'signed-out')
     assert.equal((await engine.discoverModels({ api: 'openai-completions', baseURL: 'https://api.example.com/v1' })).models[0]?.id, 'm1')
     assert.deepEqual((await engine.refreshProviders()).providers, [])
+    const auxApplied = await engine.applyAuxiliary({
+      rows: [{ id: 'auxiliary-model-session-title', config: { model: 'primary' } }],
+    })
+    assert.deepEqual(auxApplied, { applied: ['auxiliary-model-session-title'], missing: [] })
     assert.equal((await engine.shutdown()).ok, true)
 
     assert.deepEqual([...calledMethods].sort(), [...BRIDGE_METHODS].sort())
@@ -166,4 +176,18 @@ test('createSocketClientEngine covers all 25 Bridge RPC methods and event dispat
     await server.close()
     fs.rmSync(runDir.dir, { recursive: true, force: true })
   }
+})
+
+test('MockEngine.applyAuxiliary echoes applied rows and appliedConfigs', async () => {
+  const engine = new MockEngine()
+  const rows = [
+    { id: 'auxiliary-model-session-title', config: { model: { provider: 'p', model: 'm' } } },
+    { id: 'auxiliary-model-timeline-report', config: { model: 'primary' as const } },
+  ]
+  assert.deepEqual(await engine.applyAuxiliary({ rows }), {
+    applied: rows.map((row) => row.id),
+    missing: [],
+    appliedConfigs: Object.fromEntries(rows.map((row) => [row.id, row.config])),
+  })
+  engine.close()
 })

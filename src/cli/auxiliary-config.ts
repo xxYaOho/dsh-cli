@@ -1,4 +1,4 @@
-import type { AuxiliarySettings } from '../protocol/types.js'
+import type { AuxiliaryRowConfig, AuxiliarySettings } from '../protocol/types.js'
 
 export const AUXILIARY_ENV_KEYS = {
   shared: 'DSH_CLI_AUXILIARY_MODEL',
@@ -183,4 +183,171 @@ export function resolveAuxiliaryValues(input: {
     tasks,
     ...(reasoningEffort !== undefined ? { reasoningEffort } : {}),
   }
+}
+
+export const AUXILIARY_TASK_ROW_IDS: Record<AuxiliaryTaskKey, string> = {
+  title: 'auxiliary-model-session-title',
+  timeline: 'auxiliary-model-timeline-report',
+  translation: 'auxiliary-model-translation',
+  autoReview: 'auxiliary-model-auto-review',
+}
+
+const AUXILIARY_SHARED_ROW_ID = 'auxiliary-model'
+
+type AuxiliaryCatalogModel = {
+  id: string
+  reasoning?: { efforts?: Array<{ id: string }> }
+}
+
+type AuxiliaryCatalogProvider = {
+  id: string
+  models: ReadonlyArray<AuxiliaryCatalogModel>
+}
+
+type FixedAuxiliaryModel = { provider: string; model: string }
+
+function findCatalogModel(
+  catalogProviders: ReadonlyArray<AuxiliaryCatalogProvider>,
+  provider: string | undefined,
+  model: string,
+): AuxiliaryCatalogModel | undefined {
+  if (!provider) return undefined
+  const entry = catalogProviders.find((item) => item.id === provider)
+  return entry?.models.find((item) => item.id === model)
+}
+
+function modelNotFoundWarning(label: string): string {
+  return `辅助模型设置 "${label}" 不在可用模型目录中或 provider 缺失，已回退为主模型 (primary)`
+}
+
+export function planAuxiliaryRows(input: {
+  settings?: AuxiliarySettings
+  env?: Record<string, string | undefined>
+  userPatchRowIds: ReadonlySet<string>
+}): Array<{ id: string; config: AuxiliaryRowConfig }> {
+  const resolved = resolveAuxiliaryValues({ settings: input.settings, env: input.env })
+  const rows: Array<{ id: string; config: AuxiliaryRowConfig }> = []
+
+  if (
+    resolved.taskExplicit.title ||
+    resolved.sharedExplicit ||
+    !input.userPatchRowIds.has(AUXILIARY_TASK_ROW_IDS.title)
+  ) {
+    rows.push({ id: AUXILIARY_TASK_ROW_IDS.title, config: { model: 'primary' } })
+  }
+
+  for (const key of ['timeline', 'translation', 'autoReview'] as const) {
+    if (!resolved.taskExplicit[key] && !resolved.sharedExplicit) continue
+    if (!resolved.taskExplicit[key] && input.userPatchRowIds.has(AUXILIARY_TASK_ROW_IDS[key])) continue
+    rows.push({ id: AUXILIARY_TASK_ROW_IDS[key], config: { model: 'primary' } })
+  }
+
+  return rows
+}
+
+export function resolveFinalAuxiliaryRows(input: {
+  settings?: AuxiliarySettings
+  env?: Record<string, string | undefined>
+  initialRows: ReadonlyArray<{ id: string; config: AuxiliaryRowConfig }>
+  userPatchRowIds: ReadonlySet<string>
+  catalogProviders: ReadonlyArray<AuxiliaryCatalogProvider>
+  primaryProvider?: string
+}): { rows: Array<{ id: string; config: AuxiliaryRowConfig }>; warnings: string[] } {
+  const resolved = resolveAuxiliaryValues({ settings: input.settings, env: input.env })
+  const warnings: string[] = []
+  const addWarning = (message: string): void => {
+    if (!warnings.includes(message)) warnings.push(message)
+  }
+  for (const warning of resolved.shared.warnings) addWarning(warning)
+  for (const key of TASK_KEYS) {
+    for (const warning of resolved.tasks[key].warnings) addWarning(warning)
+  }
+
+  let sharedFixed: FixedAuxiliaryModel | undefined
+  let sharedAuto = false
+  if (resolved.shared.value.kind === 'model') {
+    const value = resolved.shared.value
+    const provider = value.provider ?? input.primaryProvider
+    if (provider && findCatalogModel(input.catalogProviders, provider, value.model)) {
+      sharedFixed = { provider, model: value.model }
+    } else {
+      addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model))
+    }
+  } else if (resolved.shared.value.kind === 'auto') {
+    sharedAuto = true
+  }
+
+  const rows: Array<{ id: string; config: AuxiliaryRowConfig }> = []
+  for (const key of TASK_KEYS) {
+    const rowId = AUXILIARY_TASK_ROW_IDS[key]
+    if (
+      !resolved.taskExplicit[key] &&
+      !resolved.sharedExplicit &&
+      input.userPatchRowIds.has(rowId)
+    ) {
+      continue
+    }
+
+    const value = resolved.tasks[key].value
+    let model: AuxiliaryRowConfig['model']
+    if (resolved.taskExplicit[key]) {
+      if (value.kind === 'model') {
+        const provider = value.provider ?? input.primaryProvider
+        if (provider && findCatalogModel(input.catalogProviders, provider, value.model)) {
+          model = { provider, model: value.model }
+        } else {
+          addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model))
+          model = 'primary'
+        }
+      } else if (value.kind === 'primary') {
+        model = 'primary'
+      } else if (sharedFixed) {
+        model = { provider: sharedFixed.provider, model: sharedFixed.model }
+      } else if (sharedAuto) {
+        model = 'auxiliary'
+      } else {
+        addWarning('任务指定跟随共享辅助模型，但共享辅助模型未指定可用模型，已回退主模型 (primary)')
+        model = 'primary'
+      }
+    } else if (sharedFixed) {
+      model = { provider: sharedFixed.provider, model: sharedFixed.model }
+    } else if (sharedAuto) {
+      model = 'auxiliary'
+    } else if (key === 'title') {
+      model = 'primary'
+    } else if (input.initialRows.some((row) => row.id === rowId)) {
+      model = 'primary'
+    } else {
+      continue
+    }
+
+    const config: AuxiliaryRowConfig = { model }
+    if (
+      resolved.reasoningEffort !== undefined &&
+      typeof model === 'object' &&
+      model !== null
+    ) {
+      const efforts = findCatalogModel(input.catalogProviders, model.provider, model.model)?.reasoning?.efforts
+      if (Array.isArray(efforts) && efforts.some((item) => item.id === resolved.reasoningEffort)) {
+        config.reasoningEffort = resolved.reasoningEffort
+      } else {
+        addWarning(
+          `reasoningEffort 不被该模型支持，已忽略 (${model.provider}/${model.model}: ${resolved.reasoningEffort})`,
+        )
+      }
+    }
+    rows.push({ id: rowId, config })
+  }
+
+  if (rows.some((row) => row.config.model === 'auxiliary')) {
+    rows.push({
+      id: AUXILIARY_SHARED_ROW_ID,
+      config: {
+        model: 'automatic',
+        ...(resolved.reasoningEffort !== undefined ? { reasoningEffort: resolved.reasoningEffort } : {}),
+      },
+    })
+  }
+
+  return { rows, warnings }
 }

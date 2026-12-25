@@ -268,7 +268,7 @@ test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default mod
       mcpServers: {},
       enableWebServer: true,
     })
-    const webInsert = (webBuilt.patchDocument[5] as { insert: Array<Record<string, unknown>> }).insert
+    const webInsert = (webBuilt.patchDocument.at(-1) as { insert: Array<Record<string, unknown>> }).insert
     assert.deepEqual(
       webInsert.find((r) => r.id === 'web-server'),
       {
@@ -277,6 +277,48 @@ test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default mod
         config: { host: '127.0.0.1', port: 0 },
       },
     )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('buildRuntimePatch pushes deduplicated auxiliaryInitialRows at top level and honors empty array', () => {
+  const tmp = makeTempDir('dsh-patch-aux-')
+  try {
+    const cfg = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    const custom = buildRuntimePatch({
+      runDir: path.join(tmp, 'run-aux'),
+      socketPath: path.join(tmp, 'run-aux', 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: {
+        ...cfg,
+        auxiliaryInitialRows: [
+          { id: 'auxiliary-model-session-title', config: { model: 'primary' } },
+          { id: 'auxiliary-model-timeline-report', config: { model: 'primary' } },
+          { id: 'auxiliary-model-session-title', config: { model: 'primary' } },
+        ],
+      },
+      mcpServers: {},
+    })
+    const titleRows = custom.patchDocument.filter(
+      (row) => (row as { id?: string }).id === 'auxiliary-model-session-title',
+    )
+    assert.deepEqual(titleRows, [{ id: 'auxiliary-model-session-title', config: { model: 'primary' } }])
+    assert.deepEqual(custom.patchDocument.at(-2), {
+      id: 'auxiliary-model-timeline-report',
+      config: { model: 'primary' },
+    })
+    const insert = (custom.patchDocument.at(-1) as { insert: Array<Record<string, unknown>> }).insert
+    assert.equal(insert.some((row) => String(row.id).startsWith('auxiliary-model')), false)
+
+    const empty = buildRuntimePatch({
+      runDir: path.join(tmp, 'run-aux-empty'),
+      socketPath: path.join(tmp, 'run-aux-empty', 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: { ...cfg, auxiliaryInitialRows: [] },
+      mcpServers: {},
+    })
+    assert.equal(empty.patchDocument.some((row) => (row as { id?: string }).id === 'auxiliary-model-session-title'), false)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

@@ -395,8 +395,25 @@ export interface DshCompaction {
   compactNow(agent: DshAgent, signal: AbortSignal, sourceCommandId?: string): Promise<DshCompactionResult | null>
 }
 
+export interface DshLoaderEntry {
+  options: { id?: string; name?: string; config?: unknown }
+  disabled?: boolean
+  fiber?: {
+    uid?: number | null
+    rawConfig: unknown
+    effectiveConfig: unknown
+    resolveConfig(raw: unknown): unknown
+  }
+}
+
+export interface DshLoaderLike {
+  entries(): Iterable<DshLoaderEntry>
+}
+
 export interface DshLoader {
   await(): Promise<void>
+  entries?(): Iterable<DshLoaderEntry>
+  root?: unknown
 }
 
 export interface DshCredentialInfo {

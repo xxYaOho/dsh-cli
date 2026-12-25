@@ -22,6 +22,7 @@ import type {
   McpStatusParams,
   ProviderDiscoverModelsParams,
   QuestionRespondParams,
+  RuntimeApplyAuxiliaryParams,
   RuntimeInitParams,
   SessionCompactParams,
   SessionCreateParams,
@@ -115,6 +116,9 @@ export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngi
     },
     refreshProviders() {
       return client.request('runtime.refreshProviders', {}, { timeoutMs: 15_000 })
+    },
+    applyAuxiliary(params: RuntimeApplyAuxiliaryParams) {
+      return client.request('runtime.applyAuxiliary', params)
     },
     onEvent(listener: (event: BridgeEvent, seq: number) => void) {
       return client.onEvent(listener)
