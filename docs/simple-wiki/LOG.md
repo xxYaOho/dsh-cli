@@ -8,6 +8,7 @@
 > ~~~
 
 ## 2026-12-25
+- ingest | 过程详单双屏共享纯模型与 UX 分化保留决策 / pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑 | 收录共享纯模型 6 符号边界与 7 组 UX 分化禁统一决策，以及 truncateToWidth 双 reset 字节规则与过程测试夹具避坑（2 raw 编译进 2 新页）
 - ingest | 技能门禁脚本调用防假绿（plan-graph 软链接与 code-check 退出码） | 收录 dsh-cli 调用 go-spec plan-graph 软链接 isDirect 静默假绿与 code-check 退出码的规避纪律（脚本本体修复交技能源仓负责人）
 - ingest | 配置无损回环与上游默认值透传规范 / TUI 行宽差分假绿 | 收录配置写者全集无损回环、上游默认值省略透传与 TuiMainScreen 窄屏测试假绿三条长期踩坑（1 raw 编译进 1 新页并更新 1 已有页）
 - lint | release-workflow-and-conventions 等 4 页与 code/INDEX.md | 同步 check-changelog ASD-STE100 硬检查与 check-boundaries dst 扫描现状、LiveActivityBar 替代已删兼容类、清理 QuoteReviewController/ViewportSpacer 过时指针并校准 INDEX context

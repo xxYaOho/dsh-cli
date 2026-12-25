@@ -19,4 +19,6 @@
 - [Alternate Screen 切换与终端协议避坑](alternate-screen-terminal-pitfalls.md) | 2k | 总结 DEC 2026 闭合序列、后台渲染静音、Ctrl+L/Cmd+L 差异与退出恢复顺序 | tui, ansi, dec2026, mouse, pitfall
 - [Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md) | 2k | 主屏 1 行阶段汇总与过程区零空行、方案 B 历史时序回填、副屏冻结双缓冲防清屏、连续相位拍岸浪花与 3s 滞回、2 行自适应底栏 | tui, codex, folding, wave-motion, process-inspector, history, status-bar
 - [pi-tui Kitty Key Release 穿透与 DSH 审批静默崩溃避坑](pi-tui-kitty-release-and-approval-crash-pitfalls.md) | 1k | Ghostty/Kitty Flag 2 松手事件穿透根因与全入口拦截、DSH 多语言 displayReason 崩溃与 onFatal 竞态吞报错解法 | tui, pi-tui, kitty, key-release, approval, dsh, onfatal, pitfall
+- [过程详单双屏共享纯模型与 UX 分化保留决策](process-detail-shared-model-and-divergence.md) | 2k | process-tree-model.ts 仅共享 6 个无样式纯符号的边界与时序契约、7 组两屏 UX 分化属有意决策禁止统一、表征测试冻结约束 | tui, process-inspector, sidebar, process-tree, shared-model, refactor, divergence
+- [pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑](pi-tui-truncate-and-process-test-pitfalls.md) | 1k | truncateToWidth 截断双 \x1b[0m 包裹省略号、连续 assistant 合并夹具陷阱、Sidebar 无公开 close 与 dist/ 构建边界 | tui, pi-tui, truncateToWidth, ansi, process-tree, test-fixture, dist, pitfall
 
