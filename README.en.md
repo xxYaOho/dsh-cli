@@ -47,31 +47,32 @@ When a response is long and you want to comment on multiple excerpts without cop
 <!-- dsh-compat:range:end -->
 - Modern terminal with Truecolor and DEC Mode 2026 support (Ghostty recommended)
 
-### Option 1: One-Line Installer (Recommended)
+### One-Line Installer (Recommended)
 
 Checks prerequisites, installs the latest stable release tag (`vX.Y.Z`) to `~/.local/share/dsh-cli`, builds, symlinks `~/.local/bin/dsc`, writes shell completion, and prompts before installing or switching `dsh`:
 
+Install or update to the latest stable release
 ```bash
-# Install or update to the latest stable release
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
+```
 
-# Update anytime via online install.sh (tracks latest stable release tag)
-dsc update
-
-# Optional: switch to the latest development branch (main)
-dsc update --ref main
-
-# Uninstall dsh-cli only (keeps dsh binary and ~/.dsh untouched)
+Uninstall `dsh-cli` (keeps `dsh` binary and `~/.dsh` untouched)
+```bash
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
 ```
 
-Useful flags: `--yes` (non-interactive install of missing `dsh`), `--upgrade-dsh` (switch incompatible `dsh` to recommended version), `--skip-dsh`, `--dir <path>`, `--bin-dir <dir>`, `--ref <tag|branch>` (defaults to latest release tag; pass `main` for dev).
+| Flag                                                         | Description                                                    |
+|--------------------------------------------------------------|----------------------------------------------------------------|
+| `--yes`                                                      | Non-interactive install of missing `dsh`                       |
+| `--upgrade-dsh`                                              | Switch incompatible `dsh` to the recommended version           |
+| `--skip-dsh`                                                 | Skip `dsh` presence and version checks                         |
+| `--dir <path>`<br>`--bin-dir <dir>`<br>`--ref <tag\|branch>` | Defaults to the latest release tag; pass `main` for dev        |
 
 > **Directories & side effects**:
 > - Before switching global `dsh`, the installer backs up `~/.dsh/storages/workspace.json` (and `schedule.json` if present) under `.compat-backup/`. If you share `~/.dsh` with an older Desktop build, pass `--dsh-home <path>` to isolate data.
 > - `dsc` stores its own settings in `$DSH_HOME/config/dsh-cli/settings.json` and manages only `$DSH_HOME/profiles/dsh-cli/`. `~/.dsh/.credentials.yaml` is only modified via DSH credentials service when you explicitly run `dsc login` / `dsc logout` or `dsc setting provider`; global `cordis.patch.yml` and other profiles are never modified.
 
-### Option 2: Step-by-Step Manual Installation
+### Manual Installation
 
 Ideal if you want full control over the install location, prefer reviewing each step, or plan to develop locally:
 

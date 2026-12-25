@@ -47,31 +47,32 @@
 <!-- dsh-compat:range:end -->
 - 支持 Truecolor 与 DEC Mode 2026 的现代终端（推荐 Ghostty）
 
-### 方式一：一键安装（推荐）
+### 一键安装（推荐）
 
 自动完成环境校验、拉取最新正式发布版本（`vX.Y.Z` tag）至 `~/.local/share/dsh-cli`、依赖构建、软链至 `~/.local/bin/dsc` 并写入当前 Shell 补全；缺少或不兼容 `dsh` 时会询问是否切换至推荐版本：
 
+安装或更新至最新稳定版
 ```bash
-# 安装或更新至最新稳定版
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
+```
 
-# 日常更新（自动拉取最新 install.sh 并切至最新稳定版）
-dsc update
-
-# 可选：切换到最新开发版（main 分支）
-dsc update --ref main
-
-# 仅卸载 dsh-cli（保留 dsh 本体与 ~/.dsh 配置）
+卸载 dsh-cli（保留 dsh 本体与 ~/.dsh 配置）
+```bash
 curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
 ```
 
-常用参数：`--yes`（非交互自动安装缺失的 `dsh`）、`--upgrade-dsh`（将不兼容的 `dsh` 切换至推荐版本）、`--skip-dsh`（跳过 `dsh` 检查）、`--dir <path>`、`--bin-dir <dir>`、`--ref <tag|branch>`（默认最新正式 tag，传 `main` 切至开发版）。
+| 参数                                                           | 说明                        |
+|--------------------------------------------------------------|---------------------------|
+| `--yes`                                                      | 非交互自动安装缺失的 `dsh`          |
+| `--upgrade-dsh`                                              | 将不兼容的 `dsh` 切换至推荐版本       |
+| `--skip-dsh`                                                 | 跳过 `dsh` 检查               |
+| `--dir <path>`<br>`--bin-dir <dir>`<br>`--ref <tag\|branch>` | 默认最新正式 tag，传 `main` 切至开发版 |
 
 > **目录与副作用说明**：
 > - 切换全局 `dsh` 前，脚本会自动备份 `~/.dsh/storages/workspace.json`（及存在的 `schedule.json`）至 `.compat-backup/`；若与旧版 Desktop 共享 `~/.dsh`，启动主对话时可通过 `--dsh-home <path>` 隔离数据目录。
 > - `dsc` 自身配置写入 `$DSH_HOME/config/dsh-cli/settings.json` 与独立 profile `$DSH_HOME/profiles/dsh-cli/`；仅在主动执行 `dsc login` / `dsc logout` 或 `dsc setting provider` 时通过 DSH 凭据服务读写 `~/.dsh/.credentials.yaml`，绝不修改全局 `cordis.patch.yml` 或其他 profile。
 
-### 方式二：分步手动安装
+### 手动安装
 
 适合希望自行掌控安装路径、审查每一步操作或参与本地开发的用户：
 
