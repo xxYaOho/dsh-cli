@@ -113,6 +113,7 @@ type DeferredMainOp =
 
 const DOUBLE_CTRL_C_MS = 1500
 const QUOTE_SUBMIT_COOLDOWN_MS = 350
+const INSERT_CHORD_TIMEOUT_MS = 1500
 
 function formatToolSummary(tool: HistoryToolEntry): string {
   const detail = tool.finished === false
@@ -164,6 +165,7 @@ export class DshTuiApp {
   private assistantTurnText = ''
   private pendingPlanTarget: boolean | null = null
   private lastCtrlCAt = 0
+  private insertChordArmedAt: number | null = null
   private hintTimer: ReturnType<typeof setTimeout> | null = null
   private spinnerTimer: ReturnType<typeof setInterval> | null = null
   private lastBudget: MutableBandBudget
@@ -385,6 +387,7 @@ export class DshTuiApp {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.insertChordArmedAt = null
     if (this.hintTimer) clearTimeout(this.hintTimer)
     if (this.spinnerTimer) clearInterval(this.spinnerTimer)
     this.streamCoalescer.dispose()
@@ -661,6 +664,9 @@ export class DshTuiApp {
     if (this.disposed) return { consume: true }
     if (isKeyRelease(data)) return undefined
 
+    const insertShortcut = this.handleInsertShortcut(data)
+    if (insertShortcut !== undefined) return insertShortcut
+
     if (matchesKey(data, 'ctrl+t') || data === '\x14') {
       this.openProcessInspector()
       return { consume: true }
@@ -758,6 +764,56 @@ export class DshTuiApp {
     }
 
     return undefined
+  }
+
+  private canUseInsertShortcut(): boolean {
+    return (
+      !this.disposed &&
+      !this.quoteModeActive &&
+      !this.splitActive &&
+      !this.inspectorActive &&
+      !this.aboutActive &&
+      this.activeOverlay === null &&
+      !this.tui.hasOverlay() &&
+      !this.hasActiveCard() &&
+      this.tui.getFocusedComponent() === this.editor &&
+      !this.editor.isShowingAutocomplete()
+    )
+  }
+
+  private handleInsertShortcut(data: string): { consume?: boolean } | undefined {
+    const armedAt = this.insertChordArmedAt
+    if (armedAt !== null) {
+      this.insertChordArmedAt = null
+      if (
+        Date.now() - armedAt <= INSERT_CHORD_TIMEOUT_MS &&
+        matchesKey(data, 'ctrl+s') &&
+        this.canUseInsertShortcut()
+      ) {
+        this.submitWithInsertShortcut()
+        return { consume: true }
+      }
+    }
+
+    if (!this.canUseInsertShortcut()) return undefined
+
+    if (matchesKey(data, 'ctrl+enter')) {
+      this.submitWithInsertShortcut()
+      return { consume: true }
+    }
+
+    if (data === '\x18' || matchesKey(data, 'ctrl+x')) {
+      this.insertChordArmedAt = Date.now()
+      return { consume: true }
+    }
+
+    return undefined
+  }
+
+  private submitWithInsertShortcut(): void {
+    const raw = this.editor.getText()
+    if (!raw.trim()) return
+    void this.handleSubmittedInput(raw, 'insert')
   }
 
   private async requestCancelTurn(): Promise<void> {
@@ -1060,7 +1116,7 @@ export class DshTuiApp {
     await this.dispatchTurn(item)
   }
 
-  private async handleSubmittedInput(raw: string): Promise<void> {
+  private async handleSubmittedInput(raw: string, source: 'submit' | 'insert' = 'submit'): Promise<void> {
     if (this.disposed) return
 
     if (this.quoteModeActive) {
@@ -1094,6 +1150,7 @@ export class DshTuiApp {
     const parsed = parseUserInput(raw, knownSkills, this.currentStatus.cwd)
 
     if (parsed.kind === 'command') {
+      if (source === 'insert') this.editor.setText('')
       await this.runBuiltinCommand(parsed.name, parsed.args)
       return
     }
@@ -1111,6 +1168,13 @@ export class DshTuiApp {
     if (this.quoteStore.selectedCount > 0) {
       const quotes = this.quoteStore.takeSelected()
       text = assembleQuotesMarkdown(quotes, parsed.text)
+    }
+    if (source === 'insert') {
+      this.editor.setText('')
+      if (this.runningState && !this.cancellingState) {
+        await this.dispatchSteer({ text, files: parsed.files })
+        return
+      }
     }
     await this.enqueueOrDispatchText(text, parsed.files)
   }
@@ -1138,6 +1202,26 @@ export class DshTuiApp {
       this.appendRpcFailure(err)
       this.flushNextQueuedTurn()
       this.inspector?.refresh()
+    }
+  }
+
+  private async dispatchSteer(item: FollowUpItem): Promise<void> {
+    this.dispatchMainOp({ kind: 'user', text: item.text })
+    this.sessionHistory.push({ role: 'user', text: item.text })
+    this.editor.addToHistory(item.text)
+    this.statusBar.setHint('已插话 · 将在下一步读取')
+    this.scheduleRender()
+    try {
+      await this.engine.sendTurn({
+        sessionId: this.currentSessionId,
+        text: item.text,
+        files: item.files,
+        mode: 'steer',
+      })
+    } catch (err) {
+      this.statusBar.setHint(null)
+      this.appendRpcFailure(err)
+      this.scheduleRender()
     }
   }
 

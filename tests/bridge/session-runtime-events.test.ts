@@ -364,3 +364,22 @@ test('compact still resolves successfully when status refresh throws', async () 
   assert.equal(h.buildStatusCalls(), 1)
   assert.deepEqual(h.events, [])
 })
+
+test('turn.send routes mode steer to agent.steer and followup to agent.followup', async () => {
+  const h = await createHarness()
+  const calls: Array<{ mode: 'steer' | 'followup'; text: string }> = []
+  const agent = h.agent()
+  agent.steer = (message) => {
+    calls.push({ mode: 'steer', text: message.content[0]?.text ?? '' })
+  }
+  agent.followup = (message) => {
+    calls.push({ mode: 'followup', text: message.content[0]?.text ?? '' })
+  }
+
+  await h.adapter.send({ sessionId: h.sessionId, text: '插话当前轮', files: [], mode: 'steer' })
+  await h.adapter.send({ sessionId: h.sessionId, text: '排队下一轮', files: [], mode: 'followup' })
+  assert.deepEqual(calls, [
+    { mode: 'steer', text: '插话当前轮' },
+    { mode: 'followup', text: '排队下一轮' },
+  ])
+})
