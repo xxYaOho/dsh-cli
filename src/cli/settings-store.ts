@@ -9,6 +9,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { parseLanguagePreference, type LanguagePreference } from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
   type AuxiliaryModelTarget,
@@ -459,9 +460,23 @@ export function parseSettingsDocument(
 
   const auxiliary = parseAuxiliarySettingsLenient(raw.auxiliary)
 
+  let language: LanguagePreference | undefined
+  if (raw.language !== undefined) {
+    const parsed = typeof raw.language === 'string' ? parseLanguagePreference(raw.language) : undefined
+    if (!parsed) {
+      throw new SettingsStoreError(
+        'INVALID_CONFIG',
+        `${filePath}: "language" must be one of auto, chinese, english (or zh, en)`,
+        filePath,
+      )
+    }
+    language = parsed
+  }
+
   return {
-    ...omitKnownKeys(raw, ['version', 'defaults', 'providers', 'auxiliary', ...DEFAULT_KEYS]),
+    ...omitKnownKeys(raw, ['version', 'language', 'defaults', 'providers', 'auxiliary', ...DEFAULT_KEYS]),
     version: 1,
+    ...(language ? { language } : {}),
     ...(Object.keys(mergedDefaults).length > 0 ? { defaults: mergedDefaults } : {}),
     ...(Object.keys(providers).length > 0 ? { providers } : {}),
     ...(auxiliary ? { auxiliary } : {}),
@@ -541,6 +556,17 @@ export function saveUserSettings(configDir: string, settings: DshCliSettings): s
   fs.chmodSync(tmpPath, 0o600)
   fs.renameSync(tmpPath, settingsPath)
   return settingsPath
+}
+
+export function saveUserLanguage(
+  configDir: string,
+  language: LanguagePreference,
+  options: { legacyPrefsPath?: string } = {},
+): DshCliSettings {
+  const loaded = loadUserSettings(configDir, options)
+  const next: DshCliSettings = { ...loaded.settings, version: 1, language }
+  saveUserSettings(configDir, next)
+  return next
 }
 
 export function saveUserDefaults(

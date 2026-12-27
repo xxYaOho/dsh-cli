@@ -13,12 +13,21 @@ import os from 'node:os'
 import path from 'node:path'
 import { ProcessTerminal, type Terminal } from '@earendil-works/pi-tui'
 import {
+  formatAboutHelpText,
+  formatAuthHelpText,
   formatHelpText,
+  formatSettingHelpText,
   formatUpdateHelpText,
   parseCliArgs,
   readCliVersion,
   saveUserPrefs,
 } from './cli/args.js'
+import {
+  formatLanguageHelpText,
+  formatLanguageStatusText,
+  resolveCliLanguage,
+  type ResolvedCliLanguage,
+} from './cli/language.js'
 import { runUpdateCommand } from './cli/update.js'
 import {
   detectCompletionShell,
@@ -33,6 +42,7 @@ import {
   removeUserProvider,
   resetUserDefaultKey,
   resolveLegacyPrefsPath,
+  saveUserLanguage,
   saveUserSettings,
   upsertUserProvider,
 } from './cli/settings-store.js'
@@ -44,7 +54,6 @@ import {
   resolveFinalAuxiliaryRows,
 } from './cli/auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './cli/auxiliary-patch-file.js'
-import { detectTerminalLocale } from './protocol/locale.js'
 import {
   type AccountStateResult,
   type AuxiliaryRowConfig,
@@ -290,19 +299,33 @@ async function initializeSession(
   return session
 }
 
-function formatAuthFailureReason(state: AccountStateResult): string {
+function formatAuthFailureReason(state: AccountStateResult, locale: 'zh' | 'en'): string {
   const phase = state.attempt?.phase
+  if (locale === 'zh') {
+    switch (phase) {
+      case 'cancelled':
+        return '本次授权已取消，可重新执行 dsc login 重试。'
+      case 'expired':
+        return '授权链接已过期或登录超时，可重新执行 dsc login 重试。'
+      case 'failed':
+        return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dsc login 重试。`
+      default:
+        return state.status === 'signed-out'
+          ? '未获取到有效登录凭据，请重新执行 dsc login 重试。'
+          : `登录未处于成功状态（${phase ?? '无进行中授权'}）。`
+    }
+  }
   switch (phase) {
     case 'cancelled':
-      return '本次授权已取消，可重新执行 dsc login 重试。'
+      return 'Authorization was cancelled. Run "dsc login" to try again.'
     case 'expired':
-      return '授权链接已过期或登录超时，可重新执行 dsc login 重试。'
+      return 'The authorization link expired or sign-in timed out. Run "dsc login" to try again.'
     case 'failed':
-      return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dsc login 重试。`
+      return `Authorization failed (error code: ${state.attempt?.errorCode ?? 'unknown'}). Run "dsc login" to try again.`
     default:
       return state.status === 'signed-out'
-        ? '未获取到有效登录凭据，请重新执行 dsc login 重试。'
-        : `登录未处于成功状态（${phase ?? '无进行中授权'}）。`
+        ? 'No valid sign-in credentials were found. Run "dsc login" to try again.'
+        : `Sign-in did not complete (${phase ?? 'no active authorization'}).`
   }
 }
 
@@ -315,6 +338,7 @@ async function runAuthMode(
   locale: 'zh' | 'en',
 ): Promise<RunCliResult> {
   const command = config.authCommand ?? 'login'
+  const zh = locale === 'zh'
   const needsWebServer = command === 'login'
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
   const supervisor = new DshSupervisor({
@@ -374,7 +398,11 @@ async function runAuthMode(
     const engine = backend.engine
     if (command === 'logout') {
       await engine.accountSignOut({ locale })
-      writeOut('已退出 DeepSeek 账号登录：本机账号凭据已清除，并已尽力通知平台撤销。\n')
+      writeOut(
+        zh
+          ? '已退出 DeepSeek 账号登录：本机账号凭据已清除，并已尽力通知平台撤销。\n'
+          : 'Signed out of DeepSeek: local credentials were removed and the platform revocation request was sent.\n',
+      )
       return await finishEarly(0, true)
     }
 
@@ -382,12 +410,14 @@ async function runAuthMode(
     if (initialState.status === 'credential-stored') {
       const contact = initialState.profile?.contact || initialState.profile?.name || ''
       writeOut(
-        `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dsc logout 可退出登录。\n`,
+        zh
+          ? `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dsc logout 可退出登录。\n`
+          : `Already signed in to DeepSeek${contact ? ` (${contact})` : ''}. Run "dsc logout" to sign out.\n`,
       )
       return await finishEarly(0, true)
     }
 
-    writeOut('正在发起 DeepSeek 账号登录授权…\n')
+    writeOut(zh ? '正在发起 DeepSeek 账号登录授权…\n' : 'Starting DeepSeek sign-in authorization...\n')
     let lastLine = ''
     const flow = startAccountSignInFlow(engine, {
       ...(options.openUrl ? { openUrl: options.openUrl } : {}),
@@ -398,9 +428,17 @@ async function runAuthMode(
         const line = `${attempt.phase}:${attempt.authorizeUrl ?? ''}:${attempt.errorCode ?? ''}`
         if (line === lastLine) return
         lastLine = line
-        writeOut(`登录进度：${formatAccountPhaseLabel(attempt.phase)} (${attempt.phase})\n`)
+        writeOut(
+          zh
+            ? `登录进度：${formatAccountPhaseLabel(attempt.phase, locale)} (${attempt.phase})\n`
+            : `Sign-in progress: ${formatAccountPhaseLabel(attempt.phase, locale)} (${attempt.phase})\n`,
+        )
         if (attempt.authorizeUrl) {
-          writeOut(`授权链接：${attempt.authorizeUrl}\n若浏览器未自动打开，请复制上方链接在浏览器中完成授权。\n`)
+          writeOut(
+            zh
+              ? `授权链接：${attempt.authorizeUrl}\n若浏览器未自动打开，请复制上方链接在浏览器中完成授权。\n`
+              : `Authorization link: ${attempt.authorizeUrl}\nIf the browser did not open, copy the link above and complete sign-in in your browser.\n`,
+          )
         }
       },
     })
@@ -410,17 +448,25 @@ async function runAuthMode(
     flow.dispose()
 
     if (finalState.status === 'credential-stored' || finalState.attempt?.phase === 'succeeded') {
-      writeOut('DeepSeek 账号登录成功，凭据已写入本机凭据库。\n')
+      writeOut(
+        zh
+          ? 'DeepSeek 账号登录成功，凭据已写入本机凭据库。\n'
+          : 'Signed in to DeepSeek; credentials were saved to the local credential store.\n',
+      )
       return await finishEarly(0, true)
     }
 
-    writeErr(`登录未完成：${formatAuthFailureReason(finalState)}\n`)
+    writeErr(
+      zh
+        ? `登录未完成：${formatAuthFailureReason(finalState, locale)}\n`
+        : `Sign-in did not complete: ${formatAuthFailureReason(finalState, locale)}\n`,
+    )
     return await finishEarly(1, true)
   } catch (err) {
     activeFlow?.dispose()
     activeFlow = null
     const msg = err instanceof Error ? err.message : String(err)
-    writeErr(`dsc ${command} 失败：${msg}\n`)
+    writeErr(zh ? `dsc ${command} 失败：${msg}\n` : `dsc ${command} failed: ${msg}\n`)
     return await finishEarly(1, true)
   }
 }
@@ -788,20 +834,61 @@ export async function runCli(
     homedir: options.homedir,
   })
   const parseEnv = options.env ?? process.env
-  const locale = detectTerminalLocale(parseEnv)
+  if (config.showVersion) {
+    writeOut(`${readCliVersion()}\n`)
+    return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
+  }
+
+  const home = options.homedir ?? os.homedir()
+  const languageLegacyPrefsPath = parseEnv.DSH_CLI_CONFIG_DIR?.trim()
+    ? undefined
+    : config.legacyPrefsPath ?? resolveLegacyPrefsPath(home)
+  const resolveLanguage = (cliLanguage = config.language): ResolvedCliLanguage =>
+    resolveCliLanguage({
+      env: parseEnv,
+      configDir: config.configDir,
+      dshHome: config.dshHome,
+      ...(languageLegacyPrefsPath ? { legacyPrefsPath: languageLegacyPrefsPath } : {}),
+      ...(cliLanguage ? { cliLanguage } : {}),
+    })
+  let language = resolveLanguage()
+  const locale = language.locale
 
   if (config.showHelp) {
-    const helpText = config.completionCommand
-      ? formatCompletionHelpText(readCliVersion(), locale)
-      : config.updateCommand
-        ? formatUpdateHelpText(locale)
-        : formatHelpText(locale)
+    let helpText: string
+    if (config.completionCommand) {
+      helpText = formatCompletionHelpText(readCliVersion(), locale)
+    } else if (config.updateCommand) {
+      helpText = formatUpdateHelpText(locale)
+    } else if (config.languageCommand) {
+      helpText = formatLanguageHelpText(locale)
+    } else if (config.authCommand) {
+      helpText = formatAuthHelpText(config.authCommand, locale)
+    } else if (config.settingCommand) {
+      helpText = formatSettingHelpText(locale)
+    } else if (config.aboutCommand) {
+      helpText = formatAboutHelpText(locale)
+    } else {
+      helpText = formatHelpText(locale)
+    }
     writeOut(`${helpText}\n`)
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
-  if (config.showVersion) {
-    writeOut(`${readCliVersion()}\n`)
+  if (config.languageCommand) {
+    if (config.languageCommand.preference !== undefined) {
+      saveUserLanguage(
+        config.configDir,
+        config.languageCommand.preference,
+        languageLegacyPrefsPath ? { legacyPrefsPath: languageLegacyPrefsPath } : {},
+      )
+      language = resolveLanguage()
+    }
+    writeOut(
+      formatLanguageStatusText(language, {
+        savedNow: config.languageCommand.preference !== undefined,
+      }),
+    )
     return { exitCode: 0, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
   }
 
@@ -979,12 +1066,20 @@ export async function runCli(
         (options.terminal !== undefined || Boolean(process.stdin.isTTY && process.stdout.isTTY))
       if (!isTty) {
         writeOut(
-          [
-            '当前尚未配置可用的模型服务，请先完成初始化：',
-            '  1. 登录 DeepSeek 账号：dsc login',
-            '  2. 或添加自定义模型服务商：dsc setting provider',
-            '',
-          ].join('\n'),
+          (locale === 'zh'
+            ? [
+                '当前尚未配置可用的模型服务，请先完成初始化：',
+                '  1. 登录 DeepSeek 账号：dsc login',
+                '  2. 或添加自定义模型服务商：dsc setting provider',
+                '',
+              ]
+            : [
+                'No usable model provider is configured yet. Get started:',
+                '  1. Sign in to DeepSeek: dsc login',
+                '  2. Or add a custom provider: dsc setting provider',
+                '',
+              ]
+          ).join('\n'),
         )
         removeSignalHandlers()
         await activeBackend.shutdown()

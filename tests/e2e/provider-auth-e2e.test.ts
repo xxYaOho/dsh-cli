@@ -301,6 +301,9 @@ function makeIsolatedEnv(platformOrigin: string, label: string): IsolatedEnv {
   env.DSH_AGENTS_HOME = path.join(root, 'agents-home')
   env.DSH_CLI_CONFIG_DIR = configDir
   env.DSH_CLI_DSH_BIN = DSH_BIN
+  delete env.LC_ALL
+  delete env.LC_MESSAGES
+  env.LANG = 'zh_CN.UTF-8'
   env.NO_PROXY = '127.0.0.1,localhost'
   env.no_proxy = '127.0.0.1,localhost'
   return { root, dshHome, configDir, workDir, env }

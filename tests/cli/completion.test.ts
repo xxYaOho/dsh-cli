@@ -46,6 +46,7 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
       'login',
       'logout',
       'setting',
+      'language',
       'update',
       'completion',
       'provider',
@@ -65,11 +66,17 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
   const zsh = generateCompletionScript('zsh')
   assert.ok(zsh.includes("'--input[Input modalities for custom route models"))
   assert.ok(zsh.includes("'--default-input[Default input modalities for custom route"))
+  assert.ok(zsh.includes("'--language[Temporary language override]:mode:(auto chinese english)'"))
+  assert.ok(zsh.includes("'language:Show or save the interface language'"))
   const bash = generateCompletionScript('bash')
   assert.ok(bash.includes('--input --default-input'))
+  assert.ok(bash.includes('--language'))
+  assert.ok(bash.includes('language_modes="auto chinese english"'))
   const fish = generateCompletionScript('fish')
   assert.ok(fish.includes('-l input -r -d "Input modalities for custom route models"'))
   assert.ok(fish.includes('-l default-input -r -d "Default input modalities for custom route"'))
+  assert.ok(fish.includes('-a "language" -d "Show or save the interface language"'))
+  assert.ok(fish.includes('-l language -r -a "auto chinese english"'))
 
   const zshCheck = spawnSync('zsh', ['-n'], {
     input: generateCompletionScript('zsh'),

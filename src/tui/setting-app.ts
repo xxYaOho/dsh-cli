@@ -159,7 +159,32 @@ export function formatAccountStatusLabel(state: AccountStateResult | null | unde
   return detail ? `已登录（${detail}）` : '已登录'
 }
 
-export function formatAccountPhaseLabel(phase: AccountAttemptSnapshot['phase'] | undefined): string {
+export function formatAccountPhaseLabel(
+  phase: AccountAttemptSnapshot['phase'] | undefined,
+  locale: 'zh' | 'en' = 'zh',
+): string {
+  if (locale === 'en') {
+    switch (phase) {
+      case 'initializing':
+        return 'Initializing authorization'
+      case 'waiting-browser':
+        return 'Waiting for browser authorization'
+      case 'exchanging':
+        return 'Exchanging tokens'
+      case 'committing':
+        return 'Saving credentials'
+      case 'succeeded':
+        return 'Signed in'
+      case 'cancelled':
+        return 'Cancelled'
+      case 'expired':
+        return 'Authorization expired'
+      case 'failed':
+        return 'Sign-in failed'
+      default:
+        return 'Preparing'
+    }
+  }
   switch (phase) {
     case 'initializing':
       return '初始化授权流程'

@@ -9,6 +9,7 @@ import {
   removeUserProvider,
   resetUserDefaultKey,
   saveUserDefaults,
+  saveUserLanguage,
   saveUserSettings,
   upsertUserProvider,
 } from '../../dist/cli/settings-store.js'
@@ -27,6 +28,7 @@ test('settings round-trip preserves unknown provider, model, defaults and top-le
     const settingsPath = path.join(dir, 'settings.json')
     const original = {
       version: 1,
+      language: 'auto',
       futureTopLevel: { enabled: true, list: [1, 2] },
       defaults: { provider: 'gw', model: 'm1', futureDefault: 'keep-me' },
       providers: {
@@ -47,12 +49,14 @@ test('settings round-trip preserves unknown provider, model, defaults and top-le
     fs.writeFileSync(settingsPath, JSON.stringify(original, null, 2), { mode: 0o600 })
 
     const loaded = loadUserSettings(dir)
+    assert.equal(loaded.settings.language, 'auto')
     assert.deepEqual((loaded.settings as Record<string, unknown>).futureTopLevel, { enabled: true, list: [1, 2] })
     assert.deepEqual(JSON.parse(JSON.stringify(loaded.settings.providers?.gw)).headers, { 'X-Org': 'team-a' })
     assert.equal((loaded.settings.defaults as Record<string, unknown>)?.futureDefault, 'keep-me')
 
     assert.equal(saveUserDefaults(dir, { model: 'm1-new' }, { ephemeral: false }), true)
     const afterDefaults = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.equal(afterDefaults.language, 'auto')
     assert.deepEqual(afterDefaults.futureTopLevel, { enabled: true, list: [1, 2] })
     assert.deepEqual(afterDefaults.defaults, {
       provider: 'gw',
@@ -75,6 +79,36 @@ test('settings round-trip preserves unknown provider, model, defaults and top-le
     saveUserSettings(dir, loadUserSettings(dir).settings)
     const afterSave = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
     assert.deepEqual(afterSave.providers.gw.modelOverrides, { m1: { reasoning: false } })
+    assert.equal(afterSave.language, 'auto')
+  })
+})
+
+test('settings store validates and persists language without dropping unrelated fields', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ version: 1, language: 'Chinese', futureTopLevel: { keep: true } }),
+      'utf8',
+    )
+    const loaded = loadUserSettings(dir)
+    assert.equal(loaded.settings.language, 'zh')
+
+    saveUserLanguage(dir, 'en')
+    const afterEnglish = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.equal(afterEnglish.language, 'en')
+    assert.deepEqual(afterEnglish.futureTopLevel, { keep: true })
+
+    saveUserLanguage(dir, 'auto')
+    const afterAuto = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.equal(afterAuto.language, 'auto')
+    assert.deepEqual(afterAuto.futureTopLevel, { keep: true })
+
+    fs.writeFileSync(settingsPath, JSON.stringify({ version: 1, language: 'fr' }), 'utf8')
+    assert.throws(
+      () => loadUserSettings(dir),
+      (err: unknown) => err instanceof SettingsStoreError && err.code === 'INVALID_CONFIG' && /language/.test(err.message),
+    )
   })
 })
 

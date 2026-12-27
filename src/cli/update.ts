@@ -167,7 +167,11 @@ export async function runUpdateCommand(
       env,
     })
     if (result.error) {
-      writeErr(`dsc update failed to launch bash: ${result.error.message}\n`)
+      writeErr(
+        locale === 'zh'
+          ? `dsc update 启动 bash 失败：${result.error.message}\n`
+          : `dsc update failed to launch bash: ${result.error.message}\n`,
+      )
       return 1
     }
     return result.status ?? 1

@@ -13,6 +13,7 @@ dsc [options]                   # 启动交互会话
 dsc login                       # DeepSeek 账号 OAuth 浏览器登录
 dsc logout                      # 清除本机 DeepSeek 账号凭据并撤销登录态
 dsc setting [section] [options] # 打开独立 Inline TUI 设置面板（provider|default|mcp|path）
+dsc language [mode]             # 查看或保存界面语言（auto|chinese|english）
 dsc update [options]            # 拉取最新 install.sh 并更新 dsh-cli
 dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 ```
@@ -28,6 +29,7 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `dsc setting default` | `defaults` | 配置默认模型、推理强度、权限预设与 Agent 模式 |
 | `dsc setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
 | `dsc setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
+| `dsc language [mode]` | — | 无参数查看当前语言与来源；传 `auto`、`chinese` 或 `english` 将选择写入 `$DSH_HOME/config/dsh-cli/settings.json` 的 `language` 字段，重启后保持 |
 | `dsc update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--upgrade-dsh`、`--skip-dsh`、`--yes`） |
 | `dsc completion` | — | 生成 `zsh` / `bash` / `fish` 的 Shell Tab 菜单补全脚本（省略参数时按 `$SHELL` 自动推断） |
 
@@ -57,8 +59,9 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `-r, --resume <sessionId>` | 按会话 ID 恢复指定历史会话 | 必须提供非 `-` 开头的 `<sessionId>` |
 | `--worktree [name]` | 启动时进入或新建 Git worktree | 省略 `name` 时自动创建；指定名称且已存在（匹配名称或分支）则直接进入 |
 | `--cwd <dir>` | 指定会话工作目录与项目级 MCP 发现目录 | 默认当前工作目录 `.` |
+| `--language <mode>` | 临时覆盖本次运行的界面语言 | `auto` / `chinese` / `english`（兼容 `zh` / `en`）；不写入 `settings.json` |
 | `--dsh-bin <path>` | 指定 `dsh` 可执行文件路径 | 默认 `dsh` |
-| `--dsh-home <path>` | 指定本次运行的 DSH 数据根目录（仅主对话；`about`/`setting`/`login` 不支持） | 优先于 `DSH_HOME`，缺省 `~/.dsh`；不触发凭据隔离 |
+| `--dsh-home <path>` | 指定本次运行的 DSH 数据根目录（仅主对话；`about`/`setting`/`language`/`login`/`logout` 不支持） | 优先于 `DSH_HOME`，缺省 `~/.dsh`；不触发凭据隔离 |
 | `--startup-timeout-ms <n>` | 启动总超时时间（正整数，毫秒） | 默认 `25000` |
 | `-v, --version` | 输出版本号并退出 | 读取 `package.json` |
 | `-h, --help` | 输出帮助信息并退出 | — |
@@ -89,6 +92,7 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_PERMISSION` | `--permission` | 初始权限预设 |
 | `DSH_CLI_ENV_CREDENTIALS` | `--env-credentials` | 布尔值：`1`、`true`、`yes`、`on`（不区分大小写）视为开启 |
 | `DSH_CLI_DSH_BIN` | `--dsh-bin` | `dsh` 可执行文件路径 |
+| `DSH_CLI_LANGUAGE` | `--language` | 临时覆盖界面语言：`auto` / `chinese` / `english`（兼容 `zh` / `en`）；不写入 `settings.json` |
 | `DSH_CLI_STARTUP_TIMEOUT_MS` | `--startup-timeout-ms` | 启动总超时（正整数，毫秒） |
 | `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `$DSH_HOME/config/dsh-cli`） |
 | `DSH_CLI_AUXILIARY_MODEL` | 共享辅助模型覆盖（无 CLI 选项） | 取值为模型写法或 `primary`/`auto`；优先于 `auxiliary.model` 设置，低于任务级覆盖 |
@@ -189,6 +193,7 @@ CLI 参数
 ```json
 {
   "version": 1,
+  "language": "auto",
   "defaults": {
     "provider": "deepseek-account",
     "model": "deepseek-chat",
@@ -216,6 +221,13 @@ CLI 参数
   }
 }
 ```
+
+### 界面语言与持久化
+
+- 语言选项为 `Auto`、`Chinese`、`English`（`settings.json` 顶层 `language` 规范值为 `auto` / `zh` / `en`，配置文件与命令行也接受 `chinese` / `english` 与 `zh` / `en` 别名）。
+- 生效优先级：`--language` > `DSH_CLI_LANGUAGE` > `settings.json` 的 `language` > `Auto`。`--language` 与 `DSH_CLI_LANGUAGE` 仅覆盖当前进程，不回写 `settings.json`；持久化请用 `dsc language <auto|chinese|english>`。
+- `Auto` 先读取 DSH 应用语言偏好 `locale.preference`（`$DSH_HOME/cordis.patch.yml`，其次 `profiles/desktop`、`profiles/web` 的 `cordis.patch.yml`，最后旧版 `settings.yaml`）；未设置或为 `null` 时回退终端 locale（`LC_ALL` > `LC_MESSAGES` > `LANG`），仅 `zh*` 解析为中文，其余与未设置均回退英文。
+- CLI 帮助、状态/错误提示、`dsc language` 命令输出与 TUI 语言相关浮层均使用解析后的语言；DSH 偏好为非中英文语言时回退英文。
 
 ### DeepSeek 账号认证、首次引导与默认 Provider 裁决
 
