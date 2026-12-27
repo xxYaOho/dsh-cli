@@ -240,6 +240,109 @@ test('validates custom route, --reasoning-efforts, --no-reasoning, --env-credent
   }
 })
 
+test('custom route and persisted provider input capability flags parse, validate, and override', () => {
+  const tmp = makeTempDir('dsh-args-input-modalities-')
+  try {
+    const routeArgs = [
+      '--provider', 'gateway',
+      '-m', 'vision-model',
+      '--api-key-env', 'GATEWAY_KEY',
+      '--base-url', 'http://127.0.0.1:9999/v1',
+    ]
+    const unconfigured = parseCliArgs(routeArgs, { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.equal(unconfigured.customRoute?.input, undefined)
+    assert.equal(unconfigured.customRoute?.defaultInput, undefined)
+
+    const flagged = parseCliArgs(
+      [...routeArgs, '--input', 'image,text,image', '--default-input', 'text,text'],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp },
+    )
+    assert.deepEqual(flagged.customRoute?.input, ['image', 'text'])
+    assert.deepEqual(flagged.customRoute?.defaultInput, ['text'])
+
+    const fromEnv = parseCliArgs(routeArgs, {
+      cwd: tmp,
+      env: {
+        DSH_CLI_CONFIG_DIR: tmp,
+        DSH_CLI_INPUT: 'text,image',
+        DSH_CLI_DEFAULT_INPUT: 'image',
+      },
+      homedir: tmp,
+    })
+    assert.deepEqual(fromEnv.customRoute?.input, ['text', 'image'])
+    assert.deepEqual(fromEnv.customRoute?.defaultInput, ['image'])
+    assert.equal(fromEnv.ephemeral, true)
+
+    for (const bad of ['audio', 'text,audio', '', ',']) {
+      assert.throws(
+        () => parseCliArgs([...routeArgs, '--input', bad], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp }),
+        (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+        `expected invalid --input "${bad}" to be rejected`,
+      )
+    }
+    assert.throws(
+      () => parseCliArgs(['--provider', 'gateway', '-m', 'm', '--default-input', 'text'], {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: tmp },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+    )
+
+    const configDir = path.join(tmp, 'cfg')
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(configDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        providers: {
+          gateway: {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:9999/v1',
+            apiKeyEnv: 'GATEWAY_KEY',
+            models: ['m-one', { id: 'm-two', name: 'M Two', input: ['text'] }],
+          },
+          catalogish: { apiKeyEnv: 'GATEWAY_KEY' },
+        },
+      }),
+    )
+    const persistedPlain = parseCliArgs(['--provider', 'gateway', '-m', 'm-two'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    assert.deepEqual(persistedPlain.providers.gateway?.models, ['m-one', { id: 'm-two', name: 'M Two', input: ['text'] }])
+    const persistedOverride = parseCliArgs(
+      ['--provider', 'gateway', '-m', 'm-one', '--input', 'text,image', '--default-input', 'text'],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: configDir }, homedir: tmp },
+    )
+    assert.equal(persistedOverride.customRoute, undefined)
+    assert.deepEqual(persistedOverride.providers.gateway?.defaultInput, ['text'])
+    assert.deepEqual(persistedOverride.providers.gateway?.models, [
+      { id: 'm-one', input: ['text', 'image'] },
+      { id: 'm-two', name: 'M Two', input: ['text', 'image'] },
+    ])
+    assert.equal(persistedOverride.providers.catalogish?.defaultInput, undefined)
+
+    assert.throws(
+      () => parseCliArgs(['--provider', 'catalogish', '-m', 'm', '--input', 'text,image'], {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: configDir },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+    )
+    const persistedDefaultOnly = parseCliArgs(['--provider', 'catalogish', '-m', 'm', '--default-input', 'text,image'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    assert.deepEqual(persistedDefaultOnly.providers.catalogish?.defaultInput, ['text', 'image'])
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('follows DSH > .agents > self precedence for user settings, legacy prefs fallback, project configs, and dsc setting subcommands', () => {
   const tmp = makeTempDir('dsh-args-hierarchy-')
   const fakeHome = path.join(tmp, 'home')

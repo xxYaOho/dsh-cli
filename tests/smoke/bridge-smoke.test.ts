@@ -44,6 +44,7 @@ const MARKERS = [
   'DIFF_TEST',
   'WAIT_COMPLETE',
   'CANCEL_STREAM',
+  'IMAGE_ATTACH',
 ] as const
 
 interface RequestRecord {
@@ -55,6 +56,7 @@ interface RequestRecord {
   readonly skillMarkers: readonly string[]
   readonly toolNames: readonly string[]
   readonly currentToolTexts: readonly string[]
+  readonly userImageParts: number
   readonly isTitleRequest: boolean
   readonly allText: string
 }
@@ -123,6 +125,24 @@ function messageText(value: unknown): string {
     const recordBlock = block as { type?: unknown; text?: unknown }
     return recordBlock.type === 'text' && typeof recordBlock.text === 'string' ? recordBlock.text : ''
   }).join('\n')
+}
+
+function messageImageParts(value: unknown): number {
+  if (!Array.isArray(value)) return 0
+  let count = 0
+  for (const block of value) {
+    if (typeof block !== 'object' || block === null) continue
+    const recordBlock = block as { type?: unknown; image_url?: unknown }
+    if (
+      recordBlock.type === 'image_url' ||
+      recordBlock.type === 'image' ||
+      recordBlock.type === 'input_image' ||
+      recordBlock.image_url !== undefined
+    ) {
+      count += 1
+    }
+  }
+  return count
 }
 
 function sseChunk(
@@ -239,6 +259,9 @@ async function startMockServer(workDir: string, context: {
       const isB = body.model === 'model-b'
       const actualSecret = isB ? context.actualSecrets.b : context.actualSecrets.a
       const shadowSecret = isB ? context.shadowSecrets.b : context.shadowSecrets.a
+      const userImageParts = messages
+        .filter((message) => message.role === 'user')
+        .reduce((count, message) => count + messageImageParts(message.content), 0)
       const record: RequestRecord = {
         ...(marker === undefined ? {} : { marker }),
         model: body.model,
@@ -251,6 +274,7 @@ async function startMockServer(workDir: string, context: {
         ],
         toolNames: (body as { tools?: Array<{ function?: { name?: string }; name?: string }> }).tools?.map((tool) => tool.function?.name ?? tool.name ?? '') ?? [],
         currentToolTexts,
+        userImageParts,
         isTitleRequest: allText.includes('Generate the session title from this JSON array of human messages:'),
         allText,
       }
@@ -453,6 +477,9 @@ function buildPatch(options: {
     '            name: Model Main',
     '            contextWindow: 131072',
     '            maxTokens: 1024',
+    '            input:',
+    '              - text',
+    '              - image',
     '            reasoningEfforts:',
     '              low: low',
     '              high: high',
@@ -822,7 +849,7 @@ async function initRuntime(fixture: BridgeFixture, timeoutMs = 4000): Promise<{ 
   return { result, elapsedMs: Date.now() - started }
 }
 
-test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async (t) => {
+test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t) => {
   const fixture = await launchFixture({ failOnceNormalMcp: true, slowMcpDelayMs: 650 })
   const initialConfigFiles = snapshotConfigFiles(fixture.home, 'smoke-base')
   let currentSessionId = ''
@@ -1134,6 +1161,81 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all 12 verification groups`, async 
       assert.equal(typeof editStep.tool.argumentsJson, 'string')
       const parsedArguments = JSON.parse(editStep.tool.argumentsJson ?? '{}') as { file_path?: string }
       assert.ok(parsedArguments.file_path?.endsWith('diff-target.txt'), 'tool argumentsJson preserves invocation details')
+    })
+
+    await t.test('10b image attachments reach the model with placeholder mapping and resume history', async () => {
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        'base64',
+      )
+      const imagePath = path.join(fixture.workDir, 'smoke-shot.png')
+      fs.writeFileSync(imagePath, png)
+      const marker = 'IMAGE_ATTACH'
+      const text = [
+        `截图在 [image-1] ${marker}`,
+        '',
+        '[image-map]',
+        `[image-1] attached: ${imagePath}`,
+        '[/image-map]',
+      ].join('\n')
+      const from = fixture.events.length
+      await fixture.engine.sendTurn({
+        sessionId: currentSessionId,
+        text,
+        files: [],
+        images: [{ index: 1, path: imagePath }],
+        mode: 'followup',
+      })
+      const finished = await waitForEvent(fixture.events, (event) => event.kind === 'turn.finished', from)
+      assert.equal(finished.kind, 'turn.finished')
+      assert.equal(finished.reason, 'completed')
+      const request = requestFor(fixture, marker)
+      assert.ok(request.userImageParts >= 1, `expected native image part in model request: ${JSON.stringify(request)}`)
+      assert.ok(request.allText.includes(`截图在 [image-1] ${marker}`))
+      assert.ok(request.allText.includes(`[image-1] attached: ${imagePath}`))
+
+      const resumed = await fixture.engine.resumeSession({ sessionId: currentSessionId, maxRecentTurns: 20 })
+      const turn = resumed.history.turns.find((entry) => entry.userText.includes(marker))
+      assert.ok(turn, 'resumed history contains the image turn')
+      assert.equal(turn.userText, `截图在 [image-1] ${marker}`)
+      assert.deepEqual(turn.images, [{ index: 1, path: imagePath }])
+      assert.ok(
+        resumed.history.images?.some((image) => image.index === 1 && image.path === imagePath),
+        'resumed history returns the session-wide image catalog',
+      )
+    })
+
+    await t.test('10c text-only model rejects new images at bridge before any model request', async () => {
+      const png = Buffer.from(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+        'base64',
+      )
+      const imagePath = path.join(fixture.workDir, 'smoke-text-only.png')
+      fs.writeFileSync(imagePath, png)
+      const created = await fixture.engine.createSession({
+        cwd: fixture.workDir,
+        initialSelection: { provider: 'smoke-a', model: 'model-low', effort: 'low' },
+      })
+      try {
+        const requestsBefore = fixture.requests.length
+        await assert.rejects(
+          fixture.engine.sendTurn({
+            sessionId: created.sessionId,
+            text: 'text-only model image turn',
+            files: [],
+            images: [{ index: 1, path: imagePath }],
+            mode: 'followup',
+          }),
+          (error: unknown) => {
+            assert.equal((error as { code?: string }).code, 'MODEL_DOES_NOT_SUPPORT_IMAGES')
+            return true
+          },
+        )
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        assert.equal(fixture.requests.length, requestsBefore, 'rejected image turn must not reach the model')
+      } finally {
+        await fixture.engine.resumeSession({ sessionId: currentSessionId })
+      }
     })
 
     await t.test('11 permission, plan, compaction, worktree, and context are live', async () => {

@@ -19,6 +19,7 @@ import {
   type AuxiliarySettings,
   type CustomRouteConfig,
   type LaunchConfig,
+  type ModelInputModality,
   type ModelSelectionOverride,
   type PiAiThinkingLevel,
   type SettingSection,
@@ -103,6 +104,8 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
       '  --base-url <url>                自定义 pi-ai 路由的基础 URL',
       '  --api <protocol>                自定义路由 API 协议（默认: openai-completions）',
       '  --models <csv>                  自定义路由额外可选模型 ID（逗号分隔）',
+      '  --input <csv>                   自定义路由模型的输入能力（text,image；覆盖目录声明）',
+      '  --default-input <csv>           自定义路由默认输入能力（模型无 input 且未命中目录时生效）',
       '  --reasoning-efforts <csv>       允许的 pi-ai 推理档位（off,minimal,low,medium,high,xhigh,max）',
       '  --no-reasoning                  禁用自定义路由的推理能力',
       '  --context-window <n>            自定义路由上下文窗口大小',
@@ -147,6 +150,8 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  --base-url <url>                Base URL for custom pi-ai route',
     '  --api <protocol>                API protocol (default: openai-completions)',
     '  --models <csv>                  Extra model ids for custom pi-ai route',
+    '  --input <csv>                   Input modalities for custom route models (text,image; overrides catalog)',
+    '  --default-input <csv>           Default input modalities for custom route when neither input nor catalog applies',
     '  --reasoning-efforts <csv>       Allowed pi-ai thinking levels (off,minimal,low,medium,high,xhigh,max)',
     '  --no-reasoning                  Disable reasoning for custom pi-ai route',
     '  --context-window <n>            Context window size for custom pi-ai route',
@@ -244,6 +249,27 @@ function parseThinkingLevelsCsv(raw: string, sourceLabel: string): PiAiThinkingL
   return unique
 }
 
+function parseInputModalitiesCsv(raw: string, sourceLabel: string): ModelInputModality[] {
+  const items = raw
+    .split(',')
+    .map((s) => s.trim())
+    .filter((s) => s.length > 0)
+  if (items.length === 0) {
+    throw new CliArgError('INVALID_ARG', `${sourceLabel} must list at least one input modality (text,image)`)
+  }
+  const unique: ModelInputModality[] = []
+  for (const item of items) {
+    if (item !== 'text' && item !== 'image') {
+      throw new CliArgError(
+        'INVALID_ARG',
+        `Invalid input modality \"${item}\" in ${sourceLabel}; allowed: text, image`,
+      )
+    }
+    if (!unique.includes(item)) unique.push(item)
+  }
+  return unique
+}
+
 function wrapSettingsError<T>(fn: () => T): T {
   try {
     return fn()
@@ -289,6 +315,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let cliBaseUrl: string | undefined
   let cliApi: string | undefined
   let cliModelsCsv: string | undefined
+  let cliInputCsv: string | undefined
+  let cliDefaultInputCsv: string | undefined
   let cliReasoningEffortsCsv: string | undefined
   let cliNoReasoning = false
   let cliContextWindow: number | undefined
@@ -507,6 +535,12 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     } else if (arg === '--models') {
       cliModelsCsv = takeValue(i, arg)
       i += 1
+    } else if (arg === '--input') {
+      cliInputCsv = takeValue(i, arg)
+      i += 1
+    } else if (arg === '--default-input') {
+      cliDefaultInputCsv = takeValue(i, arg)
+      i += 1
     } else if (arg === '--reasoning-efforts') {
       cliReasoningEffortsCsv = takeValue(i, arg)
       i += 1
@@ -619,6 +653,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   const envBaseUrl = env.DSH_CLI_BASE_URL?.trim() || undefined
   const envApi = env.DSH_CLI_API?.trim() || undefined
   const envModelsCsv = env.DSH_CLI_MODELS?.trim() || undefined
+  const envInputCsv = env.DSH_CLI_INPUT?.trim() || undefined
+  const envDefaultInputCsv = env.DSH_CLI_DEFAULT_INPUT?.trim() || undefined
   const envReasoningEffortsCsv = env.DSH_CLI_REASONING_EFFORTS?.trim() || undefined
   const envPermission = env.DSH_CLI_PERMISSION?.trim() || undefined
   const envForceCredentials = parseBoolEnv(env.DSH_CLI_ENV_CREDENTIALS)
@@ -654,6 +690,14 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   const baseURL = cliBaseUrl ?? envBaseUrl
   const api = cliApi ?? envApi ?? 'openai-completions'
   const modelsCsv = cliModelsCsv ?? envModelsCsv
+  const inputCsv = cliInputCsv ?? envInputCsv
+  const defaultInputCsv = cliDefaultInputCsv ?? envDefaultInputCsv
+  const parsedInput = inputCsv === undefined
+    ? undefined
+    : parseInputModalitiesCsv(inputCsv, cliInputCsv !== undefined ? '--input' : 'DSH_CLI_INPUT')
+  const parsedDefaultInput = defaultInputCsv === undefined
+    ? undefined
+    : parseInputModalitiesCsv(defaultInputCsv, cliDefaultInputCsv !== undefined ? '--default-input' : 'DSH_CLI_DEFAULT_INPUT')
   const reasoningEffortsCsv = cliReasoningEffortsCsv ?? envReasoningEffortsCsv
 
   if (cliNoReasoning && reasoningEffortsCsv !== undefined) {
@@ -736,10 +780,36 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       api,
       baseURL,
       models: modelList,
+      ...(parsedInput !== undefined ? { input: parsedInput } : {}),
+      ...(parsedDefaultInput !== undefined ? { defaultInput: parsedDefaultInput } : {}),
       contextWindow: cliContextWindow,
       maxTokens: cliMaxTokens,
       reasoningEfforts,
     }
+  } else if (parsedInput !== undefined || parsedDefaultInput !== undefined) {
+    // CLI/env input overrides may target a persisted dsh-cli provider without
+    // turning it into an ephemeral custom route; require that provider to exist.
+    if (provider === undefined || providers[provider] === undefined) {
+      throw new CliArgError(
+        'INVALID_ARG',
+        'Options --input/--default-input require a custom route (--api-key-env and --base-url) or a provider configured in dsh-cli settings.json',
+      )
+    }
+    const currentProvider = providers[provider]
+    const nextProvider: SettingsProviderConfig = { ...currentProvider }
+    if (parsedDefaultInput !== undefined) nextProvider.defaultInput = parsedDefaultInput
+    if (parsedInput !== undefined) {
+      if (currentProvider.models === undefined || currentProvider.models.length === 0) {
+        throw new CliArgError(
+          'INVALID_ARG',
+          `Option --input requires provider \"${provider}\" to list models in settings.json; add models or use --default-input`,
+        )
+      }
+      nextProvider.models = currentProvider.models.map((entry) =>
+        typeof entry === 'string' ? { id: entry, input: parsedInput } : { ...entry, input: parsedInput },
+      )
+    }
+    providers[provider] = nextProvider
   }
 
   const hasCliOverride = Boolean(
@@ -751,6 +821,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       cliBaseUrl ||
       cliApi ||
       cliModelsCsv ||
+      cliInputCsv ||
+      cliDefaultInputCsv ||
       cliReasoningEffortsCsv ||
       cliNoReasoning ||
       cliContextWindow !== undefined ||
@@ -766,6 +838,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       envBaseUrl ||
       envApi ||
       envModelsCsv ||
+      envInputCsv ||
+      envDefaultInputCsv ||
       envReasoningEffortsCsv ||
       envForceCredentials,
   )

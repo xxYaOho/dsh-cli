@@ -7,7 +7,7 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from '@earendil-works/pi-tui'
-import type { FileDiff, HistoryToolEntry } from '../protocol/types.js'
+import type { FileDiff, HistoryToolEntry, ImageReference } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
 import { countDiffStats, computeLineChanges } from './diff-lines.js'
 import type { ProcessPhaseBlock } from './process-store.js'
@@ -153,17 +153,71 @@ class BlankSeparatorBlock extends ImmutableBlock {
   }
 }
 
+function styleUserMessageSegment(segment: string): string {
+  if (!segment.includes('[image-')) return semantic.bold(segment)
+  let out = ''
+  let last = 0
+  for (const match of segment.matchAll(/\[image-[1-9]\d*\]/g)) {
+    const at = match.index ?? 0
+    if (at > last) out += semantic.bold(segment.slice(last, at))
+    out += semantic.accentBold(match[0])
+    last = at + match[0].length
+  }
+  if (last < segment.length) out += semantic.bold(segment.slice(last))
+  return out
+}
+
 class UserMessageBlock implements Component {
-  private readonly lines: readonly string[]
+  private readonly textLines: readonly string[]
+  private readonly images: readonly ImageReference[]
+  private expanded: boolean
   private cachedWidth = -1
   private cached: readonly string[] = []
 
-  constructor(text: string) {
-    this.lines = text.split('\n').map((line) => line.replace(/\t/g, '   '))
+  constructor(text: string, images: readonly ImageReference[] = [], expanded = false) {
+    this.textLines = text.split('\n').map((line) => line.replace(/\t/g, '   '))
+    this.images = images.map((image) => ({ ...image }))
+    this.expanded = expanded
   }
 
   invalidate(): void {
     this.cachedWidth = -1
+  }
+
+  setImagesExpanded(expanded: boolean): void {
+    if (this.expanded === expanded) return
+    this.expanded = expanded
+    this.invalidate()
+  }
+
+  private appendImageFooter(out: string[], w: number): void {
+    if (this.images.length === 0) return
+    const pushWrapped = (
+      text: string,
+      firstPrefix: string,
+      style: (segment: string) => string,
+      continuationPrefix = firstPrefix,
+    ): void => {
+      const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
+      const wrapped = wrapTextWithAnsi(text, width)
+      const segments = wrapped.length > 0 ? wrapped : ['']
+      for (let index = 0; index < segments.length; index += 1) {
+        const prefix = index === 0 ? firstPrefix : continuationPrefix
+        out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
+      }
+    }
+    if (!this.expanded) {
+      const hint = `${this.images.length} 张图片路径已收起 · Ctrl+O 展开`
+      pushWrapped(hint, '  ', (segment) => semantic.muted(segment))
+      return
+    }
+    for (let index = 0; index < this.images.length; index += 1) {
+      const image = this.images[index]
+      if (image === undefined) continue
+      const prefix = index === 0 ? '  ↳ ' : '    '
+      pushWrapped(`[image-${image.index}] ${image.path}`, prefix, (segment) => semantic.muted(segment), '    ')
+    }
+    pushWrapped('Ctrl+O 收起图片路径', '    ', (segment) => semantic.processMuted(segment))
   }
 
   render(width: number): readonly string[] {
@@ -172,15 +226,16 @@ class UserMessageBlock implements Component {
     const contentWidth = Math.max(1, w - 2)
     const out: string[] = []
     let firstRow = true
-    for (const line of this.lines) {
+    for (const line of this.textLines) {
       const wrapped = wrapTextWithAnsi(line, contentWidth)
       const segments = wrapped.length > 0 ? wrapped : ['']
       for (const seg of segments) {
         const prefix = firstRow ? semantic.userPrefix('› ') : '  '
         firstRow = false
-        out.push(truncateToWidth(prefix + semantic.bold(seg), w, ''))
+        out.push(truncateToWidth(prefix + styleUserMessageSegment(seg), w, ''))
       }
     }
+    this.appendImageFooter(out, w)
     if (out.length === 0) out.push('')
     this.cachedWidth = w
     this.cached = out
@@ -273,6 +328,8 @@ export class TranscriptContainer extends Container {
   private logicalBlocks = 0
   private lastLogicalKind: 'content' | 'process' | null = null
   private readonly logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
+  private imagePathsExpanded = false
+  private readonly userImageBlocks = new Set<UserMessageBlock>()
 
   get blockCount(): number {
     return this.logicalBlocks
@@ -302,6 +359,14 @@ export class TranscriptContainer extends Container {
     this.logicalEntries.length = 0
     this.logicalBlocks = 0
     this.lastLogicalKind = null
+    this.userImageBlocks.clear()
+  }
+
+  setImagePathsExpanded(expanded: boolean): void {
+    if (this.imagePathsExpanded === expanded) return
+    this.imagePathsExpanded = expanded
+    for (const block of this.userImageBlocks) block.setImagesExpanded(expanded)
+    this.invalidate()
   }
 
   removeAssistantMarkdown(block: Component): boolean {
@@ -326,8 +391,9 @@ export class TranscriptContainer extends Container {
     this.appendLogical(view)
   }
 
-  appendUserMessage(text: string): Component {
-    const block = new UserMessageBlock(text)
+  appendUserMessage(text: string, images: readonly ImageReference[] = []): Component {
+    const block = new UserMessageBlock(text, images, this.imagePathsExpanded)
+    if (images.length > 0) this.userImageBlocks.add(block)
     this.appendLogical(block)
     return block
   }

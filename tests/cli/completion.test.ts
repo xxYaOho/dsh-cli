@@ -62,6 +62,14 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
       assert.ok(script.includes(token), `${shell} completion missing "${token}"`)
     }
   }
+  const zsh = generateCompletionScript('zsh')
+  assert.ok(zsh.includes("'--input[Input modalities for custom route models"))
+  assert.ok(zsh.includes("'--default-input[Default input modalities for custom route"))
+  const bash = generateCompletionScript('bash')
+  assert.ok(bash.includes('--input --default-input'))
+  const fish = generateCompletionScript('fish')
+  assert.ok(fish.includes('-l input -r -d "Input modalities for custom route models"'))
+  assert.ok(fish.includes('-l default-input -r -d "Default input modalities for custom route"'))
 
   const zshCheck = spawnSync('zsh', ['-n'], {
     input: generateCompletionScript('zsh'),

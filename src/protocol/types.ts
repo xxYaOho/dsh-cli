@@ -34,6 +34,22 @@ export const PI_AI_PROTOCOL_OPTIONS = [
 
 export type ModelInputModality = 'text' | 'image'
 
+export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+
+/** Session-scoped image identifier and its original host path. */
+export interface ImageReference {
+  /** Positive integer N referenced in prompts as `[image-N]`. */
+  index: number
+  /** Absolute host path of the original image file. */
+  path: string
+}
+
+/** One image mapping entry sent to the model with the turn. */
+export interface ImageMapEntry extends ImageReference {
+  /** True when this turn attaches the image bytes; false for earlier-session references. */
+  attached: boolean
+}
+
 export interface SettingsModelEntry {
   id: string
   name?: string
@@ -214,6 +230,8 @@ export interface ProviderModelEntry {
   name: string
   description?: string
   contextWindow?: number
+  /** Accepted request modalities when the backend resolves them; absent means unknown. */
+  inputModalities?: ModelInputModality[]
   reasoning?: {
     efforts: ReasoningEffortOption[]
     defaultEffort?: string
@@ -330,6 +348,8 @@ export interface HistoryTurn {
   assistantText: string
   tools: HistoryToolEntry[]
   steps?: HistoryStep[]
+  /** Image mapping entries referenced by this turn, when present. */
+  images?: ImageReference[]
 }
 
 export interface SessionResumeParams {
@@ -347,6 +367,8 @@ export interface SessionResumeResult {
     totalTurns: number
     omittedTurns: number
     turns: HistoryTurn[]
+    /** Session-wide image catalog, including turns omitted from the recent window. */
+    images?: ImageReference[]
   }
 }
 
@@ -362,9 +384,11 @@ export interface SessionCompactResult {
 
 export interface TurnSendParams {
   sessionId: string
-  /** Original prompt text (preserves /skill /skill and normalized @path tokens) */
+  /** User prompt text, including the trailing image mapping block when images are present. */
   text: string
   files: string[]
+  /** New images attached by this turn; order matches the mapping block `attached` entries. */
+  images?: ImageReference[]
   mode: 'followup' | 'steer'
 }
 
@@ -733,6 +757,10 @@ export interface CustomRouteConfig {
   api: string
   baseURL: string
   models: string[]
+  /** Explicit input modalities for every model on this custom route; wins over catalog and defaultInput. */
+  input?: ModelInputModality[]
+  /** Route-level fallback input modalities for models neither input nor catalog declares. */
+  defaultInput?: ModelInputModality[]
   contextWindow?: number
   maxTokens?: number
   reasoningEfforts: PiAiThinkingLevel[] | false

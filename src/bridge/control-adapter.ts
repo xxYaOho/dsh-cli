@@ -179,6 +179,12 @@ function mapModel(model: DshLlmResolvedModelInfo): ProviderModelEntry {
   const entry: ProviderModelEntry = { id: model.id, name: model.name || model.id }
   if (model.description !== undefined) entry.description = model.description
   if (model.context?.contextWindow !== undefined) entry.contextWindow = model.context.contextWindow
+  if (model.inputModalities !== undefined) {
+    const modalities = model.inputModalities.filter(
+      (modality): modality is ModelInputModality => modality === 'text' || modality === 'image',
+    )
+    entry.inputModalities = modalities
+  }
   if (model.reasoning !== undefined) {
     const reasoning: NonNullable<ProviderModelEntry['reasoning']> = {
       efforts: model.reasoning.efforts.map((effort) => ({
