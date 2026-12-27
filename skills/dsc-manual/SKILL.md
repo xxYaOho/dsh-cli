@@ -48,6 +48,7 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
 - **命令行登录 / 退出**：
   - `dsc login`：以 `enableWebServer: true` 启动后端，输出授权链接并自动拉起浏览器完成 DeepSeek 账号登录；已登录时直接提示账号状态并退出 0。
   - `dsc logout`：立即清除本机 DeepSeek 账号凭据并在宽限窗口内通知平台撤销登录态。
+  - `dsc language [auto|chinese|english]`：查看当前界面语言与来源，或将语言选择持久化到 `settings.json` 的 `language` 字段；`--language` 与 `DSH_CLI_LANGUAGE` 仅临时覆盖当次运行。Auto 优先跟随 DSH 应用语言偏好，再回退系统语言环境。
 - **首次无可用 Provider 自动引导**：直接运行 `dsc` 且未配置任何可用 Provider 时，TTY 下自动进入原地引导（「登录 DeepSeek 账号」/「添加模型服务商」），完成后直接进入对话；非 TTY 环境打印 `dsc login` / `dsc setting provider` 指引并退出 1。
 - **默认 Provider 确定性裁决**：已彻底禁用 `deepseek-official`，按 `CLI/Env > 项目配置 > 可用 defaults.provider > deepseek-account > 字典序首个可用自定义 Provider > 首次引导` 顺序裁决。
 

@@ -1,5 +1,6 @@
 /**
- * CLI argument parser, subcommand dispatcher (`dsc setting [section]`, `dsc login`, `dsc logout`, `dsc completion`),
+ * CLI argument parser, subcommand dispatcher (`dsc setting [section]`, `dsc language`,
+ * `dsc login`, `dsc logout`, `dsc completion`, `dsc update`, `dsc about`),
  * 5-level priority resolver, and ephemeral preference guard.
  *
  * Priority:
@@ -12,7 +13,12 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import {
+  detectTerminalLocale,
+  parseLanguagePreference,
+  type LanguagePreference,
+  type UiLocale,
+} from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
   type AuxiliaryRowConfig,
@@ -75,141 +81,255 @@ export function readCliVersion(): string {
   return pkg.version
 }
 
+export interface HelpRow {
+  label: string
+  description: string
+}
+
+export const HELP_DESCRIPTION_COLUMN = 30
+
+export function formatHelpRows(rows: readonly HelpRow[], indent = '  '): string[] {
+  const labelWidth = Math.max(0, HELP_DESCRIPTION_COLUMN - indent.length - 2)
+  return rows.map((row) => {
+    const padding = ' '.repeat(Math.max(0, labelWidth - row.label.length))
+    return `${indent}${row.label}${padding}  ${row.description}`.trimEnd()
+  })
+}
+
+interface LocalizedHelpRow {
+  label: string
+  en: string
+  zh: string
+}
+
+interface LocalizedHelpGroup {
+  en: string
+  zh: string
+  rows: readonly LocalizedHelpRow[]
+}
+
+function pickText(locale: UiLocale, en: string, zh: string): string {
+  return locale === 'zh' ? zh : en
+}
+
+function localizedRows(rows: readonly LocalizedHelpRow[], locale: UiLocale, indent = '  '): string[] {
+  return formatHelpRows(
+    rows.map((row) => ({ label: row.label, description: pickText(locale, row.en, row.zh) })),
+    indent,
+  )
+}
+
+const COMMON_COMMANDS: readonly LocalizedHelpRow[] = [
+  { label: 'dsc', en: 'Start an interactive session', zh: '启动交互会话' },
+  { label: 'dsc -c', en: 'Continue the latest session', zh: '继续最近一次会话' },
+  { label: 'dsc setting [section]', en: 'Open the settings manager', zh: '打开设置面板' },
+  { label: 'dsc login', en: 'Sign in to DeepSeek', zh: '登录 DeepSeek 账号' },
+]
+
+const OTHER_COMMAND_GROUPS: readonly LocalizedHelpGroup[] = [
+  {
+    en: 'Account',
+    zh: '账号',
+    rows: [
+      { label: 'dsc logout', en: 'Sign out of DeepSeek', zh: '退出 DeepSeek 账号' },
+    ],
+  },
+  {
+    en: 'Settings',
+    zh: '设置',
+    rows: [
+      { label: 'dsc setting provider', en: 'Manage model providers and credentials', zh: '管理模型服务商与凭据' },
+      { label: 'dsc setting default', en: 'Set default model, effort, permission, and mode', zh: '设置默认模型、推理强度、权限与模式' },
+      { label: 'dsc setting mcp', en: 'Inspect or restart MCP servers', zh: '查看或重启 MCP 服务' },
+      { label: 'dsc setting path', en: 'Inspect config, MCP, and DSH paths', zh: '检查配置、MCP 与 DSH 路径' },
+      { label: 'dsc language [mode]', en: 'Show or change the language (Auto/Chinese/English)', zh: '查看或切换界面语言（Auto/Chinese/English）' },
+    ],
+  },
+  {
+    en: 'Maintenance',
+    zh: '维护',
+    rows: [
+      { label: 'dsc update [options]', en: 'Update dsh-cli from the latest release', zh: '更新 dsh-cli' },
+      { label: 'dsc completion [shell]', en: 'Generate shell completion (zsh, bash, fish)', zh: '生成 Shell 补全脚本（zsh、bash、fish）' },
+    ],
+  },
+  {
+    en: 'Info',
+    zh: '信息',
+    rows: [
+      { label: 'dsc about', en: 'Show version and about information', zh: '查看版本与关于信息' },
+    ],
+  },
+]
+
+const ROOT_OPTIONS: readonly LocalizedHelpRow[] = [
+  { label: '--provider <id>', en: 'Provider ID for this run (default: saved)', zh: '本次运行的 Provider ID（默认：已保存）' },
+  { label: '-m, --model <id>', en: 'Model ID for this run (default: saved)', zh: '本次运行的模型 ID（默认：已保存）' },
+  { label: '-e, --effort <level>', en: 'Reasoning effort for this run (default: saved)', zh: '本次运行的推理强度（默认：已保存）' },
+  { label: '--permission <preset>', en: 'Permission preset: read-only, workspace-write, auto, danger-full-access', zh: '权限预设：read-only、workspace-write、auto、danger-full-access' },
+  { label: '--auto', en: 'Shorthand for --permission auto', zh: '--permission auto 的简写' },
+  { label: '-c, --continue', en: 'Continue the latest session', zh: '继续最近一次会话' },
+  { label: '-r, --resume <sessionId>', en: 'Resume a session by ID', zh: '按会话 ID 恢复会话' },
+  { label: '--worktree [name]', en: 'Start in a new or existing Git worktree', zh: '在新建或已有 Git worktree 中启动' },
+  { label: '--cwd <dir>', en: 'Working directory for session and project config (default: .)', zh: '会话工作目录及项目配置目录（默认：.）' },
+  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
+  { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
+  { label: '--dsh-home <path>', en: 'DSH data root for this run (default: DSH_HOME or ~/.dsh)', zh: '本次运行的 DSH 数据根目录（默认：DSH_HOME 或 ~/.dsh）' },
+  { label: '--startup-timeout-ms <n>', en: 'Startup timeout in milliseconds (default: 25000)', zh: '启动超时毫秒数（默认：25000）' },
+  { label: '--api-key-env <ENV_NAME>', en: 'Env var holding the API key for a custom route', zh: '自定义路由读取 API Key 的环境变量名' },
+  { label: '--base-url <url>', en: 'Base URL for a custom route', zh: '自定义路由的基础 URL' },
+  { label: '--api <protocol>', en: 'API protocol for a custom route (default: openai-completions)', zh: '自定义路由的 API 协议（默认：openai-completions）' },
+  { label: '--models <csv>', en: 'Extra model IDs for a custom route', zh: '自定义路由的额外模型 ID' },
+  { label: '--input <csv>', en: 'Input types for custom route models: text, image', zh: '自定义路由的模型输入类型：text、image' },
+  { label: '--default-input <csv>', en: 'Default input types when a model declares none: text, image', zh: '模型未声明输入类型时的默认值：text、image' },
+  { label: '--reasoning-efforts <csv>', en: 'Allowed reasoning levels: off, minimal, low, medium, high, xhigh, max', zh: '允许的推理档位：off、minimal、low、medium、high、xhigh、max' },
+  { label: '--no-reasoning', en: 'Disable reasoning for a custom route', zh: '禁用自定义路由的推理能力' },
+  { label: '--context-window <n>', en: 'Context window size for a custom route', zh: '自定义路由的上下文窗口大小' },
+  { label: '--max-tokens <n>', en: 'Max output tokens for a custom route', zh: '自定义路由的最大输出 Token 数' },
+  { label: '--env-credentials', en: 'Use environment credentials only (ignore ~/.dsh/.credentials.yaml)', zh: '仅使用环境变量凭据（忽略 ~/.dsh/.credentials.yaml）' },
+  { label: '-v, --version', en: 'Print version and exit', zh: '显示版本号并退出' },
+  { label: '-h, --help', en: 'Show help and exit', zh: '显示帮助信息并退出' },
+]
+
+const UPDATE_OPTIONS: readonly LocalizedHelpRow[] = [
+  { label: '-y, --yes', en: 'Non-interactive mode; auto-confirm installing missing dsh', zh: '非交互模式，自动确认安装缺失的 dsh' },
+  { label: '--upgrade-dsh', en: 'Switch an incompatible dsh to the recommended version', zh: 'dsh 不兼容时切换到推荐版本' },
+  { label: '--skip-dsh', en: 'Skip dsh presence and version checks', zh: '跳过 dsh 检查与版本校验' },
+  { label: '--ref <branch|tag>', en: 'Git tag or branch to update to (default: latest release tag; main for dev)', zh: '更新的 Git 标签或分支（默认：最新正式 tag；main 为开发版）' },
+  { label: '--dir <path>', en: 'Override install directory', zh: '指定安装目录' },
+  { label: '--bin-dir <dir>', en: 'Override dsc symlink directory', zh: '指定 dsc 软链目录' },
+  { label: '--repo <url>', en: 'Override Git repository URL', zh: '覆盖 Git 仓库地址' },
+  { label: '--script-url <url>', en: 'Override online install.sh URL', zh: '覆盖在线安装脚本地址' },
+  { label: '--force', en: 'Allow updating the managed install from a custom checkout', zh: '允许从非托管开发目录更新托管安装' },
+  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
+  { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
+]
+
+const SETTING_SECTION_ROWS: readonly LocalizedHelpRow[] = [
+  { label: 'provider', en: 'Manage model providers and credentials', zh: '管理模型服务商与凭据' },
+  { label: 'default', en: 'Set default model, effort, permission, and mode', zh: '设置默认模型、推理强度、权限与模式' },
+  { label: 'mcp', en: 'Inspect and restart MCP servers', zh: '查看并重启 MCP 服务' },
+  { label: 'path', en: 'Inspect config, MCP, and DSH paths', zh: '检查配置、MCP 与 DSH 路径' },
+]
+
+const COMMAND_COMMON_OPTIONS: readonly LocalizedHelpRow[] = [
+  { label: '--cwd <dir>', en: 'Working directory for session and project config (default: .)', zh: '会话工作目录及项目配置目录（默认：.）' },
+  { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
+  { label: '--startup-timeout-ms <n>', en: 'Startup timeout in milliseconds (default: 25000)', zh: '启动超时毫秒数（默认：25000）' },
+  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
+  { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
+]
+
 export function formatHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
-  if (locale === 'zh') {
-    return [
-      `dsc v${version} — 面向 DeepSeek Harness 的极简终端客户端`,
-      '',
-      '用法:',
-      '  dsc [options]                   启动交互会话',
-      '  dsc login                       登录 DeepSeek 账号（自动拉起浏览器授权）',
-      '  dsc logout                      退出 DeepSeek 账号登录',
-      '  dsc setting [section] [options] 打开独立 Inline TUI 设置面板',
-      '  dsc update [options]            拉取在线最新 install.sh 并更新 dsh-cli',
-      '  dsc completion [zsh|bash|fish]  生成 Shell Tab 补全脚本',
-      '  dsc about                       显示关于页面与版本信息',
-      '',
-      '设置分区:',
-      '  provider                        管理模型提供商与 DSH 凭据 (~/.dsh/.credentials.yaml)',
-      '  default                         配置默认模型、推理强度、权限预设与模式',
-      '  mcp                             查看生效的 MCP 服务、来源层并重启',
-      '  path                            检查配置、MCP 与 DSH 路径优先级及命中状态',
-      '',
-      '选项:',
-      '  --provider <id>                 指定本次运行的 Provider ID（临时覆盖）',
-      '  -m, --model <id>                指定本次运行的模型 ID（临时覆盖）',
-      '  -e, --effort <level>            指定本次运行的推理强度（临时覆盖）',
-      '  --api-key-env <ENV_NAME>        自定义 pi-ai 路由读取密钥的环境变量名',
-      '  --base-url <url>                自定义 pi-ai 路由的基础 URL',
-      '  --api <protocol>                自定义路由 API 协议（默认: openai-completions）',
-      '  --models <csv>                  自定义路由额外可选模型 ID（逗号分隔）',
-      '  --input <csv>                   自定义路由模型的输入能力（text,image；覆盖目录声明）',
-      '  --default-input <csv>           自定义路由默认输入能力（模型无 input 且未命中目录时生效）',
-      '  --reasoning-efforts <csv>       允许的 pi-ai 推理档位（off,minimal,low,medium,high,xhigh,max）',
-      '  --no-reasoning                  禁用自定义路由的推理能力',
-      '  --context-window <n>            自定义路由上下文窗口大小',
-      '  --max-tokens <n>                自定义路由最大输出 Token 数',
-      '  --env-credentials               强制使用进程环境变量凭据（忽略 ~/.dsh/.credentials.yaml）',
-      '  --permission <preset>           权限预设（read-only|workspace-write|auto|danger-full-access）',
-      '  --auto                          --permission auto 的简写',
-      '  -c, --continue                  继续最近一次历史会话（无历史则新建）',
-      '  -r, --resume <sessionId>        按会话 ID 恢复指定历史会话',
-      '  --worktree [name]               启动时新建或进入 Git worktree',
-      '  --cwd <dir>                     会话工作目录及项目配置/MCP 发现目录',
-      '  --dsh-bin <path>                dsh 可执行文件路径（默认: dsh）',
-      '  --dsh-home <path>               本次运行的 DSH 数据根目录（默认: DSH_HOME 或 ~/.dsh）',
-      '  --startup-timeout-ms <n>        启动总超时毫秒数（默认: 25000）',
-      '  -v, --version                   显示版本号并退出',
-      '  -h, --help                      显示帮助信息并退出',
-    ].join('\n')
-  }
   return [
-    `dsc v${version} — Minimalist CLI for DeepSeek Harness`,
+    `dsc v${version} — ${pickText(locale, 'Minimalist terminal client for DeepSeek Harness', '面向 DeepSeek Harness 的极简终端客户端')}`,
     '',
-    'Usage:',
-    '  dsc [options]                   Start interactive session',
-    '  dsc login                       Sign in to DeepSeek account (opens browser)',
-    '  dsc logout                      Sign out of DeepSeek account',
-    '  dsc setting [section] [options] Open inline TUI settings manager',
-    '  dsc update [options]            Fetch latest online install.sh and update dsh-cli',
-    '  dsc completion [zsh|bash|fish]  Generate shell Tab completion script',
-    '  dsc about                       Show about screen and version info',
+    pickText(locale, 'Usage:', '用法:'),
+    '  dsc [options]',
+    '  dsc <command> [options]',
     '',
-    'Setting Sections:',
-    '  provider                        Manage providers & DSH credentials (~/.dsh/.credentials.yaml)',
-    '  default                         Configure default model, effort, permission & mode',
-    '  mcp                             Inspect active MCP servers, sources & restart',
-    '  path                            Inspect resolved config/MCP/DSH paths & precedence',
+    pickText(locale, 'Examples:', '示例:'),
+    '  dsc',
+    '  dsc -c',
+    '  dsc setting provider',
+    '  dsc language chinese',
     '',
-    'Options:',
-    '  --provider <id>                 Provider id for this run (ephemeral)',
-    '  -m, --model <id>                Model id for this run (ephemeral)',
-    '  -e, --effort <level>            Reasoning effort for this run (ephemeral)',
-    '  --api-key-env <ENV_NAME>        Env var holding API key for custom pi-ai route',
-    '  --base-url <url>                Base URL for custom pi-ai route',
-    '  --api <protocol>                API protocol (default: openai-completions)',
-    '  --models <csv>                  Extra model ids for custom pi-ai route',
-    '  --input <csv>                   Input modalities for custom route models (text,image; overrides catalog)',
-    '  --default-input <csv>           Default input modalities for custom route when neither input nor catalog applies',
-    '  --reasoning-efforts <csv>       Allowed pi-ai thinking levels (off,minimal,low,medium,high,xhigh,max)',
-    '  --no-reasoning                  Disable reasoning for custom pi-ai route',
-    '  --context-window <n>            Context window size for custom pi-ai route',
-    '  --max-tokens <n>                Max output tokens for custom pi-ai route',
-    '  --env-credentials               Force process env credentials (ignore ~/.dsh/.credentials.yaml)',
-    '  --permission <preset>           Permission preset (read-only|workspace-write|auto|danger-full-access)',
-    '  --auto                          Shorthand for --permission auto',
-    '  -c, --continue                  Continue most recent session (or start new if none)',
-    '  -r, --resume <sessionId>        Resume specific session by id',
-    '  --worktree [name]               Create or enter git worktree on startup',
-    '  --cwd <dir>                     Working directory for session & project config/MCP discovery',
-    '  --dsh-bin <path>                Path to dsh binary (default: dsh)',
-    '  --dsh-home <path>               DSH data root for this run (default: DSH_HOME or ~/.dsh)',
-    '  --startup-timeout-ms <n>        Total startup timeout in ms (default: 25000)',
-    '  -v, --version                   Print version and exit',
-    '  -h, --help                      Print help and exit',
+    pickText(locale, 'Common Commands:', '常用命令:'),
+    ...localizedRows(COMMON_COMMANDS, locale),
+    '',
+    pickText(locale, 'Other Commands:', '其它命令:'),
+    ...OTHER_COMMAND_GROUPS.flatMap((group) => [
+      `  ${pickText(locale, group.en, group.zh)}:`,
+      ...localizedRows(group.rows, locale, '    '),
+    ]),
+    '',
+    pickText(locale, 'Options:', '选项:'),
+    ...localizedRows(ROOT_OPTIONS, locale),
   ].join('\n')
 }
 
 export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
-  if (locale === 'zh') {
-    return [
-      `dsc update (v${version}) — 拉取在线最新 install.sh 并更新 dsh-cli`,
-      '',
-      '用法:',
-      '  dsc update [options]',
-      '',
-      '选项:',
-      '  -y, --yes                       非交互模式，自动确认安装缺失的 dsh',
-      '  --upgrade-dsh                   当检测到不兼容的 dsh 时切换至推荐版本',
-      '  --skip-dsh                      跳过 dsh 检查与版本校验',
-      '  --ref <branch|tag>              指定更新的 Git 标签或分支（默认: 最新正式 tag；--ref main 为开发版）',
-      '  --dir <path>                    指定安装目录',
-      '  --bin-dir <dir>                 指定 dsc 软链目录',
-      '  --repo <url>                    覆盖 Git 仓库地址',
-      '  --script-url <url>              覆盖在线 install.sh 下载地址',
-      '  --force                         允许从非托管开发目录触发托管目录更新',
-      '  -h, --help                      显示此帮助信息',
-    ].join('\n')
-  }
   return [
-    `dsc update (v${version}) — Fetch latest online install.sh and update dsh-cli`,
+    locale === 'zh'
+      ? `dsc update (v${version}) — 拉取在线安装脚本并更新 dsh-cli`
+      : `dsc update (v${version}) — Fetch the latest installer and update dsh-cli`,
     '',
-    'Usage:',
+    pickText(locale, 'Usage:', '用法:'),
     '  dsc update [options]',
     '',
-    'Options:',
-    '  -y, --yes                       Non-interactive mode; auto-confirm installing missing dsh',
-    '  --upgrade-dsh                   Switch incompatible dsh to recommended version',
-    '  --skip-dsh                      Skip dsh presence and version checks',
-    '  --ref <branch|tag>              Git tag or branch to update to (default: latest release tag; --ref main for dev)',
-    '  --dir <path>                    Override install directory',
-    '  --bin-dir <dir>                 Override dsc symlink directory',
-    '  --repo <url>                    Override Git repository URL',
-    '  --script-url <url>              Override online install.sh URL',
-    '  --force                         Allow updating managed directory from a custom checkout',
-    '  -h, --help                      Show this help message',
+    pickText(locale, 'Examples:', '示例:'),
+    '  dsc update',
+    '  dsc update --yes --upgrade-dsh',
+    '  dsc update --ref main --force',
+    '',
+    pickText(locale, 'Options:', '选项:'),
+    ...localizedRows(UPDATE_OPTIONS, locale),
+  ].join('\n')
+}
+
+export function formatSettingHelpText(locale: UiLocale = detectTerminalLocale()): string {
+  const version = readCliVersion()
+  return [
+    locale === 'zh'
+      ? `dsc setting (v${version}) — 打开设置面板`
+      : `dsc setting (v${version}) — Open the settings manager`,
+    '',
+    pickText(locale, 'Usage:', '用法:'),
+    '  dsc setting [section] [options]',
+    '',
+    pickText(locale, 'Examples:', '示例:'),
+    '  dsc setting',
+    '  dsc setting provider',
+    '  dsc setting path',
+    '',
+    pickText(locale, 'Sections:', '分区:'),
+    ...localizedRows(SETTING_SECTION_ROWS, locale),
+    '',
+    pickText(locale, 'Options:', '选项:'),
+    ...localizedRows(COMMAND_COMMON_OPTIONS, locale),
+  ].join('\n')
+}
+
+export function formatAuthHelpText(command: 'login' | 'logout', locale: UiLocale = detectTerminalLocale()): string {
+  const version = readCliVersion()
+  const title = command === 'login'
+    ? pickText(locale, `dsc login (v${version}) — Sign in to DeepSeek`, `dsc login (v${version}) — 登录 DeepSeek 账号`)
+    : pickText(locale, `dsc logout (v${version}) — Sign out of DeepSeek`, `dsc logout (v${version}) — 退出 DeepSeek 账号`)
+  return [
+    title,
+    '',
+    pickText(locale, 'Usage:', '用法:'),
+    `  dsc ${command} [options]`,
+    '',
+    pickText(locale, 'Examples:', '示例:'),
+    `  dsc ${command}`,
+    '',
+    pickText(locale, 'Options:', '选项:'),
+    ...localizedRows(COMMAND_COMMON_OPTIONS, locale),
+  ].join('\n')
+}
+
+export function formatAboutHelpText(locale: UiLocale = detectTerminalLocale()): string {
+  const version = readCliVersion()
+  return [
+    locale === 'zh'
+      ? `dsc about (v${version}) — 查看版本与关于信息`
+      : `dsc about (v${version}) — Show version and about information`,
+    '',
+    pickText(locale, 'Usage:', '用法:'),
+    '  dsc about [options]',
+    '',
+    pickText(locale, 'Examples:', '示例:'),
+    '  dsc about',
+    '',
+    pickText(locale, 'Options:', '选项:'),
+    ...localizedRows([
+      { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
+      { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
+      { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
+    ], locale),
   ].join('\n')
 }
 
@@ -308,6 +428,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let showVersion = false
   let settingCommand: { section: SettingSection } | undefined
   let authCommand: 'login' | 'logout' | undefined
+  let languageCommand: { preference?: LanguagePreference } | undefined
+  let cliLanguage: LanguagePreference | undefined
   let cliProvider: string | undefined
   let cliModel: string | undefined
   let cliEffort: string | undefined
@@ -339,6 +461,17 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     return val
   }
 
+  const parseLanguageOption = (raw: string): LanguagePreference => {
+    const parsed = parseLanguagePreference(raw)
+    if (!parsed) {
+      throw new CliArgError(
+        'INVALID_ARG',
+        `Unsupported language "${raw}"; expected one of: auto, chinese, english`,
+      )
+    }
+    return parsed
+  }
+
   let startIdx = 0
   const firstArg = argv[0]
   if (firstArg === 'about') {
@@ -350,6 +483,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         aboutHelp = true
       } else if (arg === '--dsh-bin') {
         aboutDshBin = takeValue(i, arg)
+        i += 1
+      } else if (arg === '--language') {
+        cliLanguage = parseLanguageOption(takeValue(i, arg))
         i += 1
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for about: ${arg}`)
@@ -377,6 +513,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       providerSources: {},
       continueLatest: false,
       aboutCommand: true,
+      ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: aboutHelp,
       showVersion: false,
     }
@@ -388,6 +525,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       const arg = argv[i]!
       if (arg === '-h' || arg === '--help') {
         completionHelp = true
+      } else if (arg === '--language') {
+        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        i += 1
       } else if (!arg.startsWith('-') && shell === undefined) {
         const norm = arg.trim().toLowerCase()
         if (norm !== 'zsh' && norm !== 'bash' && norm !== 'fish') {
@@ -423,6 +563,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       providerSources: {},
       continueLatest: false,
       completionCommand: { ...(shell !== undefined ? { shell } : {}) },
+      ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: completionHelp,
       showVersion: false,
     }
@@ -457,6 +598,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       } else if (arg === '--script-url') {
         updateOpts.scriptUrl = takeValue(i, arg)
         i += 1
+      } else if (arg === '--language') {
+        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        i += 1
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
       }
@@ -483,7 +627,51 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       providerSources: {},
       continueLatest: false,
       updateCommand: updateOpts,
+      ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: updateHelp,
+      showVersion: false,
+    }
+  }
+  if (firstArg === 'language') {
+    let languageHelp = false
+    let preference: LanguagePreference | undefined
+    for (let i = 1; i < argv.length; i += 1) {
+      const arg = argv[i]!
+      if (arg === '-h' || arg === '--help') {
+        languageHelp = true
+      } else if (arg === '--language') {
+        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        i += 1
+      } else if (!arg.startsWith('-') && preference === undefined) {
+        preference = parseLanguageOption(arg)
+      } else {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for language: ${arg}`)
+      }
+    }
+    const resolvedCwd = path.resolve(baseCwd, '.')
+    const dshHome = resolveDshHome(env, home)
+    const agentsHome = resolveAgentsHome(env, home)
+    const { configDir } = resolveCliConfigDir(dshHome, env, home)
+    const settingsPath = path.join(configDir, 'settings.json')
+    const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+    return {
+      resolvedCwd,
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
+      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      providers: {},
+      providerSources: {},
+      continueLatest: false,
+      languageCommand: { ...(preference !== undefined ? { preference } : {}) },
+      ...(cliLanguage ? { language: cliLanguage } : {}),
+      showHelp: languageHelp,
       showVersion: false,
     }
   }
@@ -585,6 +773,9 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     } else if (arg === '--dsh-bin') {
       cliDshBin = takeValue(i, arg)
       i += 1
+    } else if (arg === '--language') {
+      cliLanguage = parseLanguageOption(takeValue(i, arg))
+      i += 1
     } else if (arg === '--dsh-home') {
       if (settingCommand || authCommand) {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
@@ -632,6 +823,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       continueLatest: false,
       ...(settingCommand ? { settingCommand } : {}),
       ...(authCommand ? { authCommand } : {}),
+      ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp,
       showVersion,
     }
@@ -909,6 +1101,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     ...(auxiliaryEnv !== undefined ? { auxiliaryEnv } : {}),
     ...(auxiliarySettings !== undefined ? { auxiliarySettings } : {}),
     ...(auxiliaryInitialRows !== undefined ? { auxiliaryInitialRows } : {}),
+    ...(cliLanguage ? { language: cliLanguage } : {}),
     showHelp,
     showVersion,
   }

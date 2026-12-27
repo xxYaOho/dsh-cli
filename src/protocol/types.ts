@@ -4,6 +4,8 @@
  * frontend (cli/tui) and backend (bridge).
  */
 
+import type { LanguagePreference } from './locale.js'
+
 export const PI_AI_THINKING_LEVELS = [
   'off',
   'minimal',
@@ -111,6 +113,7 @@ export interface RuntimeApplyAuxiliaryResult {
 
 export interface DshCliSettings {
   version?: 1
+  language?: LanguagePreference
   defaults?: SettingsDefaults
   providers?: Record<string, SettingsProviderConfig>
   auxiliary?: AuxiliarySettings
@@ -826,6 +829,8 @@ export interface LaunchConfig {
   auxiliaryEnv?: Record<string, string>
   auxiliarySettings?: AuxiliarySettings
   auxiliaryInitialRows?: Array<{ id: string; config: AuxiliaryRowConfig }>
+  language?: LanguagePreference
+  languageCommand?: { preference?: LanguagePreference }
   showHelp: boolean
   showVersion: boolean
 }

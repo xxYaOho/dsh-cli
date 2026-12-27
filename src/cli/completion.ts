@@ -9,6 +9,7 @@
 import path from 'node:path'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { CompletionShell } from '../protocol/types.js'
+import { formatHelpRows } from './args.js'
 
 export const SUPPORTED_COMPLETION_SHELLS: readonly CompletionShell[] = ['zsh', 'bash', 'fish']
 
@@ -29,37 +30,45 @@ export function formatCompletionHelpText(
   version: string,
   locale: UiLocale = detectTerminalLocale(),
 ): string {
-  if (locale === 'zh') {
-    return [
-      `dsc completion (v${version}) — 生成 Shell Tab 补全脚本`,
-      '',
-      '用法:',
-      '  dsc completion [zsh|bash|fish]',
-      '',
-      '快速启用:',
-      '  zsh:  mkdir -p ~/.zsh/completions && dsc completion zsh > ~/.zsh/completions/_dsc',
-      '        并在 ~/.zshrc 加入: fpath=(~/.zsh/completions $fpath); autoload -Uz compinit && compinit',
-      '  bash: dsc completion bash > ~/.local/share/bash-completion/completions/dsc',
-      '  fish: dsc completion fish > ~/.config/fish/completions/dsc.fish',
-      '',
-      '说明:',
-      '  省略 shell 参数时会根据 $SHELL 自动推断；使用一键安装脚本时会自动安装当前 shell 补全。',
-    ].join('\n')
-  }
+  const zh = locale === 'zh'
+  const pick = (en: string, zhText: string): string => (zh ? zhText : en)
+  const row = (label: string, en: string, zhText: string) => ({
+    label,
+    description: pick(en, zhText),
+  })
   return [
-    `dsc completion (v${version}) — Generate shell Tab completion script`,
+    zh
+      ? `dsc completion (v${version}) — 生成 Shell 自动补全脚本`
+      : `dsc completion (v${version}) — Generate a shell completion script`,
     '',
-    'Usage:',
+    pick('Usage:', '用法:'),
     '  dsc completion [zsh|bash|fish]',
     '',
-    'Quick Setup:',
-    '  zsh:  mkdir -p ~/.zsh/completions && dsc completion zsh > ~/.zsh/completions/_dsc',
-    '        and add to ~/.zshrc: fpath=(~/.zsh/completions $fpath); autoload -Uz compinit && compinit',
-    '  bash: dsc completion bash > ~/.local/share/bash-completion/completions/dsc',
-    '  fish: dsc completion fish > ~/.config/fish/completions/dsc.fish',
+    pick('Examples:', '示例:'),
+    '  dsc completion zsh > ~/.zsh/completions/_dsc',
+    '  dsc completion bash > ~/.local/share/bash-completion/completions/dsc',
+    '  dsc completion fish > ~/.config/fish/completions/dsc.fish',
     '',
-    'Notes:',
-    '  Omitting the shell argument auto-detects from $SHELL; install.sh installs completion automatically.',
+    pick('Options:', '选项:'),
+    ...formatHelpRows([
+      row('shell', 'Shell to generate: zsh, bash, or fish (default: $SHELL)', '要生成的 Shell：zsh、bash 或 fish（默认：$SHELL）'),
+      row('--language <mode>', 'Temporary language override: auto, chinese, english', '临时覆盖语言：auto、chinese、english'),
+      row('-h, --help', 'Show this help and exit', '显示此帮助信息并退出'),
+    ]),
+    '',
+    pick('Notes:', '说明:'),
+    pick(
+      '  zsh: add "fpath=(~/.zsh/completions $fpath)" to ~/.zshrc before compinit.',
+      '  zsh：请在 ~/.zshrc 中先加入 "fpath=(~/.zsh/completions $fpath)" 并启用 compinit。',
+    ),
+    pick(
+      '  Omitting shell detects it from $SHELL; install.sh installs completion automatically.',
+      '  省略 shell 时按 $SHELL 自动推断；一键安装脚本会自动安装当前 Shell 补全。',
+    ),
+    pick(
+      '  Open a new terminal after installing the script.',
+      '  安装脚本后请重开终端或执行 source 使其生效。',
+    ),
   ].join('\n')
 }
 
@@ -75,6 +84,7 @@ _dsc() {
     'login:Sign in to DeepSeek account (opens browser)'
     'logout:Sign out of DeepSeek account'
     'setting:Open inline TUI settings manager'
+    'language:Show or save the interface language'
     'update:Fetch latest online install.sh and update dsh-cli'
     'completion:Generate shell Tab completion script'
     'about:Show about screen and version info'
@@ -145,7 +155,18 @@ _dsc() {
         '--repo[Override Git repository URL]:url:' \\
         '--script-url[Override online install.sh URL]:url:' \\
         '--force[Allow updating managed directory from a custom checkout]' \\
+        '--language[Temporary language override]:mode:(auto chinese english)' \\
         '(-h --help)'{-h,--help}'[Show update help]'
+      return
+      ;;
+    language)
+      _arguments -C \\
+        '1:mode:->mode' \\
+        '--language[Temporary language override]:mode:(auto chinese english)' \\
+        '(-h --help)'{-h,--help}'[Show language help]'
+      if [[ "$state" == "mode" ]]; then
+        _values 'language mode' auto chinese english
+      fi
       return
       ;;
     completion)
@@ -195,6 +216,7 @@ _dsc() {
     '--cwd[Working directory]:directory:_files -/' \\
     '--dsh-bin[Path to dsh binary]:file:_files' \\
     '--dsh-home[DSH data root]:directory:_files -/' \\
+    '--language[Temporary language override]:mode:(auto chinese english)' \\
     '--startup-timeout-ms[Total startup timeout in ms]:milliseconds:' \\
     '(-v --version)'{-v,--version}'[Print version and exit]' \\
     '(-h --help)'{-h,--help}'[Print help and exit]'
@@ -216,14 +238,15 @@ _dsc_completions() {
   cur="\${COMP_WORDS[COMP_CWORD]}"
   prev="\${COMP_WORDS[COMP_CWORD-1]}"
 
-  local subcommands="login logout setting update completion about"
+  local subcommands="login logout setting language update completion about"
   local setting_sections="provider default mcp path"
+  local language_modes="auto chinese english"
   local completion_shells="zsh bash fish"
   local permissions="read-only workspace-write auto danger-full-access"
   local efforts="off minimal low medium high xhigh max"
   local api_protocols="openai-completions openai-responses anthropic-messages google-generative-ai"
-  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --input --default-input --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --startup-timeout-ms -v --version -h --help"
-  local update_opts="-y --yes --upgrade-dsh --skip-dsh --ref --dir --bin-dir --repo --script-url --force -h --help"
+  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --input --default-input --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --language --startup-timeout-ms -v --version -h --help"
+  local update_opts="-y --yes --upgrade-dsh --skip-dsh --ref --dir --bin-dir --repo --script-url --force --language -h --help"
 
   if [[ "\${COMP_CWORD}" -eq 1 ]]; then
     if [[ "\${cur}" == -* ]]; then
@@ -247,6 +270,10 @@ _dsc_completions() {
       COMPREPLY=( $(compgen -W "\${api_protocols}" -- "\${cur}") )
       return 0
       ;;
+    --language)
+      COMPREPLY=( $(compgen -W "\${language_modes}" -- "\${cur}") )
+      return 0
+      ;;
     --cwd|--dsh-home|--dir|--bin-dir)
       COMPREPLY=( $(compgen -d -- "\${cur}") )
       return 0
@@ -258,7 +285,15 @@ _dsc_completions() {
       if [[ "\${COMP_CWORD}" -eq 2 && "\${cur}" != -* ]]; then
         COMPREPLY=( $(compgen -W "\${setting_sections}" -- "\${cur}") )
       else
-        COMPREPLY=( $(compgen -W "--cwd --dsh-bin --startup-timeout-ms -h --help" -- "\${cur}") )
+        COMPREPLY=( $(compgen -W "--cwd --dsh-bin --startup-timeout-ms --language -h --help" -- "\${cur}") )
+      fi
+      return 0
+      ;;
+    language)
+      if [[ "\${COMP_CWORD}" -eq 2 && "\${cur}" != -* ]]; then
+        COMPREPLY=( $(compgen -W "\${language_modes}" -- "\${cur}") )
+      else
+        COMPREPLY=( $(compgen -W "--language -h --help" -- "\${cur}") )
       fi
       return 0
       ;;
@@ -301,6 +336,7 @@ complete -c dsc -f
 complete -c dsc -n "__fish_use_subcommand" -a "login" -d "Sign in to DeepSeek account (opens browser)"
 complete -c dsc -n "__fish_use_subcommand" -a "logout" -d "Sign out of DeepSeek account"
 complete -c dsc -n "__fish_use_subcommand" -a "setting" -d "Open inline TUI settings manager"
+complete -c dsc -n "__fish_use_subcommand" -a "language" -d "Show or save the interface language"
 complete -c dsc -n "__fish_use_subcommand" -a "update" -d "Fetch latest online install.sh and update dsh-cli"
 complete -c dsc -n "__fish_use_subcommand" -a "completion" -d "Generate shell Tab completion script"
 complete -c dsc -n "__fish_use_subcommand" -a "about" -d "Show about screen and version info"
@@ -310,6 +346,11 @@ complete -c dsc -n "__fish_seen_subcommand_from setting settings" -a "provider" 
 complete -c dsc -n "__fish_seen_subcommand_from setting settings" -a "default" -d "Configure default model, effort, permission and mode"
 complete -c dsc -n "__fish_seen_subcommand_from setting settings" -a "mcp" -d "Inspect active MCP servers, sources and restart"
 complete -c dsc -n "__fish_seen_subcommand_from setting settings" -a "path" -d "Inspect resolved config, MCP and DSH paths"
+
+# language modes
+complete -c dsc -n "__fish_seen_subcommand_from language" -a "auto" -d "Follow the DSH app language, then the system locale"
+complete -c dsc -n "__fish_seen_subcommand_from language" -a "chinese" -d "Use Chinese"
+complete -c dsc -n "__fish_seen_subcommand_from language" -a "english" -d "Use English"
 
 # completion shells
 complete -c dsc -n "__fish_seen_subcommand_from completion" -a "zsh" -d "Generate Zsh completion script"
@@ -326,6 +367,7 @@ complete -c dsc -n "__fish_seen_subcommand_from update" -l bin-dir -r -a "(__fis
 complete -c dsc -n "__fish_seen_subcommand_from update" -l repo -r -d "Override Git repository URL"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l script-url -r -d "Override online install.sh URL"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l force -d "Allow updating managed directory from custom checkout"
+complete -c dsc -n "__fish_seen_subcommand_from update" -l language -r -a "auto chinese english" -d "Temporary language override"
 
 # Root options
 complete -c dsc -n "__fish_use_subcommand" -l provider -r -d "Provider id for this run (ephemeral)"
@@ -350,6 +392,7 @@ complete -c dsc -n "__fish_use_subcommand" -l worktree -d "Create or enter git w
 complete -c dsc -n "__fish_use_subcommand" -l cwd -r -a "(__fish_complete_directories)" -d "Working directory"
 complete -c dsc -n "__fish_use_subcommand" -l dsh-bin -r -d "Path to dsh binary"
 complete -c dsc -n "__fish_use_subcommand" -l dsh-home -r -a "(__fish_complete_directories)" -d "DSH data root"
+complete -c dsc -n "__fish_use_subcommand" -l language -r -a "auto chinese english" -d "Temporary language override"
 complete -c dsc -n "__fish_use_subcommand" -l startup-timeout-ms -r -d "Total startup timeout in ms"
 complete -c dsc -n "__fish_use_subcommand" -s v -l version -d "Print version and exit"
 complete -c dsc -s h -l help -d "Print help and exit"
