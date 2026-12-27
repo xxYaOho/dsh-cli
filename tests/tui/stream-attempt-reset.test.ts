@@ -99,7 +99,8 @@ test('turn.stream-reset clears uncommitted attempt while preserving completed to
     app.tui.renderNow()
 
     assert.ok(transcriptPlain(app).includes('OLD_ATTEMPT'))
-    assert.equal(app.transcript.blockCount, 4, 'banner + first answer + phase summary + old attempt')
+    assert.equal(app.transcript.blockCount, 6, 'banner + first answer + three live process rows + old attempt')
+    assert.equal(app.transcript.children.length, 9, 'banner + first answer + three process rows + old attempt with separators')
     assert.equal(app.toolBox.activeCount, 2, 'started live tool and unstarted delta are both active before reset')
     assert.deepEqual(sessionHistory(app), [
       { role: 'assistant', text: 'FIRST_ANSWER' },
@@ -119,8 +120,9 @@ test('turn.stream-reset clears uncommitted attempt while preserving completed to
     assert.ok(afterReset.includes('FIRST_ANSWER'), 'completed earlier assistant text is kept')
     assert.ok(!afterReset.includes('OLD_ATTEMPT'), 'uncommitted attempt markdown block is removed')
     assert.ok(!afterReset.includes('OLD_THINKING'))
-    assert.equal(app.transcript.blockCount, 3, 'banner + first answer + phase summary without a stale block')
-    assert.equal(app.transcript.children.length, 5, 'no leftover separator blank block after removal')
+    assert.ok(afterReset.includes('Read a.ts'), 'committed live tool row remains expanded')
+    assert.equal(app.transcript.blockCount, 4, 'banner + first answer + two kept tool rows without a stale block')
+    assert.equal(app.transcript.children.length, 6, 'process rows stay gap-free after removal')
 
     assert.deepEqual(sessionHistory(app), [{ role: 'assistant', text: 'FIRST_ANSWER' }])
     const steps = processTurns(app)[0]?.steps ?? []
@@ -153,8 +155,8 @@ test('turn.stream-reset clears uncommitted attempt while preserving completed to
     assert.ok(afterNew.includes('FIRST_ANSWER'))
     assert.ok(afterNew.includes('NEW_ATTEMPT'))
     assert.ok(!afterNew.includes('OLD_ATTEMPT'))
-    assert.equal(app.transcript.blockCount, 4)
-    assert.equal(app.transcript.children.length, 7)
+    assert.equal(app.transcript.blockCount, 5)
+    assert.equal(app.transcript.children.length, 8)
     assert.deepEqual(sessionHistory(app), [
       { role: 'assistant', text: 'FIRST_ANSWER' },
       { role: 'assistant', text: 'NEW_ATTEMPT' },

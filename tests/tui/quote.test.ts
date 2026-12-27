@@ -202,26 +202,26 @@ test('assembleQuotesMarkdown: standard blockquote format, comments, multiline an
 test('DshTuiApp: status bar shows view quote hint when populated and hides when empty; top border stays clean', async () => {
   const h = await createAppHarness()
   try {
-    const statusText = () =>
-      h.app.statusBar
+    const hintText = () =>
+      h.app.hintBar
         .render(100)
         .map((l) => stripTerminalSequences(l))
         .join('\n')
     const topBorder = () => stripTerminalSequences(h.app.editor.render(100)[0] ?? '')
 
-    assert.ok(!statusText().includes('view quote'), 'hint hidden when empty')
+    assert.ok(!hintText().includes('view quote'), 'hint hidden when empty')
     assert.ok(!topBorder().includes('Quote'), 'no badge without quotes')
 
     h.app.quoteStore.add('引用一')
     h.app.quoteStore.add('引用二')
     h.app.tui.renderNow()
-    assert.ok(statusText().includes('view quote (2) ⇧→'), statusText())
+    assert.ok(hintText().includes('view quote (2) ⇧→'), hintText())
     assert.ok(!topBorder().includes('Quote'), 'no redundant top border badge')
 
     h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
     h.app.quoteStore.remove(h.app.quoteStore.items[0]!.id)
     h.app.tui.renderNow()
-    assert.ok(!statusText().includes('view quote'), 'hint disappears when store emptied')
+    assert.ok(!hintText().includes('view quote'), 'hint disappears when store emptied')
   } finally {
     await h.app.dispose()
   }
@@ -404,9 +404,9 @@ test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, saves to lis
     await sleep(30)
     assert.equal(h.engine.sentTurns.length, 1, 'rapid double-Enter after Quote Mode does not fire turn')
 
-    // 底栏展示 view quote (1) ⇧→
-    const statusPlain = h.app.statusBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(statusPlain.includes('view quote (1) ⇧→') || statusPlain.includes('已存入 Quote #1'), statusPlain)
+    // 提示行展示 view quote (1) ⇧→ 或临时提示
+    const hintPlain = h.app.hintBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(hintPlain.includes('view quote (1) ⇧→') || hintPlain.includes('已存入 Quote #1'), hintPlain)
 
     // Esc 退出 Quote Mode
     clip = '第二行内容'
@@ -495,8 +495,8 @@ test('DshTuiApp: main empty Enter never sends quotes; typed text merges with sel
     assert.equal(h.engine.sentTurns[0]?.text, '> 引用原文\n\n评论体\n\n---\n\n请补充')
     assert.deepEqual(h.app.quoteStore.items.map((q) => q.quoteText), ['Q2'])
     assert.equal(h.app.quoteStore.items[0]?.selected, false)
-    const statusPlain = h.app.statusBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(statusPlain.includes('view quote (1) ⇧→'), statusPlain)
+    const hintPlain = h.app.hintBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(hintPlain.includes('view quote (1) ⇧→'), hintPlain)
     assert.ok(!stripTerminalSequences(h.app.editor.render(100)[0] ?? '').includes('Quote'))
     await waitFor(() => !h.app.isRunning, 2000, 'turn done')
   } finally {
@@ -638,8 +638,8 @@ test('DshTuiApp: clipboard quote truncation is surfaced in status bar hint (T6)'
   try {
     h.mt.emitInput('\x0c')
     assert.equal(h.app.isQuoteModeActive, true)
-    const statusPlain = h.app.statusBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(statusPlain.includes('截断') && statusPlain.includes('8000'), `expected truncation hint, got:\n${statusPlain}`)
+    const hintPlain = h.app.hintBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(hintPlain.includes('截断') && hintPlain.includes('8000'), `expected truncation hint, got:\n${hintPlain}`)
   } finally {
     await h.app.dispose()
   }

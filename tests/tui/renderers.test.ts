@@ -27,11 +27,14 @@ import { BannerHeader } from '../../dist/tui/banner.js'
 import type { ProcessPhaseBlock } from '../../dist/tui/process-store.js'
 import {
   StatusBar,
+  HintBar,
   StatusDetailView,
   McpStatusView,
   formatContextLabel,
   formatPlanLabel,
-  renderContextProgressBar,
+  formatHomeRelativePath,
+  formatCacheHitLabel,
+  truncatePathLabel,
 } from '../../dist/tui/status-bar.js'
 import {
   ApprovalCard,
@@ -164,20 +167,15 @@ test('AltScreen budget reserves >=1 ScrollView row for rows 2..40 and StatusBar 
             planMode: true,
             mode: 'ptc',
             contextPercent: 85,
+            cacheHitPercent: 86,
           })
           bar.setMaxRows(b.statusBarRows)
-          bar.setRunning(true)
-          bar.setHasProcessDetails(true)
-          bar.setQuoteCount(2)
           for (const w of widths) {
             for (const compact of [false, true]) {
               bar.setCompact(compact)
-              bar.setHint('再按一次 Ctrl+C 退出 · 已排队 2 条后续消息')
-              const withHint = bar.render(w)
-              assert.ok(withHint.length <= b.statusBarRows, `rows=${rows} w=${w} compact=${compact} exceeds statusBarRows`)
-              assertWidths(withHint, w, `statusbar rows=${rows} w=${w} compact=${compact}`)
-              bar.setHint(null)
-              assertWidths(bar.render(w), w, `statusbar idle rows=${rows} w=${w}`)
+              const lines = bar.render(w)
+              assert.ok(lines.length <= b.statusBarRows, `rows=${rows} w=${w} compact=${compact} exceeds statusBarRows`)
+              assertWidths(lines, w, `statusbar rows=${rows} w=${w} compact=${compact}`)
             }
           }
         }
@@ -248,133 +246,139 @@ test('LiveActivityBar maxRows setting, activeCount and clear semantics', () => {
   assert.equal(box.render(80).length, 0)
 })
 
-test('StatusBar 2-row layout, permission/plan/mode badges, adaptive context bar and compact fallback', () => {
-  const bar = new StatusBar({ ...status, permission: 'auto', mode: 'standard', planMode: false })
-  assert.equal(bar.render(120).length, 2)
-  const idleLines = bar.render(120)
-  const idleRow1 = stripTerminalSequences(idleLines[0] ?? '')
-  const idleRow2 = stripTerminalSequences(idleLines[1] ?? '')
-  assert.ok(idleRow1.startsWith('  mock-pro · medium · main mock-repo'), idleRow1)
-  assert.ok(!idleRow1.includes('▶▶'), `permission badge must not have double arrow: ${idleRow1}`)
-  assert.ok(/(^|\s)auto(\s|$)/.test(idleRow1), `auto permission label visible: ${idleRow1}`)
-  for (const perm of ['workspace-write', 'read-only', 'danger-full-access'] as const) {
-    bar.setStatus({ ...status, permission: perm })
-    const permRow1 = stripTerminalSequences(bar.render(120)[0] ?? '')
-    assert.ok(!permRow1.includes('▶▶'), `no double arrow for ${perm}: ${permRow1}`)
-    assert.ok(permRow1.includes(perm), `${perm} label present: ${permRow1}`)
+test('StatusBar single-line, two-row wrap, cache hit, compact priority and home-relative paths', () => {
+  const home = '/Users/tester'
+  const base: StatusSnapshot = {
+    ...status,
+    model: 'deepseek-chat',
+    effort: 'high',
+    permission: 'auto',
+    mode: 'standard',
+    planMode: false,
+    branch: 'main',
+    cwd: '/Users/tester/projects/dsh-cli',
+    cacheHitPercent: 86.4,
   }
-  bar.setStatus({ ...status, permission: 'auto' })
-  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').endsWith('auto  '), 'wide row 1 keeps 2-space right safety margin')
-  assert.ok(stripTerminalSequences(bar.render(120)[1] ?? '').endsWith('  '), 'wide row 2 keeps 2-space right safety margin')
-  assert.ok(!idleRow1.includes('plan'), 'plan label must be hidden when planMode is off')
-  assert.ok(!idleRow1.includes('standard'), 'default standard mode must not show a mode badge')
-  assert.ok(!idleRow2.includes('ctrl+t 展开过程'), `blank session hides the ctrl+t hint: ${idleRow2}`)
-  assert.ok(/context [▯]{10}/.test(idleRow2), idleRow2)
-  bar.setHasProcessDetails(true)
-  const processRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
-  assert.ok(processRow2.includes('ctrl+t 展开过程'), `process details show the ctrl+t hint: ${processRow2}`)
-  assert.ok(/context [▯]{10}/.test(processRow2), processRow2)
+  const bar = new StatusBar(base, { homeDir: home })
+  assert.equal(bar.render(120).length, 1, 'wide content fits on a single line')
+  const one = stripTerminalSequences(bar.render(120)[0] ?? '')
+  assert.ok(one.startsWith('  deepseek-chat · high · main ~/projects/dsh-cli'), one)
+  assert.ok(one.includes('auto · cache hit 86%'), one)
+  assert.ok(!one.includes('context'), 'context display removed from bottom bar')
+  assert.ok(one.endsWith('  '), 'wide line keeps right safety margin')
+
+  // Cache hit unavailable / unreported is explicit and never ambiguous.
+  bar.setStatus({ ...base, cacheHitPercent: undefined })
+  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('cache hit --'))
+  assert.equal(formatCacheHitLabel(undefined), 'cache hit --')
+  assert.equal(formatCacheHitLabel({ ...base, cacheHitPercent: 86 }), 'cache hit 86%')
+  assert.equal(formatCacheHitLabel({ ...base, cacheHitPercent: 99.99 }), 'cache hit 99.9%')
+  bar.setStatus(base)
+
+  // Narrow width moves branch + path to row two as a whole instead of truncating first.
+  const narrow = bar.render(52)
+  assert.equal(narrow.length, 2)
+  const rowOne = stripTerminalSequences(narrow[0] ?? '')
+  const rowTwo = stripTerminalSequences(narrow[1] ?? '')
+  assert.ok(rowOne.includes('deepseek-chat') && rowOne.includes('auto'), rowOne)
+  assert.equal(rowTwo, '  main ~/projects/dsh-cli', 'branch and path stay together on row two')
+  assert.ok(!rowOne.includes('~/projects'), rowOne)
+
+  // Very long paths truncate from the middle preserving ~/ and the tail directory.
+  bar.setStatus({ ...base, cwd: '/Users/tester/very/long/nested/deep/inside/directory/repo' })
+  for (const w of [1, 2, 3, 20, 32, 40, 52, 80, 120]) {
+    const lines = bar.render(w)
+    assert.ok(lines.length <= 2)
+    assertWidths(lines, w, `statusbar 2-row w=${w}`)
+    const plain = lines.map(stripTerminalSequences).join('\n')
+    assert.ok(!plain.includes('context'), 'no context label at any width')
+    assert.ok(!plain.includes('ctrl+t'), 'no hints in bottom bar')
+    assert.ok(!plain.includes('tok/s'), 'tok/s stays out of bottom bar')
+  }
+  bar.setStatus({ ...base, cwd: '/Users/tester/very/long/nested/deep/inside/directory/repo' })
+  const truncatedRow = stripTerminalSequences(bar.render(40)[1] ?? '')
+  assert.ok(truncatedRow.startsWith('  main ~/'), truncatedRow)
+  assert.ok(truncatedRow.includes('…/'), truncatedRow)
+  assert.ok(truncatedRow.includes('repo'), truncatedRow)
+
+  // Worktree marker is preserved ahead of the home-relative path.
+  bar.setStatus({
+    ...base,
+    worktreePath: '/Users/tester/worktrees/dsh-cli-feature',
+    cwd: '/Users/tester/worktrees/dsh-cli-feature',
+  })
+  const wt = stripTerminalSequences(bar.render(120)[0] ?? '')
+  assert.ok(wt.includes('wt:dsh-cli-feature ~/worktrees/dsh-cli-feature'), wt)
+
+  // Permission/plan/mode badge colors remain.
+  bar.setStatus({ ...base, permission: 'auto', planMode: true, mode: 'ptc' })
+  const badgeRaw = bar.render(120)[0] ?? ''
+  const badgeText = stripTerminalSequences(badgeRaw)
+  assert.ok(badgeText.includes('auto · plan · ptc'), badgeText)
+  assert.ok(badgeRaw.includes('38;2;192;132;252'), 'plan badge uses purple truecolor highlight')
+  assert.ok(!badgeText.includes('queued'))
+  assert.equal(formatPlanLabel({ ...base, planMode: false, planPending: true }), 'plan(queued)')
+
+  // Compact one-row fallback follows model -> badges -> path priority and drops cache hit whole.
+  const compact = new StatusBar({ ...base, cwd: '/Users/tester/very/long/nested/repo' }, { homeDir: home })
+  compact.setMaxRows(1)
+  const compactWide = stripTerminalSequences(compact.render(120)[0] ?? '')
+  assert.ok(compactWide.includes('deepseek-chat'), compactWide)
+  assert.ok(compactWide.includes('auto'), compactWide)
+  assert.ok(compactWide.includes('~/very/long/nested/repo'), compactWide)
+  assert.ok(compactWide.includes('cache hit 86%'), compactWide)
+  assert.equal(compact.render(44).length, 1)
+  const compactNarrow = stripTerminalSequences(compact.render(44)[0] ?? '')
+  assert.ok(compactNarrow.includes('deepseek-chat'), compactNarrow)
+  assert.ok(compactNarrow.includes('auto'), compactNarrow)
+  assert.ok(!compactNarrow.includes('cache hit'), 'narrow compact drops cache hit as a whole item')
+  assert.ok(!/cache hit \d*…/.test(compactNarrow))
+  const tiny = stripTerminalSequences(compact.render(18)[0] ?? '')
+  assert.ok(tiny.includes('deepseek-chat'), tiny)
+  assert.ok(tiny.length <= 18)
+  compact.setMaxRows(2)
+  compact.setCompact(true)
+  assert.equal(compact.render(80).length, 1, 'explicit compact stays one row')
+  compact.setCompact(false)
+  for (const w of [1, 2, 3, 20, 32, 40, 80, 120]) {
+    compact.setMaxRows(2)
+    assertWidths(compact.render(w), w, `statusbar wrap w=${w}`)
+    compact.setMaxRows(1)
+    assertWidths(compact.render(w), w, `statusbar compact w=${w}`)
+  }
+
+  // Path helpers: home boundary, exact home, absolute paths elsewhere, middle truncation.
+  assert.equal(formatHomeRelativePath('/Users/tester', home), '~')
+  assert.equal(formatHomeRelativePath('/Users/tester/a/b', home), '~/a/b')
+  assert.equal(formatHomeRelativePath('/Users/tester2/a', home), '/Users/tester2/a')
+  assert.equal(formatHomeRelativePath('/tmp/work', home), '/tmp/work')
+  assert.equal(truncatePathLabel('~/work/very-long-directory/repo', 18), '~/…/repo')
+  assert.ok(visibleWidth(truncatePathLabel('~/超长目录名称/末尾目录', 12)) <= 12)
   assert.equal(formatContextLabel(status), 'ctx --')
   assert.equal(formatPlanLabel({ ...status, planMode: false }), '')
 
-  // Non-standard mode shows badge on row 1 right
-  bar.setStatus({ ...status, permission: 'auto', mode: 'ptc', planMode: false })
-  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('ptc'))
-
-  // Plan queued / active renders side-by-side with permission in purple (#c084fc -> 38;2;192;132;252)
-  bar.setStatus({ ...status, permission: 'auto', mode: 'standard', planMode: false, planPending: true })
-  assert.equal(formatPlanLabel({ ...status, planMode: false, planPending: true }), 'plan(queued)')
-  const queuedRaw = bar.render(120)[0] ?? ''
-  assert.ok(stripTerminalSequences(queuedRaw).includes('plan(queued)'))
-  assert.ok(queuedRaw.includes('38;2;192;132;252'), 'plan badge uses purple truecolor highlight')
-
-  bar.setStatus({ ...status, permission: 'auto', mode: 'ptc', planMode: true, planPending: false })
-  const committedLines = bar.render(120)
-  const committedRow1 = committedLines[0] ?? ''
-  const committedText = stripTerminalSequences(committedRow1)
-  assert.ok(!committedText.includes('queued'))
-  assert.ok(!committedText.includes('▶▶'), committedText)
-  assert.ok(committedText.includes('auto · plan · ptc'), committedText)
-  assert.ok(committedRow1.includes('38;2;192;132;252'), 'active plan badge uses purple truecolor highlight')
-  assert.equal(committedLines.length, 2)
-
-  // CTX tiers
-  const unknownBar = renderContextProgressBar({ ...status, contextPercent: undefined, contextWindow: undefined, contextTokens: undefined })
-  assert.equal(stripTerminalSequences(unknownBar), '▯'.repeat(10))
-  const lowBar = renderContextProgressBar({ ...status, contextPercent: 40 })
-  assert.equal(stripTerminalSequences(lowBar), '▮'.repeat(4) + '▯'.repeat(6))
-  assert.ok(lowBar.includes('\x1b['), 'low tier colored')
-  const midBar = renderContextProgressBar({ ...status, contextPercent: 80 })
-  assert.equal(stripTerminalSegmentsCount(midBar, '▮'), 8)
-  assert.ok(midBar.includes('38;5;3m'), '70-89% warm amber')
-  const highBar = renderContextProgressBar({ ...status, contextPercent: 95 })
-  assert.ok(highBar.includes('38;5;1m'), '>= 90% alert red')
-  const tokenPctBar = renderContextProgressBar({ ...status, contextPercent: undefined, contextTokens: 50, contextWindow: 100 })
-  assert.equal(stripTerminalSegmentsCount(tokenPctBar, '▮'), 5)
-
-  // Instant hint replaces row 2 left without squeezing right context bar
-  bar.setStatus({ ...status, contextPercent: 40 })
-  bar.setHint('再按一次 Ctrl+C 退出')
-  const hintRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
-  assert.ok(hintRow2.includes('再按一次 Ctrl+C 退出'), hintRow2)
-  assert.ok(/context [▮]{4}[▯]{6}/.test(hintRow2), hintRow2)
-  assert.ok(!hintRow2.includes('ctrl+t 展开过程'), 'hint temporarily replaces the left ctrl+t hint')
-  bar.setHint(null)
-
-  // Wide viewport shows full context label, narrow degrades to ctx while keeping the bar intact
-  const wideRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
-  assert.ok(wideRow2.includes('ctrl+t 展开过程'), wideRow2)
-  assert.ok(/context [▮]{4}[▯]{6}/.test(wideRow2), wideRow2)
-  const narrowRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
-  assert.ok(narrowRow2.includes('ctrl+t 展开过程'), narrowRow2)
-  assert.ok(narrowRow2.includes('ctx '), narrowRow2)
-  assert.ok(!narrowRow2.includes('context'), narrowRow2)
-  assert.ok(/[▮]{4}[▯]{6}/.test(narrowRow2), `narrow right bar never clipped: ${narrowRow2}`)
-  bar.setHint('再按一次 Ctrl+C 退出')
-  const narrowHintRow2 = stripTerminalSequences(bar.render(32)[1] ?? '')
-  assert.ok(narrowHintRow2.includes('ctx '), narrowHintRow2)
-  assert.ok(/[▮]{4}[▯]{6}/.test(narrowHintRow2), 'hint never squeezes the right progress bar')
-  assert.ok(!narrowHintRow2.includes('ctrl+t 展开过程'))
-  bar.setHint(null)
-  bar.setCompact(true)
-  assert.equal(bar.render(80).length, 1)
-  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('mock-pro'))
-  bar.setCompact(false)
-  assert.equal(bar.render(80).length, 2)
-  bar.setHasProcessDetails(false)
-  const clearedRow2 = stripTerminalSequences(bar.render(120)[1] ?? '')
-  assert.ok(!clearedRow2.includes('ctrl+t 展开过程'), 'hint hides again when process details are cleared')
-  assert.ok(/context [▮]{4}[▯]{6}/.test(clearedRow2), 'context bar still renders without the ctrl+t hint')
-  bar.setMaxRows(1)
-  assert.equal(bar.render(80).length, 1)
-  bar.setMaxRows(2)
-  assert.equal(bar.render(80).length, 2)
-
-  const narrow = new StatusBar({
-    ...status,
-    model: 'super-long-model-name-超长模型',
-    cwd: '/Users/teatao/Projects/very-long-directory-name/deepseek-harness',
-    branch: 'feat/very-long-branch-name-分支',
-    permission: 'danger-full-access',
-    planMode: true,
-    mode: 'ptc',
-    contextPercent: 92,
-  })
-  narrow.setHint('已排队 3 条后续消息 · 再按一次 Ctrl+C 退出')
-  for (const w of [1, 2, 3, 20, 32, 40, 80, 120]) {
-    assertWidths(narrow.render(w), w, `statusbar 2-row w=${w}`)
-    assert.equal(narrow.render(w).length, 2)
-    narrow.setCompact(true)
-    assertWidths(narrow.render(w), w, `statusbar compact w=${w}`)
-    assert.equal(narrow.render(w).length, 1)
-    narrow.setCompact(false)
-    narrow.setMaxRows(1)
-    assertWidths(narrow.render(w), w, `statusbar maxRows=1 w=${w}`)
-    narrow.setMaxRows(2)
-  }
   assertWidths(new StatusDetailView(status, init).render(40), 40, 'statusDetail')
   const mcpLines = new McpStatusView(init.mcpServers).render(120).map(stripTerminalSequences).join('\n')
   assert.ok(mcpLines.includes('credential not ready'), 'MCP lastError surfaced')
+})
+
+test('HintBar renders contextual and transient hints outside the bottom bar', () => {
+  const hint = new HintBar()
+  assert.deepEqual(hint.render(80), [''], 'empty hint row keeps its single reserved row to avoid layout jumps')
+  hint.setQuoteCount(2)
+  assert.ok(stripTerminalSequences(hint.render(80)[0] ?? '').includes('view quote (2) ⇧→'))
+  hint.setHint('再按一次 Ctrl+C 退出')
+  const line = stripTerminalSequences(hint.render(80)[0] ?? '')
+  assert.ok(line.includes('再按一次 Ctrl+C 退出'))
+  assert.ok(!line.includes('view quote'), 'transient hint reuses the same row')
+  hint.setHint(null)
+  assert.ok(stripTerminalSequences(hint.render(80)[0] ?? '').includes('view quote (2)'))
+  hint.setMaxRows(0)
+  assert.deepEqual(hint.render(80), [])
+  hint.setMaxRows(1)
+  for (const w of [1, 2, 3, 20, 40, 80, 120]) {
+    assertWidths(hint.render(w), w, `hint bar w=${w}`)
+  }
 })
 
 test('ApprovalCard safely renders localized displayReason and reason objects', () => {
@@ -414,10 +418,6 @@ test('ApprovalCard safely renders localized displayReason and reason objects', (
   )
   assert.doesNotThrow(() => nonString.render(80))
 })
-
-function stripTerminalSegmentsCount(ansiLine: string, ch: string): number {
-  return (stripTerminalSequences(ansiLine).match(new RegExp(ch, 'g')) ?? []).length
-}
 
 test('FileDiffComponent renders path header and +/- colored lines', () => {
   const comp = new FileDiffComponent([{ path: 'README.md', oldText: 'old line', newText: 'new line' }])
@@ -945,7 +945,9 @@ test('LiveActivityBar holds the last activity for 3s before Waiting… and switc
   bar.setMaxRows(10)
 
   bar.assistantDelta('正式回答开始')
-  assert.equal(bar.render(80).length, 0, 'assistant body output collapses the waiting row')
+  const responding = stripTerminalSequences(bar.render(80)[0] ?? '')
+  assert.ok(responding.includes('Responding'), responding)
+  assert.ok(responding.includes('~') && responding.includes('tok/s'), `live generation estimate shown: ${responding}`)
   bar.setRunning(false)
   assert.equal(bar.render(80).length, 0, 'turn.finished hides the activity row')
   bar.setRunning(true)
@@ -1104,7 +1106,8 @@ test('LiveActivityBar.discardUnstartedToolDeltas clears attempt residue but keep
   assert.ok(!afterThinking.includes('obsolete'), afterThinking)
 
   bar.assistantDelta('old assistant output')
-  assert.equal(bar.render(80).length, 0)
+  assert.equal(bar.render(80).length, 1)
+  assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Responding'))
   bar.discardUnstartedToolDeltas()
   assert.equal(internal.assistantOutputSeen, false)
   assert.ok(stripTerminalSequences(bar.render(80)[0] ?? '').includes('Waiting…'))

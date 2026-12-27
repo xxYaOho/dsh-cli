@@ -10,7 +10,7 @@ import {
 import type { FileDiff, HistoryToolEntry } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
 import { countDiffStats, computeLineChanges } from './diff-lines.js'
-import type { ProcessPhaseBlock } from './process-store.js'
+import { foldProcessStepsForDisplay, type ProcessPhaseBlock, type ProcessTurnRecord } from './process-store.js'
 import {
   advanceWavePhase,
   classifyToolActivity,
@@ -19,6 +19,7 @@ import {
   renderShimmerLabel,
   type ActivityGroup,
 } from './activity-wave.js'
+import { formatTokensPerSecond } from './status-bar.js'
 import { markdownTheme, paint, semantic } from './theme.js'
 
 export { computeLineChanges, type DiffLine } from './diff-lines.js'
@@ -269,23 +270,198 @@ function formatToolFailure(tool: HistoryToolEntry): string {
   return `${head}: ${formatFailureDetail(tool)}`
 }
 
+export class ProcessRowView implements Component {
+  private lines: readonly string[]
+  private cachedWidth = -1
+  private cached: readonly string[] = []
+
+  constructor(lines: readonly string[] = []) {
+    this.lines = [...lines]
+  }
+
+  setLines(lines: readonly string[]): void {
+    this.lines = [...lines]
+    this.invalidate()
+  }
+
+  getLines(): readonly string[] {
+    return this.lines
+  }
+
+  invalidate(): void {
+    this.cachedWidth = -1
+  }
+
+  render(width: number): readonly string[] {
+    const w = Math.max(1, safeFloor(width, 1))
+    if (this.cachedWidth === w) return this.cached
+    this.cachedWidth = w
+    this.cached = this.lines.map((line) => truncateToWidth(line, w, '…'))
+    return this.cached
+  }
+}
+
+function formatDurationCompact(durationMs: number | undefined): string {
+  if (durationMs === undefined || !Number.isFinite(durationMs)) return ''
+  if (durationMs < 1000) return '<1s'
+  return `${Math.max(1, Math.round(durationMs / 1000))}s`
+}
+
+function pastTenseVerb(verb: string): string {
+  switch (verb) {
+    case 'Reading':
+      return 'Read'
+    case 'Searching':
+      return 'Searched'
+    case 'Browsing':
+      return 'Browsed'
+    case 'Editing':
+      return 'Edited'
+    case 'Running':
+      return 'Ran'
+    case 'Calling':
+      return 'Called'
+    case 'Delegating':
+      return 'Delegated'
+    case 'Waiting':
+      return 'Waited'
+    default:
+      return verb
+  }
+}
+
+export function formatThinkingRow(active: boolean, durationMs: number | undefined, thinkingText: string): string {
+  const headline = extractThinkingHeadline(thinkingText)
+  const suffix = headline === undefined ? '' : ` · ${headline}`
+  if (active) return semantic.processMuted(`▸ Thinking…${suffix}`)
+  const duration = formatDurationCompact(durationMs)
+  return semantic.processMuted(`▸ Thought${duration === '' ? '' : ` ${duration}`}${suffix}`)
+}
+
+function previewToolOutputLines(tool: HistoryToolEntry, maxLines = 3): string[] {
+  const name = tool.name.trim().toLowerCase()
+  const raw = tool.summary ?? ''
+  if (raw === '') return []
+  if (name === 'skill' && raw.includes('<skill_content')) return []
+  const lines = raw
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => line.replace(/\s+$/, ''))
+    .filter((line) => line.trim() !== '')
+  if (lines.length === 0) return []
+  const picked = (name === 'bash' || name === 'pwsh' || name === 'run_code')
+    ? lines.slice(-maxLines)
+    : lines.slice(0, maxLines)
+  return picked.map((line) => semantic.processMuted(`  ${line.length > 400 ? `${line.slice(0, 399)}…` : line}`))
+}
+
+/** Render one live/expanded tool row plus a bounded output preview. */
+export function formatToolRowLines(
+  tool: HistoryToolEntry,
+  options: { running?: boolean } = {},
+): string[] {
+  const activity = classifyToolActivity(tool.name, tool.argumentsJson ?? '')
+  const target = activity.target === undefined ? undefined : compactInline(activity.target, 160)
+  if (options.running === true) {
+    const label = target === undefined ? `${activity.verb} ${tool.name}` : `${activity.verb} ${target}`
+    return [semantic.processMuted(`• ${label}`)]
+  }
+  if (tool.finished === false || tool.ok !== true) {
+    return [paint(`✗ ${formatToolFailure(tool)}`, { color: 1 })]
+  }
+  const name = tool.name.trim().toLowerCase()
+  if ((name === 'edit' || name === 'write' || name === 'apply_patch' || name === 'str_replace_editor')
+    && tool.diffs !== undefined && tool.diffs.length > 0) {
+    return formatEditedLines(tool.diffs)
+  }
+  const verb = pastTenseVerb(activity.verb)
+  const header = target === undefined
+    ? semantic.processMuted(`• ${verb} ${tool.name}`)
+    : semantic.processMuted(`• ${verb} ${target}`)
+  return [header, ...previewToolOutputLines(tool)]
+}
+
+function aggregateTurnPhase(turn: ProcessTurnRecord): ProcessPhaseBlock {
+  const phases = foldProcessStepsForDisplay(turn.steps)
+    .filter((block): block is ProcessPhaseBlock => block.kind === 'phase')
+  const counts = { commands: 0, reads: 0, searches: 0, skills: 0, tools: 0 }
+  const edits: HistoryToolEntry[] = []
+  const failures: HistoryToolEntry[] = []
+  let hadThinking = false
+  for (const phase of phases) {
+    hadThinking = hadThinking || phase.hadThinking
+    counts.commands += phase.counts.commands
+    counts.reads += phase.counts.reads
+    counts.searches += phase.counts.searches
+    counts.skills += phase.counts.skills
+    counts.tools += phase.counts.tools
+    edits.push(...phase.edits)
+    failures.push(...phase.failures)
+  }
+  return {
+    kind: 'phase',
+    hadThinking,
+    counts,
+    edits,
+    failures,
+  }
+}
+
+/** Single collapsed summary row for a completed turn (expandable via Ctrl+T). */
+export function formatTurnSummaryLine(turn: ProcessTurnRecord): string {
+  const aggregate = aggregateTurnPhase(turn)
+  const countParts: string[] = []
+  if (aggregate.counts.commands > 0) countParts.push(formatCount(aggregate.counts.commands, 'command', 'commands'))
+  if (aggregate.counts.reads > 0) countParts.push(formatCount(aggregate.counts.reads, 'read', 'reads'))
+  if (aggregate.counts.searches > 0) countParts.push(formatCount(aggregate.counts.searches, 'search', 'searches'))
+  if (aggregate.counts.skills > 0) countParts.push(formatCount(aggregate.counts.skills, 'skill', 'skills'))
+  if (aggregate.counts.tools > 0) countParts.push(formatCount(aggregate.counts.tools, 'tool', 'tools'))
+  if (aggregate.edits.length > 0) countParts.push(formatCount(aggregate.edits.length, 'edit', 'edits'))
+  if (aggregate.failures.length > 0) countParts.push(`${aggregate.failures.length} failed`)
+  const hasTools = countParts.length > 0
+  const durationMs = turn.endedAt !== undefined && turn.startedAt > 0
+    ? Math.max(0, turn.endedAt - turn.startedAt)
+    : undefined
+  const duration = formatDurationCompact(durationMs)
+  const label = aggregate.hadThinking && !hasTools ? 'Thought' : 'Worked'
+  const speed = turn.metrics?.tokensPerSecond
+  const speedPart = typeof speed === 'number' && Number.isFinite(speed) && speed > 0
+    ? ` · ${formatTokensPerSecond(speed)} tok/s`
+    : ''
+  const details = countParts.length > 0 ? ` · ${countParts.join(' · ')}` : ''
+  return `▸ ${label}${duration === '' ? '' : ` ${duration}`}${speedPart}${details} · ctrl+t 过程`
+}
+
+export function createTurnSummaryView(turn: ProcessTurnRecord): Component {
+  return new ImmutableBlock([semantic.processMuted(formatTurnSummaryLine(turn))], false)
+}
+
 export class TranscriptContainer extends Container {
   private logicalBlocks = 0
   private lastLogicalKind: 'content' | 'process' | null = null
-  private readonly logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
+  private logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
 
   get blockCount(): number {
     return this.logicalBlocks
   }
 
-  private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
-    if (this.logicalBlocks > 0 && !(this.lastLogicalKind === 'process' && kind === 'process')) {
-      this.addChild(new BlankSeparatorBlock())
+  private rebuild(): void {
+    super.clear()
+    let lastKind: 'content' | 'process' | null = null
+    for (const entry of this.logicalEntries) {
+      if (lastKind !== null && !(lastKind === 'process' && entry.kind === 'process')) {
+        this.addChild(new BlankSeparatorBlock())
+      }
+      this.addChild(entry.view)
+      lastKind = entry.kind
     }
-    this.addChild(view)
+    this.logicalBlocks = this.logicalEntries.length
+    this.lastLogicalKind = lastKind
+  }
+
+  private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
     this.logicalEntries.push({ view, kind })
-    this.logicalBlocks += 1
-    this.lastLogicalKind = kind
+    this.rebuild()
   }
 
   appendBanner(banner: BannerHeader): void {
@@ -298,32 +474,49 @@ export class TranscriptContainer extends Container {
   }
 
   override clear(): void {
-    super.clear()
-    this.logicalEntries.length = 0
+    this.logicalEntries = []
     this.logicalBlocks = 0
     this.lastLogicalKind = null
+    this.rebuild()
+  }
+
+  removeLogical(view: Component): boolean {
+    const index = this.logicalEntries.findIndex((entry) => entry.view === view)
+    if (index === -1) return false
+    this.logicalEntries.splice(index, 1)
+    this.rebuild()
+    return true
   }
 
   removeAssistantMarkdown(block: Component): boolean {
-    const index = this.logicalEntries.findIndex((entry) => entry.view === block)
-    if (index === -1) return false
-    this.logicalEntries.splice(index, 1)
-    super.clear()
-    let lastKind: 'content' | 'process' | null = null
-    for (const entry of this.logicalEntries) {
-      if (lastKind !== null && !(lastKind === 'process' && entry.kind === 'process')) {
-        this.addChild(new BlankSeparatorBlock())
+    return this.removeLogical(block)
+  }
+
+  collapseProcessViews(views: readonly Component[], replacement: Component): boolean {
+    const targets = new Set(views)
+    const firstIndex = this.logicalEntries.findIndex((entry) => targets.has(entry.view))
+    if (firstIndex === -1) return false
+    const nextEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
+    for (let index = 0; index < this.logicalEntries.length; index += 1) {
+      const entry = this.logicalEntries[index]!
+      if (targets.has(entry.view)) {
+        if (index === firstIndex) nextEntries.push({ view: replacement, kind: 'process' })
+        continue
       }
-      this.addChild(entry.view)
-      lastKind = entry.kind
+      nextEntries.push(entry)
     }
-    this.logicalBlocks = this.logicalEntries.length
-    this.lastLogicalKind = lastKind
+    this.logicalEntries = nextEntries
+    this.rebuild()
     return true
   }
 
   appendView(view: Component): void {
     this.appendLogical(view)
+  }
+
+  appendProcessRow(view: Component): Component {
+    this.appendLogical(view, 'process')
+    return view
   }
 
   appendUserMessage(text: string): Component {
@@ -434,6 +627,64 @@ export interface LiveActivityBarOptions {
   now?: () => number
 }
 
+function countCodePoints(text: string): number {
+  let count = 0
+  for (const _char of text) count += 1
+  return count
+}
+
+function heuristicTokens(text: string): number {
+  let tokens = 0
+  for (const char of text) {
+    const code = char.codePointAt(0) ?? 0
+    tokens += code <= 0x7f ? 0.25 : 0.7
+  }
+  return tokens
+}
+
+/** Smoothed sliding-window output token rate estimate for the live status row. */
+export class TokenRateEstimator {
+  static readonly WINDOW_MS = 2500
+  private samples: Array<{ at: number; tokens: number }> = []
+  private tokensPerChar: number | null = null
+
+  resetSamples(): void {
+    this.samples = []
+  }
+
+  record(text: string, at: number): void {
+    if (text === '') return
+    const chars = countCodePoints(text)
+    const tokens = this.tokensPerChar === null ? heuristicTokens(text) : chars * this.tokensPerChar
+    this.samples.push({ at, tokens })
+    this.prune(at)
+  }
+
+  calibrate(outputTokens: number, totalChars: number): void {
+    if (!Number.isFinite(outputTokens) || outputTokens <= 0 || totalChars <= 0) return
+    this.tokensPerChar = Math.max(0.05, Math.min(2.5, outputTokens / totalChars))
+  }
+
+  rate(at: number): number | undefined {
+    this.prune(at)
+    if (this.samples.length === 0) return undefined
+    const oldest = this.samples[0]?.at ?? at
+    const spanMs = Math.max(1000, Math.min(TokenRateEstimator.WINDOW_MS, at - oldest))
+    if (spanMs <= 0) return undefined
+    let tokens = 0
+    for (const sample of this.samples) tokens += sample.tokens
+    const rate = tokens / (spanMs / 1000)
+    return Number.isFinite(rate) && rate > 0 ? rate : undefined
+  }
+
+  private prune(at: number): void {
+    const cutoff = at - TokenRateEstimator.WINDOW_MS
+    while (this.samples.length > 0 && (this.samples[0]?.at ?? 0) < cutoff) {
+      this.samples.shift()
+    }
+  }
+}
+
 export const WAITING_HOLD_MS = 3000
 const CALM_MIX_STEP = 0.18
 
@@ -474,6 +725,11 @@ export class LiveActivityBar implements Component {
   private idleSinceMs: number | null = null
   private wavePhase = 0
   private calmMix = 0
+  private readonly rateEstimator = new TokenRateEstimator()
+  private turnOutputChars = 0
+  private lastAssistantDeltaAt = 0
+  private speedCachedAt = Number.NEGATIVE_INFINITY
+  private speedCachedRate: number | undefined = undefined
 
   constructor(options: LiveActivityBarOptions = {}) {
     this.now = options.now ?? Date.now
@@ -495,6 +751,10 @@ export class LiveActivityBar implements Component {
     if (callId === '') return
     const prev = this.active.get(callId)
     const nowMs = this.now()
+    if (prev === undefined) {
+      this.rateEstimator.resetSamples()
+      this.assistantOutputSeen = false
+    }
     const next: ActiveToolState = {
       callId,
       name: name ?? prev?.name ?? 'tool',
@@ -514,6 +774,8 @@ export class LiveActivityBar implements Component {
     if (callId === '') return
     const prev = this.active.get(callId)
     const nowMs = this.now()
+    this.rateEstimator.resetSamples()
+    this.assistantOutputSeen = false
     const next: ActiveToolState = {
       callId,
       name,
@@ -569,6 +831,8 @@ export class LiveActivityBar implements Component {
     if (!this.thinkingActive) this.thinkingStartedAt = nowMs
     this.thinkingActive = true
     this.thinkingText = (this.thinkingText + text).slice(-20000)
+    this.turnOutputChars += countCodePoints(text)
+    this.rateEstimator.record(text, nowMs)
     this.assistantOutputSeen = false
     this.idleSinceMs = nowMs
     const headline = extractThinkingHeadline(this.thinkingText)
@@ -605,13 +869,24 @@ export class LiveActivityBar implements Component {
 
   assistantDelta(text: string): void {
     if (text === '') return
+    const nowMs = this.now()
     this.assistantOutputSeen = true
     this.thinkingActive = false
     this.thinkingText = ''
+    this.lastAssistantDeltaAt = nowMs
+    this.idleSinceMs = nowMs
+    this.heldActivity = null
+    this.turnOutputChars += countCodePoints(text)
+    this.rateEstimator.record(text, nowMs)
   }
 
   setAssistantOutput(seen = true): void {
     this.assistantOutputSeen = seen
+  }
+
+  /** Calibrate the next turn's live token estimate against exact provider usage. */
+  calibrateFromMetrics(outputTokens: number): void {
+    this.rateEstimator.calibrate(outputTokens, this.turnOutputChars)
   }
 
   setRunning(running: boolean): void {
@@ -625,6 +900,11 @@ export class LiveActivityBar implements Component {
       this.heldActivity = null
       this.heldToolCallId = null
       this.idleSinceMs = null
+      this.turnOutputChars = 0
+      this.lastAssistantDeltaAt = 0
+      this.rateEstimator.resetSamples()
+      this.speedCachedAt = Number.NEGATIVE_INFINITY
+      this.speedCachedRate = undefined
     }
     this.assistantOutputSeen = false
   }
@@ -642,9 +922,32 @@ export class LiveActivityBar implements Component {
     this.idleSinceMs = null
     this.wavePhase = 0
     this.calmMix = 0
+    this.turnOutputChars = 0
+    this.lastAssistantDeltaAt = 0
+    this.rateEstimator.resetSamples()
+    this.speedCachedAt = Number.NEGATIVE_INFINITY
+    this.speedCachedRate = undefined
   }
 
   invalidate(): void {}
+
+  private currentSpeed(nowMs: number): number | undefined {
+    const rate = this.rateEstimator.rate(nowMs)
+    if (rate === undefined) {
+      this.speedCachedAt = nowMs
+      this.speedCachedRate = undefined
+      return undefined
+    }
+    if (
+      this.speedCachedAt === Number.NEGATIVE_INFINITY
+      || nowMs - this.speedCachedAt >= 250
+      || this.speedCachedRate === undefined
+    ) {
+      this.speedCachedAt = nowMs
+      this.speedCachedRate = rate
+    }
+    return this.speedCachedRate
+  }
 
   private resolveActivity(nowMs: number): ResolvedActivity | null {
     if (this.active.size > 0) {
@@ -662,7 +965,17 @@ export class LiveActivityBar implements Component {
       }
     }
 
-    if (this.assistantOutputSeen) return null
+    if (this.assistantOutputSeen) {
+      if (!this.running) return null
+      if (this.lastAssistantDeltaAt > 0 && nowMs - this.lastAssistantDeltaAt < WAITING_HOLD_MS) {
+        return {
+          group: 'acting',
+          label: 'Responding',
+          startRef: this.turnStartedAt > 0 ? this.turnStartedAt : nowMs,
+          extraCount: 0,
+        }
+      }
+    }
 
     if (this.running) {
       if (
@@ -712,16 +1025,27 @@ export class LiveActivityBar implements Component {
 
     const tick = Math.max(0, Math.floor(nowMs / 80))
     const elapsedSec = Math.max(0, Math.floor((nowMs - activity.startRef) / 1000))
-    const parts: string[] = [
-      renderBeachSurfWaveAtPhase(this.wavePhase, activity.group, { calmMix: this.calmMix }),
-      renderShimmerLabel(activity.label, tick, activity.group),
-    ]
-    const cleanTarget = activity.target?.replace(/\s+/g, ' ').trim()
-    if (cleanTarget) parts.push(semantic.processMuted(cleanTarget))
-    if (activity.extraCount > 0) parts.push(semantic.processMuted(`(+${activity.extraCount})`))
-    parts.push(semantic.processMuted(`(${elapsedSec}s · esc to interrupt)`))
+    const wave = renderBeachSurfWaveAtPhase(this.wavePhase, activity.group, { calmMix: this.calmMix })
+    const label = renderShimmerLabel(activity.label, tick, activity.group)
+    const speed = this.active.size === 0 ? this.currentSpeed(nowMs) : undefined
+    let base = `${wave} ${label}`
+    if (speed !== undefined) base += ` | ${semantic.processMuted(`~${formatTokensPerSecond(speed)} tok/s`)}`
 
-    return [truncateToWidth(parts.join(' '), w, '')]
+    const cleanTarget = activity.target?.replace(/\s+/g, ' ').trim()
+    const extra = activity.extraCount > 0 ? `(+${activity.extraCount})` : ''
+    const targetText = [cleanTarget, extra].filter((part): part is string => part !== undefined && part !== '').join(' ')
+    const timerStyled = semantic.processMuted(`(${elapsedSec}s · esc to interrupt)`)
+    let targetSegment = ''
+    if (targetText !== '') {
+      const spaceOnly = activity.label.endsWith('·')
+      const separator = spaceOnly ? ' ' : ' | '
+      const targetBudget = w - visibleWidth(base) - visibleWidth(timerStyled) - separator.length - 2
+      if (targetBudget >= 2) {
+        targetSegment = `${separator}${semantic.processMuted(truncateToWidth(targetText, targetBudget, '…'))}`
+      }
+    }
+    const line = `${base}${targetSegment} ${timerStyled}`
+    return [truncateToWidth(line, w, '')]
   }
 }
 

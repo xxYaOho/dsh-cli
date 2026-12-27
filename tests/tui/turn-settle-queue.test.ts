@@ -43,9 +43,9 @@ function screenPlain(app: DshTuiApp): string {
   return app.tui.getScreenLines().map((l) => stripTerminalSequences(l)).join('\n')
 }
 
-function statusBarPlain(app: DshTuiApp): string {
+function hintBarPlain(app: DshTuiApp): string {
   app.tui.renderNow()
-  return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+  return app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
 
 test('Message insert: Ctrl+Enter steers the running turn without consuming queued follow-ups, while Enter still queues', async () => {
@@ -84,7 +84,7 @@ test('Message insert: Ctrl+Enter steers the running turn without consuming queue
     assert.equal(h.app.queuedCount, 1, 'steer must leave local follow-up queue intact')
     assert.equal(h.app.isRunning, true, 'steer must not start a new turn')
     assert.ok(screenPlain(h.app).includes('插入到当前轮'), 'steered message stays visible in transcript')
-    assert.ok(statusBarPlain(h.app).includes('已插话'), 'status bar should acknowledge the inserted message')
+    assert.ok(hintBarPlain(h.app).includes('已插话'), 'hint bar should acknowledge the inserted message')
 
     h.app.editor.setText('再排一条')
     h.mt.emitInput('\r')
@@ -258,8 +258,8 @@ test('H1 safety: transport failure disconnect does NOT dispatch queued messages 
 
     assert.deepEqual(sendCalls, ['断连中的第一条'])
     assert.equal(h.app.queuedCount, 0)
-    const statusText = h.app.statusBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(statusText.includes('后端已断开'))
+    const hintText = h.app.hintBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(hintText.includes('后端已断开'), hintText)
   } finally {
     await h.app.dispose()
   }
