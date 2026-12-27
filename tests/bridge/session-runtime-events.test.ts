@@ -315,6 +315,47 @@ test('other sessions and session switches cannot leak attempt tracking', async (
   assert.notEqual(second.sessionId, h.sessionId)
 })
 
+test('turn/end metrics and session cache hit follow durable usage and reset across sessions', async () => {
+  const h = await createHarness()
+  const firstSession = h.session()
+  assert.equal(h.adapter.getCacheHitPercent?.(firstSession), undefined, 'fresh session has no cache reading')
+
+  turnStart(h, 1)
+  h.emitSession({ type: 'step/start', time: 1000, data: { turn: 1, step: 1 } })
+  h.emitSession({
+    type: 'assistant/message',
+    time: 1250,
+    data: {
+      turn: 1,
+      step: 1,
+      message: { role: 'assistant', content: [{ type: 'text', text: 'hi' }] },
+      stream: [{ type: 'text-chunks', time0: 1100, dt: [0], texts: ['hi', '!'] }],
+      usage: { inputTokens: 1000, outputTokens: 50, cacheReadTokens: 3000 },
+    },
+  })
+  assert.equal(h.adapter.getCacheHitPercent?.(firstSession), 75)
+
+  h.emitSession({ type: 'turn/end', time: 1500, data: { turn: 1, reason: { kind: 'completed' } } })
+  const finished = h.events.find((event) => event.kind === 'turn.finished')
+  assert.ok(finished !== undefined && finished.kind === 'turn.finished')
+  assert.deepEqual(finished.metrics, {
+    outputTokens: 50,
+    decodeMs: 150,
+    tokensPerSecond: 50 / 0.15,
+  })
+
+  h.events.length = 0
+  await h.adapter.create({ cwd: '/tmp/other-cwd' })
+  assert.equal(h.adapter.getCacheHitPercent?.(firstSession), undefined, 'previous session reading is not exposed')
+  assert.equal(h.adapter.getCacheHitPercent?.(h.session()), undefined, 'new session starts with no cache reading')
+
+  turnStart(h, 1)
+  h.emitSession({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  const noMetrics = h.events.find((event) => event.kind === 'turn.finished')
+  assert.ok(noMetrics !== undefined && noMetrics.kind === 'turn.finished')
+  assert.equal(noMetrics.metrics, undefined, 'turn without timed output omits metrics')
+})
+
 test('compact emits refreshed status before resolving a successful result', async () => {
   const refreshed = baseStatus({ contextPercent: 42, contextTokens: 4200, contextWindow: 10000 })
   let releaseStatus!: () => void

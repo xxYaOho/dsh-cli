@@ -1,12 +1,10 @@
+import os from 'node:os'
 import { truncateToWidth, visibleWidth, type Component } from '@earendil-works/pi-tui'
 import type { McpServerStatus, RuntimeInitResult, StatusSnapshot } from '../protocol/types.js'
 import { paint, paintTruecolor, semantic } from './theme.js'
 
-export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'] as const
-
 const PLAN_PURPLE_HEX = '#c084fc'
 const AUTO_AMBER_HEX = '#f0b429'
-const CTX_BAR_CELLS = 10
 
 export function formatContextLabel(status: StatusSnapshot): string {
   if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
@@ -28,31 +26,33 @@ export function formatPlanLabel(status: StatusSnapshot): string {
   return status.planMode ? 'plan' : ''
 }
 
-function contextPercentValue(status: StatusSnapshot): number | null {
-  if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
-    return status.contextPercent
-  }
-  if (
-    typeof status.contextTokens === 'number' &&
-    typeof status.contextWindow === 'number' &&
-    status.contextWindow > 0
-  ) {
-    return (status.contextTokens / status.contextWindow) * 100
-  }
-  return null
+/** Decode-throughput display: whole numbers from ten up, one decimal below. */
+export function formatTokensPerSecond(tps: number): string {
+  if (!Number.isFinite(tps)) return '--'
+  const clamped = Math.max(0, tps)
+  return clamped >= 10 ? String(Math.round(clamped)) : String(Math.round(clamped * 10) / 10)
 }
 
-export function renderContextProgressBar(status: StatusSnapshot): string {
-  const pct = contextPercentValue(status)
-  if (pct === null) return semantic.muted('▯'.repeat(CTX_BAR_CELLS))
-  const filled = Math.max(0, Math.min(CTX_BAR_CELLS, Math.round(pct / 10)))
-  const color = pct >= 90 ? 1 : pct >= 70 ? 3 : 4
-  const solid = filled > 0 ? paint('▮'.repeat(filled), { color }) : ''
-  const hollow = filled < CTX_BAR_CELLS ? paint('▯'.repeat(CTX_BAR_CELLS - filled), { color: 8 }) : ''
-  return solid + hollow
+/** Cache-hit share text without rounding a partial hit up to 100%. */
+export function formatCacheHitPercentValue(percent: number | undefined): string {
+  if (typeof percent !== 'number' || !Number.isFinite(percent) || percent < 0) return '--'
+  const clamped = Math.min(100, percent)
+  if (clamped === 100) return '100'
+  const rounded = Math.round(clamped)
+  if (rounded < 100) return String(rounded)
+  const tenths = Math.floor(clamped * 10) / 10
+  return tenths >= 100 ? '99.9' : tenths.toFixed(1)
 }
 
-function formatPermissionBadge(permission: string): string {
+export function formatCacheHitLabel(statusOrPercent: StatusSnapshot | number | undefined): string {
+  const percent = typeof statusOrPercent === 'number'
+    ? statusOrPercent
+    : statusOrPercent?.cacheHitPercent
+  const value = formatCacheHitPercentValue(percent)
+  return value === '--' ? 'cache hit --' : `cache hit ${value}%`
+}
+
+export function formatPermissionBadge(permission: string): string {
   switch (permission) {
     case 'auto':
       return paintTruecolor('auto', { color: AUTO_AMBER_HEX, bold: true })
@@ -81,6 +81,58 @@ function shortCwdLabel(cwd: string): string {
   return parts[parts.length - 1] ?? cwd
 }
 
+/** Convert a path under $HOME to `~/...`, keeping absolute paths outside home. */
+export function formatHomeRelativePath(cwd: string, home = os.homedir()): string {
+  const normalizedCwd = cwd.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
+  const normalizedHome = (home || '').replace(/\\/g, '/').replace(/\/+$/, '')
+  if (
+    normalizedHome.length > 1
+    && (normalizedCwd === normalizedHome || normalizedCwd.startsWith(`${normalizedHome}/`))
+  ) {
+    return `~${normalizedCwd.slice(normalizedHome.length)}`
+  }
+  return normalizedCwd
+}
+
+/**
+ * Truncate a path label from the middle while keeping `~/` (or leading `/`)
+ * and the tail directory so the reader still knows where they are.
+ */
+export function truncatePathLabel(label: string, maxWidth: number): string {
+  const w = Math.max(0, Math.floor(Number.isFinite(maxWidth) ? maxWidth : 0))
+  if (w <= 0) return ''
+  if (visibleWidth(label) <= w) return label
+  if (w === 1) return '…'
+  const prefix = label.startsWith('~/') ? '~/' : label.startsWith('/') ? '/' : ''
+  const rest = prefix === '' ? label : label.slice(prefix.length)
+  const segments = rest.split('/').filter((segment) => segment.length > 0)
+  if (segments.length === 0) return truncateToWidth(label, w, '…')
+  for (let count = segments.length - 1; count >= 1; count -= 1) {
+    const candidate = `${prefix}…/${segments.slice(-count).join('/')}`
+    if (visibleWidth(candidate) <= w) return candidate
+  }
+  const tail = `${prefix}…/${segments[segments.length - 1] ?? ''}`
+  return truncateToWidth(tail, w, '…')
+}
+
+function fitBranchPath(loc: string, pathLabel: string, budget: number): string {
+  const width = Math.max(0, Math.floor(Number.isFinite(budget) ? budget : 0))
+  if (width <= 0) return ''
+  const full = `${loc} ${pathLabel}`
+  if (visibleWidth(full) <= width) return full
+  const locWidth = visibleWidth(loc)
+  const pathBudget = width - locWidth - 1
+  if (pathBudget >= 4) {
+    return `${loc} ${truncatePathLabel(pathLabel, pathBudget)}`
+  }
+  const keptLoc = Math.max(0, Math.min(locWidth, width - 5))
+  const clippedLoc = keptLoc > 0 ? truncateToWidth(loc, keptLoc, '…') : ''
+  const keptPath = Math.max(1, width - visibleWidth(clippedLoc) - (clippedLoc === '' ? 0 : 1))
+  const clippedPath = truncatePathLabel(pathLabel, keptPath)
+  const combined = clippedLoc === '' ? clippedPath : `${clippedLoc} ${clippedPath}`
+  return truncateToWidth(combined, width, '…')
+}
+
 function joinLeftRight(left: string, right: string, w: number): string {
   const lw = visibleWidth(left)
   const rw = visibleWidth(right)
@@ -99,20 +151,33 @@ function joinLeftRight(left: string, right: string, w: number): string {
   return truncateToWidth(out, w, '')
 }
 
+function fitsLeftRight(left: string, right: string, w: number): boolean {
+  return visibleWidth(left) + visibleWidth(right) + 2 <= w
+}
+
+function plainBadgeGroup(status: StatusSnapshot): string {
+  const parts: string[] = [status.permission]
+  const planLabel = formatPlanLabel(status)
+  if (planLabel) parts.push(planLabel)
+  if (status.mode && status.mode !== 'standard') parts.push(status.mode)
+  return parts.join(' · ')
+}
+
+export interface StatusBarOptions {
+  homeDir?: string
+}
+
 export class StatusBar implements Component {
   private status: StatusSnapshot
-  private running = false
-  private spinnerIndex = 0
-  private hint: string | null = null
-  private hasProcessDetails = false
-  private quoteCount = 0
+  private readonly homeDir: string
   private compact = false
   private maxRows: number | undefined = undefined
   private cachedKey = ''
   private cached: readonly string[] = []
 
-  constructor(initial: StatusSnapshot) {
+  constructor(initial: StatusSnapshot, options: StatusBarOptions = {}) {
     this.status = { ...initial }
+    this.homeDir = options.homeDir ?? process.env.HOME ?? os.homedir()
   }
 
   setStatus(status: StatusSnapshot): void {
@@ -124,41 +189,11 @@ export class StatusBar implements Component {
     return { ...this.status }
   }
 
-  setRunning(running: boolean): void {
-    if (this.running !== running) {
-      this.running = running
-      this.invalidate()
-    }
-  }
-
-  advanceSpinner(): void {
-    this.spinnerIndex = (this.spinnerIndex + 1) % SPINNER_FRAMES.length
-    this.invalidate()
-  }
-
-  setHint(hint: string | null): void {
-    this.hint = hint
-    this.invalidate()
-  }
-
-  setHasProcessDetails(hasDetails: boolean): void {
-    if (this.hasProcessDetails !== hasDetails) {
-      this.hasProcessDetails = hasDetails
-      this.invalidate()
-    }
-  }
-
-  setQuoteCount(count: number): void {
-    const next = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0))
-    if (this.quoteCount !== next) {
-      this.quoteCount = next
-      this.invalidate()
-    }
-  }
-
   setCompact(compact: boolean): void {
-    this.compact = compact
-    this.invalidate()
+    if (this.compact !== compact) {
+      this.compact = compact
+      this.invalidate()
+    }
   }
 
   setMaxRows(maxRows: number): void {
@@ -179,56 +214,159 @@ export class StatusBar implements Component {
     return true
   }
 
-  private renderRowOne(w: number): string {
-    const effort = this.status.effort ?? '-'
-    const loc = this.status.worktreePath
+  private locLabel(): string {
+    return this.status.worktreePath
       ? `wt:${shortCwdLabel(this.status.worktreePath)}`
       : (this.status.branch ?? 'no-git')
+  }
+
+  private renderSingleLine(w: number): string | null {
     const sep = semantic.muted(' · ')
-    const left = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(effort)}${sep}${semantic.muted(loc)} ${semantic.muted(shortCwdLabel(this.status.cwd))}`
-    const right = formatBadgeGroup(this.status)
+    const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
+    const left = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(this.status.effort ?? '-')}${sep}${semantic.muted(this.locLabel())} ${semantic.muted(pathLabel)}`
+    const right = `${formatBadgeGroup(this.status)}${sep}${semantic.muted(formatCacheHitLabel(this.status))}`
+    if (!fitsLeftRight(left, right, w)) return null
     return joinLeftRight(left, right, w)
   }
 
-  private renderRowTwo(w: number): string {
-    let left = ''
-    if (this.hint) {
-      left = `  ${paint(this.hint, { color: 3 })}`
-    } else if (this.quoteCount > 0) {
-      const quoteHint = semantic.primary(`view quote (${this.quoteCount}) ⇧→`)
-      left = this.hasProcessDetails
-        ? `  ${quoteHint}${semantic.muted(' · ctrl+t 过程')}`
-        : `  ${quoteHint}`
-    } else if (this.hasProcessDetails) {
-      left = `  ${semantic.muted('ctrl+t 展开过程')}`
+  private renderTwoRows(w: number): readonly string[] {
+    const sep = semantic.muted(' · ')
+    const leftHead = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(this.status.effort ?? '-')}`
+    const leftModelOnly = `  ${paint(this.status.model, { bold: true })}`
+    const badgeGroup = formatBadgeGroup(this.status)
+    const cachePart = `${sep}${semantic.muted(formatCacheHitLabel(this.status))}`
+    const rightFull = `${badgeGroup}${cachePart}`
+    let rowOne: string
+    if (fitsLeftRight(leftHead, rightFull, w)) {
+      rowOne = joinLeftRight(leftHead, rightFull, w)
+    } else if (fitsLeftRight(leftHead, badgeGroup, w)) {
+      rowOne = joinLeftRight(leftHead, badgeGroup, w)
+    } else if (fitsLeftRight(leftModelOnly, rightFull, w)) {
+      rowOne = joinLeftRight(leftModelOnly, rightFull, w)
+    } else if (fitsLeftRight(leftModelOnly, badgeGroup, w)) {
+      rowOne = joinLeftRight(leftModelOnly, badgeGroup, w)
+    } else {
+      rowOne = truncateToWidth(leftModelOnly, w, '…')
     }
-    const progress = renderContextProgressBar(this.status)
-    const full = `${semantic.muted('context')} ${progress}`
-    const short = `${semantic.muted('ctx')} ${progress}`
-    const available = w - visibleWidth(left) - 1
-    const right = visibleWidth(full) <= available ? full : short
-    return joinLeftRight(left, right, w)
+    const budget = Math.max(0, w - 2)
+    const loc = this.locLabel()
+    const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
+    const rowTwoRaw = fitBranchPath(loc, pathLabel, budget)
+    const rowTwo = rowTwoRaw === ''
+      ? ''
+      : truncateToWidth(`  ${semantic.muted(rowTwoRaw)}`, w, '')
+    return [rowOne, rowTwo]
   }
 
   private renderCompactRow(w: number): string {
-    const spin = this.running ? `${semantic.accent(SPINNER_FRAMES[this.spinnerIndex] ?? '⠋')} ` : ''
-    const parts: string[] = [
-      formatBadgeGroup(this.status),
-      paint(this.status.model, { bold: true }),
-      semantic.muted(formatContextLabel(this.status)),
-    ]
-    if (this.hint) parts.unshift(paint(this.hint, { color: 3 }))
-    return truncateToWidth(`  ${spin}${parts.join(' · ')}`, w, '')
+    const sep = semantic.muted(' · ')
+    const wModel = visibleWidth(this.status.model)
+    if (w <= 2) return truncateToWidth(`  ${paint(this.status.model, { bold: true })}`, w, '')
+    let line = `  ${paint(this.status.model, { bold: true })}`
+    if (2 + wModel > w) return truncateToWidth(line, w, '')
+
+    const badges = formatBadgeGroup(this.status)
+    const badgesPlain = plainBadgeGroup(this.status)
+    const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
+    const cacheLabel = formatCacheHitLabel(this.status)
+    const badgeStart = visibleWidth(line) + visibleWidth(sep)
+    if (badgeStart + visibleWidth(badgesPlain) <= w) {
+      line += `${sep}${badges}`
+    } else if (badgeStart + visibleWidth(this.status.permission) <= w) {
+      line += `${sep}${formatPermissionBadge(this.status.permission)}`
+    } else {
+      return truncateToWidth(line, w, '')
+    }
+
+    const remainingAfterBadges = w - visibleWidth(line)
+    const pathWithCache = `${sep}${semantic.muted(pathLabel)}${sep}${semantic.muted(cacheLabel)}`
+    if (visibleWidth(pathWithCache) <= remainingAfterBadges) {
+      return truncateToWidth(`${line}${pathWithCache}`, w, '')
+    }
+    const pathOnly = `${sep}${semantic.muted(pathLabel)}`
+    if (visibleWidth(pathOnly) <= remainingAfterBadges) {
+      return truncateToWidth(`${line}${pathOnly}`, w, '')
+    }
+    const minPathBudget = 4
+    const pathBudget = remainingAfterBadges - visibleWidth(sep)
+    if (pathBudget >= minPathBudget) {
+      const truncated = truncatePathLabel(pathLabel, pathBudget)
+      return truncateToWidth(`${line}${sep}${semantic.muted(truncated)}`, w, '')
+    }
+    return truncateToWidth(line, w, '')
   }
 
   render(width: number): readonly string[] {
     const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
-    const twoRows = this.wantsTwoRows()
-    const out = twoRows ? [this.renderRowOne(w), this.renderRowTwo(w)] : [this.renderCompactRow(w)]
-    const key = `${w}|${twoRows}|${out.join('\n')}`
+    let out: readonly string[]
+    if (this.wantsTwoRows()) {
+      const single = this.renderSingleLine(w)
+      out = single !== null ? [single] : this.renderTwoRows(w)
+    } else {
+      out = [this.renderCompactRow(w)]
+    }
+    const key = `${w}|${out.join('\n')}`
     if (key === this.cachedKey) return this.cached
     this.cachedKey = key
-    this.cached = out.map((l) => truncateToWidth(l, w, ''))
+    this.cached = out.map((line) => truncateToWidth(line, w, ''))
+    return this.cached
+  }
+}
+
+export class HintBar implements Component {
+  private hint: string | null = null
+  private quoteCount = 0
+  private maxRows = 1
+  private cachedKey = ''
+  private cached: readonly string[] = []
+
+  setHint(hint: string | null): void {
+    this.hint = hint
+    this.cachedKey = ''
+  }
+
+  setQuoteCount(count: number): void {
+    const next = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0))
+    if (this.quoteCount !== next) {
+      this.quoteCount = next
+      this.cachedKey = ''
+    }
+  }
+
+  setMaxRows(maxRows: number): void {
+    const next = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : 0))
+    if (this.maxRows !== next) {
+      this.maxRows = next
+      this.cachedKey = ''
+    }
+  }
+
+  invalidate(): void {
+    this.cachedKey = ''
+  }
+
+  render(width: number): readonly string[] {
+    if (this.maxRows <= 0) return []
+    const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
+    let content: string | null = null
+    if (this.hint !== null && this.hint !== '') {
+      content = paint(this.hint, { color: 3 })
+    } else if (this.quoteCount > 0) {
+      content = semantic.primary(`view quote (${this.quoteCount}) ⇧→`)
+    }
+    if (content === null) {
+      const blank = ['']
+      const key = `${w}|blank`
+      if (key === this.cachedKey) return this.cached
+      this.cachedKey = key
+      this.cached = blank
+      return this.cached
+    }
+    const line = truncateToWidth(`  ${content}`, w, '')
+    const key = `${w}|${line}`
+    if (key === this.cachedKey) return this.cached
+    this.cachedKey = key
+    this.cached = [line]
     return this.cached
   }
 }

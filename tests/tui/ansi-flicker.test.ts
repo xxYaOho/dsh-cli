@@ -165,6 +165,10 @@ function statusBarPlain(app: DshTuiApp): string {
   return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
 
+function hintBarPlain(app: DshTuiApp): string {
+  return app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+}
+
 interface InspectorAccess {
   getScreenLines(): readonly string[]
 }
@@ -500,7 +504,7 @@ test('ANSI 4: AltScreen row diff ignores offscreen mutations and never clears 2J
     assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'offscreen mutation never triggers 2J')
     assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'offscreen mutation never triggers 3J')
 
-    h.app.statusBar.setHint('VISIBLE_BOTTOM_DOCK_ROW_CHANGED')
+    h.app.hintBar.setHint('VISIBLE_BOTTOM_DOCK_ROW_CHANGED')
     h.app.tui.renderNow()
     await h.flush()
     const dockRows = rowClearPositions(h.ansiAll())
@@ -602,7 +606,7 @@ test('State machine: Esc/Ctrl+C cancel running only, cancelling anti-reentry, id
 
     h.mt.emitInput('\x03')
     await sleep(20)
-    assert.ok(statusBarPlain(h.app).includes('再按一次'), 'first idle Ctrl+C shows exit hint')
+    assert.ok(hintBarPlain(h.app).includes('再按一次'), 'first idle Ctrl+C shows exit hint in hint bar')
     assert.equal(exitRequests, 0)
     h.mt.emitInput('\x03')
     await waitFor(() => exitRequests === 1, 1000, 'second Ctrl+C triggers graceful exit')
@@ -851,30 +855,27 @@ test('Benign RPC error containing "closed" does not trigger permanent disconnect
 test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-dock pins input, and /mode switches preset with new session', async () => {
   const h = await createHarness({ cols: 100, rows: 30 })
   try {
-    // Bottom-dock layout fills viewport height (30 rows) with statusBar at the very bottom row
+    // Bottom-dock layout fills viewport height (30 rows) with one-line status bar at bottom
     const initialLines = screenPlainFromTui(h.app)
     assert.equal(initialLines.length, 30, 'ScrollView grow pins input dock to bottom of 30-row terminal')
-    assert.ok(stripTerminalSequences(initialLines[28] ?? '').includes('workspace-write'), '2-row status bar row one carries permission')
-    const statusRowTwo = stripTerminalSequences(initialLines[29] ?? '')
-    assert.ok(!statusRowTwo.includes('ctrl+t 展开过程'), `blank session hides the ctrl+t hint: ${statusRowTwo}`)
-    assert.ok(statusRowTwo.includes('context '), `wide status bar shows the full context label: ${statusRowTwo}`)
+    const statusLines = h.app.statusBar.render(100).map((line) => stripTerminalSequences(line))
+    assert.equal(statusLines.length, 1, 'wide status bar stays single-line')
+    assert.ok(statusLines[0]?.includes('workspace-write'), `status bar carries permission: ${statusLines[0]}`)
+    assert.ok(statusLines[0]?.includes('cache hit --'), `unreported cache shows placeholder: ${statusLines[0]}`)
+    assert.ok(!statusLines[0]?.includes('context'), 'context removed from bottom bar')
 
-    h.app.statusBar.setHint('再按一次 Ctrl+C 退出')
-    const hintedRowTwo = stripTerminalSequences(h.app.statusBar.render(100)[1] ?? '')
-    assert.ok(hintedRowTwo.includes('再按一次 Ctrl+C 退出'), hintedRowTwo)
-    assert.ok(/context [▯▮]{10}/.test(hintedRowTwo), 'hint does not squeeze the right context bar')
-    assert.ok(!hintedRowTwo.includes('ctrl+t 展开过程'), 'hint temporarily replaces the left ctrl+t hint')
-    h.app.statusBar.setHint(null)
+    h.app.hintBar.setHint('再按一次 Ctrl+C 退出')
+    const hintLine = stripTerminalSequences(h.app.hintBar.render(100)[0] ?? '')
+    assert.ok(hintLine.includes('再按一次 Ctrl+C 退出'), hintLine)
+    assert.ok(!stripTerminalSequences(h.app.statusBar.render(100)[0] ?? '').includes('再按一次 Ctrl+C 退出'), 'hint not in bottom bar')
+    h.app.hintBar.setHint(null)
 
-    h.app.statusBar.setHasProcessDetails(true)
-    const narrowRowTwo = stripTerminalSequences(h.app.statusBar.render(32)[1] ?? '')
-    assert.ok(narrowRowTwo.includes('ctrl+t 展开过程'), `process session shows ctrl+t on the left: ${narrowRowTwo}`)
-    assert.ok(narrowRowTwo.includes('ctx '), `narrow status bar degrades to ctx: ${narrowRowTwo}`)
-    assert.ok(!narrowRowTwo.includes('context'), `narrow status bar must not overflow full context label: ${narrowRowTwo}`)
-    assert.ok(visibleWidth(h.app.statusBar.render(32)[1] ?? '') <= 32, 'narrow status bar stays within width')
-    h.app.statusBar.setHasProcessDetails(false)
-    const blankNarrowRowTwo = stripTerminalSequences(h.app.statusBar.render(32)[1] ?? '')
-    assert.ok(blankNarrowRowTwo.includes('context '), `empty left leaves room for full context: ${blankNarrowRowTwo}`)
+    const narrowBar = h.app.statusBar.render(32)
+    assert.ok(narrowBar.length <= 2, 'narrow status bar wraps at most two rows')
+    for (const line of narrowBar) assert.ok(visibleWidth(line) <= 32, 'narrow status bar stays within width')
+    const narrowPlain = narrowBar.map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(!narrowPlain.includes('context'), `narrow status bar has no context: ${narrowPlain}`)
+    assert.ok(!narrowPlain.includes('ctrl+t'), `narrow status bar has no hints: ${narrowPlain}`)
 
     // Typing /pro while completely IDLE must render autocomplete suggestions (never clipped to 0 rows)
     for (const ch of '/pro') {
@@ -912,32 +913,39 @@ test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-d
   }
 })
 
-test('ctrl+t process hint appears once thinking/tool activity exists and hides again after /clear', async () => {
+test('process hint lives on the collapsed summary row and transient hints use the hint bar', async () => {
+  const hold = deferredSignal()
   const driver: MockTurnDriver = async (ctx) => {
     ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'thinking', text: '先分析一下' })
     await sleep(10)
     ctx.emit({ kind: 'tool.started', turnId: ctx.turnId, callId: 'hint-read', name: 'read', argumentsJson: '{"path":"src/a.ts"}' })
-    await sleep(10)
+    await hold.promise
     ctx.emit({ kind: 'tool.finished', turnId: ctx.turnId, callId: 'hint-read', name: 'read', ok: true, summary: 'ok' })
     ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '完成' })
   }
   const h = await createHarness({ cols: 100, rows: 30, driver })
   try {
-    assert.ok(!statusBarPlain(h.app).includes('ctrl+t 展开过程'), 'blank session hides the hint')
-    assert.ok(statusBarPlain(h.app).includes('context'), 'context bar still renders')
+    assert.ok(!statusBarPlain(h.app).includes('ctrl+t'), 'blank session has no process hint in bottom bar')
+    assert.ok(!statusBarPlain(h.app).includes('context'), 'bottom bar has no context')
+    assert.equal(hintBarPlain(h.app).trim(), '', 'blank session hint bar stays empty')
 
-    await h.app.submitPrompt('产生过程记录')
-    await waitFor(() => statusBarPlain(h.app).includes('ctrl+t 展开过程'), 2000, 'hint appears during/after process activity')
+    const running = h.app.submitPrompt('产生过程记录')
+    await waitFor(() => transcriptPlain(h.app).includes('Reading src/a.ts'), 2000, 'live tool row appears expanded')
+    assert.ok(!statusBarPlain(h.app).includes('ctrl+t'), 'process hint is not in bottom bar while running')
+    hold.resolve()
+    await running
     await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
     await h.flush()
-    assert.ok(statusBarPlain(h.app).includes('ctrl+t 展开过程'), 'hint stays visible after the turn')
+    const collapsed = transcriptPlain(h.app)
+    assert.ok(collapsed.includes('ctrl+t 过程'), 'completed summary row carries the ctrl+t hint')
+    assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
+    assert.ok(statusBarPlain(h.app).includes('cache hit --'), 'bottom bar keeps cache hit')
 
     await h.app.submitPrompt('/clear')
-    await waitFor(() => !statusBarPlain(h.app).includes('ctrl+t 展开过程'), 2000, 'hint hides after /clear')
-    assert.ok(statusBarPlain(h.app).includes('context'), 'context bar remains after /clear')
+    await waitFor(() => !transcriptPlain(h.app).includes('ctrl+t 过程'), 2000, 'summary clears after /clear')
     await h.flush()
     assertScreenWidths(h.app, 100, 'after /clear')
-    assertNoClear(h, 'ctrl+t hint lifecycle')
+    assertNoClear(h, 'process hint lifecycle')
   } finally {
     await h.close()
   }
@@ -1024,25 +1032,21 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
     assert.match(
       beforeInspector,
-      /▸ Worked for (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool/,
+      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ctrl\+t 过程/,
       beforeInspector,
     )
-    assert.equal(countOccurrences(beforeInspector, '• Edited src/a.ts +1 -1'), 1)
-    assert.ok(!beforeInspector.includes('• Edited src/a.ts (+1 -1)'), 'edited summaries no longer carry parentheses')
-    assert.ok(!beforeInspector.includes('const a = 2'), 'main edit summary remains one line without diff body')
-    assert.ok(beforeInspector.includes('✗ read secret: permission denied reading secret — EACCES'), beforeInspector)
-    assert.ok(beforeInspector.includes('✗ edit src/nope.ts: edit failed — not allowed'), beforeInspector)
+    assert.ok(!beforeInspector.includes('• Edited src/a.ts +1 -1'), 'live edit rows collapse into the summary')
+    assert.ok(!beforeInspector.includes('const a = 2'), 'main summary keeps diff body out of the collapsed turn')
+    assert.ok(!beforeInspector.includes('permission denied reading secret'), 'failure details stay in Ctrl+T after folding')
     assert.ok(!beforeInspector.includes('Applied edit without diff'), 'successful no-diff edits fold into the phase count')
-    assert.ok(!beforeInspector.includes('ok output'), 'successful command stdout stays out of the main screen')
+    assert.ok(!beforeInspector.includes('ok output'), 'successful command stdout stays out of the collapsed turn')
     assert.ok(!beforeInspector.includes('RAW_SKILL_BODY'), 'raw skill content stays out of the main screen')
     assert.ok(beforeInspector.includes('最终答复 ASSISTANT_FINAL'))
     const mainLines = beforeInspector.split('\n')
-    const phaseLine = mainLines.findIndex((line) => line.includes('▸ Worked for'))
-    assert.ok(phaseLine >= 0)
-    assert.ok(mainLines[phaseLine + 1]?.includes('• Edited src/a.ts +1 -1'), mainLines.join('\n'))
-    assert.ok(mainLines[phaseLine + 2]?.includes('✗ read secret: permission denied reading secret — EACCES'))
-    assert.ok(mainLines[phaseLine + 3]?.includes('✗ edit src/nope.ts: edit failed — not allowed'))
-    assert.ok(mainLines[phaseLine + 4]?.trim() === '', 'process block ends before the assistant breathing gap')
+    const summaryLine = mainLines.findIndex((line) => line.includes('▸ Worked'))
+    assert.ok(summaryLine >= 0)
+    assert.ok(mainLines[summaryLine + 1]?.trim() === '', 'collapsed process ends before the assistant breathing gap')
+    assert.ok(mainLines[summaryLine + 2]?.includes('最终答复 ASSISTANT_FINAL'))
 
     h.mt.emitInput('\x14')
     await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'process inspector open')
@@ -1137,14 +1141,12 @@ test('Resume history folds multi-step turns into phase summaries without replayi
     h.mt.emitInput('x')
     await h.flush()
     const main = transcriptPlain(h.app, 140)
-    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill'), main)
-    assert.ok(main.includes('• Edited src/a.ts +1 -1'), main)
-    assert.ok(main.includes('✗ read secret.txt: permission denied — EACCES'), main)
-    assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded phase')
+    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ctrl+t 过程'), main)
+    assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded summary')
+    assert.ok(!main.includes('• Edited src/a.ts +1 -1'), 'completed history rows stay folded')
     assert.ok(!main.includes('RESUME_SECRET_THINKING'))
     assert.ok(!main.includes('RESUME_RAW_BASH_STDOUT'))
     assert.ok(!main.includes('RESUME_RAW_SKILL'))
-    assert.equal(countOccurrences(main, '• Edited src/a.ts +1 -1'), 1)
     const ansi = h.ansiAll()
     assert.equal(countOccurrences(ansi, '\x1b[2J'), 0, 'resume history must not clear the screen')
     assert.equal(countOccurrences(ansi, '\x1b[3J'), 0, 'resume history must not clear scrollback')
@@ -1263,7 +1265,7 @@ test('Process inspector isolation: no main render bytes, mouse/focus/draft resto
     assert.equal(mainRequestRenders, 0, 'inspector-active scheduleRender is muted')
     assert.equal(mainRenderNows, 0, 'inspector-active background events do not render the main TUI')
     assert.ok(
-      !backgroundWrites.includes('ctrl+t 展开过程') && !backgroundWrites.includes('context '),
+      !backgroundWrites.includes('ctrl+t 过程') && !backgroundWrites.includes('cache hit'),
       'no main status-bar bytes leak into the alternate screen',
     )
 
@@ -1381,7 +1383,7 @@ test('Kitty key release events do not trigger accidental exit on single Ctrl+C o
     h.mt.emitInput('\x1b[99;5:3u')
     await sleep(30)
     assert.equal(exitRequests, 0, 'single Ctrl+C press+release must not exit')
-    assert.ok(statusBarPlain(h.app).includes('再按一次'))
+    assert.ok(hintBarPlain(h.app).includes('再按一次'))
 
     // Ctrl+T press + Kitty key release must keep Process Inspector open
     h.mt.emitInput('\x1b[116;5u')
@@ -1520,6 +1522,7 @@ test('AltScreen wave-only 80ms ticks never rewrite upper ScrollView rows and kee
     const bottomRows =
       h.app.toolBox.render(100).length +
       h.app.renderedCardRows(100) +
+      h.app.hintBar.render(100).length +
       h.app.editor.render(100).length +
       h.app.statusBar.render(100).length
     const lastScrollRegionRow = 30 - bottomRows

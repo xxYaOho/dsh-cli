@@ -483,6 +483,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     const contextPercent = contextWindow !== undefined && contextWindow > 0 && contextTokens !== undefined
       ? contextTokens / contextWindow * 100
       : undefined
+    const cacheHitPercent = deps.sessions.getCacheHitPercent?.(session)
     return {
       provider: selection.provider,
       model: selection.model,
@@ -498,6 +499,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       ...(contextTokens === undefined ? {} : { contextTokens }),
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(contextPercent === undefined ? {} : { contextPercent }),
+      ...(cacheHitPercent === undefined ? {} : { cacheHitPercent }),
     }
   }
 

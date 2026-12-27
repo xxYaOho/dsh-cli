@@ -3,6 +3,7 @@ import type {
   HistoryStep,
   HistoryToolEntry,
   HistoryTurn,
+  TurnMetrics,
 } from '../protocol/types.js'
 import { classifyToolActivity } from './activity-wave.js'
 
@@ -34,6 +35,7 @@ export interface ProcessTurnRecord {
   startedAt: number
   endedAt?: number
   steps: ProcessStep[]
+  metrics?: TurnMetrics
 }
 
 export interface ProcessPhaseCounts {
@@ -395,12 +397,13 @@ export class TurnProcessStore {
     return committedPhase === undefined ? [] : [committedPhase]
   }
 
-  finishTurn(reason: ProcessTurnEndReason = 'completed'): ProcessBlock[] {
+  finishTurn(reason: ProcessTurnEndReason = 'completed', metrics?: TurnMetrics): ProcessBlock[] {
     if (this.active === null) return []
     const active = this.active
     const blocks = this.flushAllPending()
     active.record.status = reason
     active.record.endedAt = Math.max(active.record.startedAt, this.now())
+    if (metrics !== undefined) active.record.metrics = { ...metrics }
     this.active = null
     return blocks
   }

@@ -130,8 +130,8 @@ test('H1 safety: transport failure disconnect does NOT dispatch queued messages 
 
     assert.deepEqual(sendCalls, ['断连中的第一条'])
     assert.equal(h.app.queuedCount, 0)
-    const statusText = h.app.statusBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(statusText.includes('后端已断开'))
+    const hintText = h.app.hintBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.ok(hintText.includes('后端已断开'), hintText)
   } finally {
     await h.app.dispose()
   }

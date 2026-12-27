@@ -154,6 +154,15 @@ export interface ModelSelectionOverride {
   effort?: string
 }
 
+export interface TurnMetrics {
+  /** Provider-reported output tokens over decode-timed steps in the turn. */
+  outputTokens: number
+  /** Summed first-token -> assistant/message wall time in milliseconds. */
+  decodeMs: number
+  /** Exact weighted decode throughput for the turn. */
+  tokensPerSecond: number
+}
+
 export interface StatusSnapshot {
   provider: string
   model: string
@@ -170,6 +179,8 @@ export interface StatusSnapshot {
   contextTokens?: number
   contextWindow?: number
   contextPercent?: number
+  /** Cumulative session cache-hit share of prompt-side billed input, 0..100. */
+  cacheHitPercent?: number
 }
 
 export interface FileDiff {
@@ -634,7 +645,7 @@ export type BridgeEvent =
   | { kind: 'question.requested'; requestId: string; questions: AskUserQuestionItem[] }
   | { kind: 'mcp.updated'; servers: McpServerStatus[] }
   | { kind: 'status.updated'; status: StatusSnapshot }
-  | { kind: 'turn.finished'; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string }
+  | { kind: 'turn.finished'; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string; metrics?: TurnMetrics }
   | { kind: 'account.updated'; state: AccountStateResult }
 
 export interface WireError {

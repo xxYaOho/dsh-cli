@@ -52,6 +52,7 @@ import {
   type SessionResumeResult,
   type StatusSnapshot,
   type TurnCancelParams,
+  type TurnMetrics,
   type TurnSendParams,
   type WorktreeActionParams,
   type WorktreeEntry,
@@ -101,6 +102,8 @@ export interface MockEngineOptions {
   initialStatus?: Partial<StatusSnapshot>
   initialHistory?: Record<string, HistoryTurn[]>
   onTurn?: MockTurnDriver
+  /** Exact provider usage/decode timing attached to completed turn.finished events. */
+  turnMetrics?: { outputTokens: number; decodeMs: number }
   accountState?: Partial<AccountStateResult>
   /** 'stepped' 在返回 waiting-browser 后按步推送终态；'immediate' 在返回前同步推进到终态。默认 'stepped' */
   signInMode?: 'stepped' | 'immediate'
@@ -209,6 +212,7 @@ export class MockEngine implements ClientEngine {
   private readonly discoverModelsError?: ProtocolError | Error | string
   private readonly onDiscoverModels?: MockEngineOptions['onDiscoverModels']
   private readonly onRefreshProviders?: () => ProviderCatalogEntry[]
+  private readonly turnMetrics?: { outputTokens: number; decodeMs: number }
 
   readonly sentTurns: TurnSendParams[] = []
   readonly discoverModelCalls: ProviderDiscoverModelsParams[] = []
@@ -231,6 +235,7 @@ export class MockEngine implements ClientEngine {
       contextTokens: options.initialStatus?.contextTokens,
       contextWindow: options.initialStatus?.contextWindow ?? firstModel?.contextWindow,
       contextPercent: options.initialStatus?.contextPercent,
+      ...(options.initialStatus?.cacheHitPercent === undefined ? {} : { cacheHitPercent: options.initialStatus.cacheHitPercent }),
     }
 
     this.initSnapshot = {
@@ -298,6 +303,18 @@ export class MockEngine implements ClientEngine {
     this.discoverModelsError = options.discoverModelsError
     this.onDiscoverModels = options.onDiscoverModels
     this.onRefreshProviders = options.onRefreshProviders
+    this.turnMetrics = options.turnMetrics === undefined ? undefined : { ...options.turnMetrics }
+  }
+
+  private buildTurnMetrics(): TurnMetrics | undefined {
+    if (this.turnMetrics === undefined) return undefined
+    const { outputTokens, decodeMs } = this.turnMetrics
+    if (!(decodeMs > 0) || !(outputTokens > 0)) return undefined
+    return {
+      outputTokens,
+      decodeMs,
+      tokensPerSecond: outputTokens / (decodeMs / 1000),
+    }
   }
 
   setTurnDriver(driver: MockTurnDriver): void {
@@ -522,7 +539,8 @@ export class MockEngine implements ClientEngine {
           record.status.planPending = false
           this.emit({ kind: 'status.updated', status: { ...record.status } })
         }
-        this.emit({ kind: 'turn.finished', turnId, reason: 'completed' })
+        const metrics = this.buildTurnMetrics()
+        this.emit({ kind: 'turn.finished', turnId, reason: 'completed', ...(metrics === undefined ? {} : { metrics }) })
       })
       .catch((err: unknown) => {
         if (this.activeTurnId !== turnId) {
@@ -535,11 +553,13 @@ export class MockEngine implements ClientEngine {
         if (controller.signal.aborted) {
           this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
         } else {
+          const metrics = this.buildTurnMetrics()
           this.emit({
             kind: 'turn.finished',
             turnId,
             reason: 'error',
             error: err instanceof Error ? err.message : String(err),
+            ...(metrics === undefined ? {} : { metrics }),
           })
         }
       })

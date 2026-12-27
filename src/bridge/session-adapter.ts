@@ -37,6 +37,7 @@ import type {
   DshCompaction,
   DshPermissionPresets,
 } from './dsh-types.js'
+import { SessionMetricsTracker } from './session-metrics.js'
 
 export interface ActiveSession {
   readonly sessionId: string
@@ -61,6 +62,7 @@ export interface SessionAdapter {
   cancel(params: TurnCancelParams): Promise<TurnCancelResult>
   active(): ActiveSession | undefined
   requireActive(sessionId: string): ActiveSession
+  getCacheHitPercent?(session: DshSession): number | undefined
   dispose(): Promise<void>
 }
 
@@ -318,6 +320,7 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
 export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps): SessionAdapter {
   let activeSession: ActiveSession | undefined
   const disposers: DshDisposer[] = []
+  const metrics = new SessionMetricsTracker()
   const liveToolCalls = new Map<string, string>()
   let liveTurn: string | undefined
   let streamAttemptId: string | undefined
@@ -344,6 +347,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     }
     liveToolCalls.clear()
     liveTurn = undefined
+    metrics.reset()
     resetStreamAttemptTracking()
   }
 
@@ -351,6 +355,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     const session = handle.agent.session
     const installed: ActiveSession = { sessionId, session, agent: handle.agent, handle }
     activeSession = installed
+    metrics.reset()
     resetStreamAttemptTracking()
     return installed
   }
@@ -392,6 +397,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
   disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
     if (activeSession === undefined || session.id !== activeSession.sessionId) return
+    const turnMetrics = metrics.onEvent(event)
     const data = parseEventData(event)
     if (event.type === 'turn/start') {
       const turnId = turnIdOf(data?.turn) ?? ''
@@ -443,6 +449,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         turnId,
         reason: mapped.reason,
         ...(mapped.error === undefined ? {} : { error: mapped.error }),
+        ...(turnMetrics === undefined ? {} : { metrics: turnMetrics }),
       })
       if (liveTurn === turnId) liveTurn = undefined
       resetStreamAttemptTracking()
@@ -452,6 +459,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   return {
     active: () => activeSession,
     requireActive,
+    getCacheHitPercent: (session) => {
+      if (activeSession === undefined || activeSession.session !== session) return undefined
+      return metrics.cacheHitPercent()
+    },
 
     async create(params) {
       const fallback = ctx.agentDefaultModel.currentSelection()
@@ -583,6 +594,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         }
 
         const loaded = await ctx.sessionQuery.readSession(params.sessionId)
+        if (resumedNewly) {
+          metrics.reset()
+          for (const event of loaded.events) metrics.onEvent(event)
+        }
         const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
         const status = await deps.buildStatus(installed.agent, installed.session)
         const skills = deps.listSkillsFor ? await deps.listSkillsFor(installed.agent, status.cwd) : undefined
