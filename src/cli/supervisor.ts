@@ -250,29 +250,53 @@ async function waitForSocketAndConnect(
       )
     }
     if (fs.existsSync(socketPath)) {
-      const client = new NdjsonSocketClient(socketPath, { logPath })
+      let stat: fs.Stats | null = null
       try {
-        await client.connect(signal)
-        return client
+        stat = fs.lstatSync(socketPath)
       } catch (err) {
-        client.close()
-        if (signal.aborted) {
-          const tail = readLogTail(logPath)
-          throw new SupervisorError(
-            'STARTUP_TIMEOUT',
-            `Timed out connecting to backend socket at ${socketPath}${formatFailureDetails(logPath, tail)}`,
-            { logPath, logTail: tail, cause: err },
-          )
-        }
-        const rawErr = err instanceof ProtocolError && err.cause instanceof Error ? err.cause : err
-        const errno = (rawErr as NodeJS.ErrnoException | undefined)?.code
-        if (errno && !TRANSIENT_SOCKET_ERRNO.has(errno)) {
+        const errno = (err as NodeJS.ErrnoException).code
+        if (errno !== 'ENOENT') {
           const tail = readLogTail(logPath)
           throw new SupervisorError(
             'SOCKET_CONNECT_FAILED',
-            `Failed to connect to backend socket at ${socketPath} (${errno}): ${(err as Error).message}${formatFailureDetails(logPath, tail)}`,
+            `Failed to inspect backend socket at ${socketPath} (${errno ?? 'UNKNOWN'}): ${(err as Error).message}${formatFailureDetails(logPath, tail)}`,
             { logPath, logTail: tail, cause: err },
           )
+        }
+      }
+      if (stat && !stat.isSocket()) {
+        const tail = readLogTail(logPath)
+        throw new SupervisorError(
+          'SOCKET_CONNECT_FAILED',
+          `Failed to connect to backend socket at ${socketPath} (ENOTSOCK): path exists but is not a Unix socket${formatFailureDetails(logPath, tail)}`,
+          { logPath, logTail: tail },
+        )
+      }
+      if (stat) {
+        const client = new NdjsonSocketClient(socketPath, { logPath })
+        try {
+          await client.connect(signal)
+          return client
+        } catch (err) {
+          client.close()
+          if (signal.aborted) {
+            const tail = readLogTail(logPath)
+            throw new SupervisorError(
+              'STARTUP_TIMEOUT',
+              `Timed out connecting to backend socket at ${socketPath}${formatFailureDetails(logPath, tail)}`,
+              { logPath, logTail: tail, cause: err },
+            )
+          }
+          const rawErr = err instanceof ProtocolError && err.cause instanceof Error ? err.cause : err
+          const errno = (rawErr as NodeJS.ErrnoException | undefined)?.code
+          if (errno && !TRANSIENT_SOCKET_ERRNO.has(errno)) {
+            const tail = readLogTail(logPath)
+            throw new SupervisorError(
+              'SOCKET_CONNECT_FAILED',
+              `Failed to connect to backend socket at ${socketPath} (${errno}): ${(err as Error).message}${formatFailureDetails(logPath, tail)}`,
+              { logPath, logTail: tail, cause: err },
+            )
+          }
         }
       }
     }

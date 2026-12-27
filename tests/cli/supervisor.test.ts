@@ -245,24 +245,28 @@ await server.listen()
   }
 })
 
-test('DshSupervisor: retries transient ECONNREFUSED on socket and fails fast on non-transient errno', async () => {
+test('DshSupervisor: retries stale and missing sockets and fails fast on non-socket paths', async () => {
   const tmp = makeTempDir('dsh-sup-retry-')
   const transientScript = path.join(tmp, 'transient-sock.mjs')
   const nonTransientScript = path.join(tmp, 'nontransient-sock.mjs')
+  const directoryScript = path.join(tmp, 'directory-sock.mjs')
 
-  // Creates an unbound Unix socket inode first (ECONNREFUSED), then starts real listener after 120ms
+  // In stale mode creates an unbound Unix socket inode first (ECONNREFUSED), then starts a real listener after 120ms.
+  // In missing mode never creates the path until the delayed listener starts (ENOENT while waiting).
   fs.writeFileSync(
     transientScript,
     `import fs from 'node:fs'
 import net from 'node:net'
 const { NdjsonSocketServer } = await import(${JSON.stringify(NDJSON_MODULE)})
-const [socketPath] = process.argv.slice(2)
-const stale = net.createServer()
-await new Promise((r) => stale.listen(socketPath, r))
-const backup = socketPath + '.stale'
-fs.linkSync(socketPath, backup)
-await new Promise((r) => stale.close(r))
-fs.renameSync(backup, socketPath)
+const [socketPath, mode = 'stale'] = process.argv.slice(2)
+if (mode === 'stale') {
+  const stale = net.createServer()
+  await new Promise((r) => stale.listen(socketPath, r))
+  const backup = socketPath + '.stale'
+  fs.linkSync(socketPath, backup)
+  await new Promise((r) => stale.close(r))
+  fs.renameSync(backup, socketPath)
+}
 
 await new Promise((r) => setTimeout(r, 120))
 const server = new NdjsonSocketServer(socketPath)
@@ -288,12 +292,22 @@ await server.listen()
 `,
   )
 
-  // Places a regular file at socketPath so connect fails with non-transient ENOTSOCK
+  // Places a regular file at socketPath so lstat detects a non-socket path.
   fs.writeFileSync(
     nonTransientScript,
     `import fs from 'node:fs'
 const [socketPath] = process.argv.slice(2)
 fs.writeFileSync(socketPath, 'not-a-socket', 'utf8')
+setInterval(() => {}, 10_000)
+`,
+  )
+
+  // Places a directory at socketPath so lstat detects a non-socket path.
+  fs.writeFileSync(
+    directoryScript,
+    `import fs from 'node:fs'
+const [socketPath] = process.argv.slice(2)
+fs.mkdirSync(socketPath)
 setInterval(() => {}, 10_000)
 `,
   )
@@ -305,13 +319,13 @@ setInterval(() => {}, 10_000)
       homedir: tmp,
     })
 
-    // 1. Transient ECONNREFUSED retries and succeeds
+    // 1. Real stale socket (ECONNREFUSED) retries and succeeds
     const retrySup = new DshSupervisor({
       config,
       mcpServers: {},
       spawnSpec: {
         command: process.execPath,
-        args: ({ socketPath }) => [transientScript, socketPath],
+        args: ({ socketPath }) => [transientScript, socketPath, 'stale'],
         skipVersionCheck: true,
         skipProfileBootstrap: true,
       },
@@ -320,27 +334,48 @@ setInterval(() => {}, 10_000)
     assert.equal(running.initResult.dshVersion, '0.3.0-rc.2')
     await running.shutdown()
 
-    // 2. Non-transient ENOTSOCK fails fast well before 5000ms timeout
-    const failFastSup = new DshSupervisor({
+    // 2. Missing socket path (ENOENT) keeps waiting until the child creates it
+    const missingSup = new DshSupervisor({
       config,
       mcpServers: {},
-      sigtermGraceMs: 200,
       spawnSpec: {
         command: process.execPath,
-        args: ({ socketPath }) => [nonTransientScript, socketPath],
+        args: ({ socketPath }) => [transientScript, socketPath, 'missing'],
         skipVersionCheck: true,
         skipProfileBootstrap: true,
       },
     })
-    const startedAt = Date.now()
-    await assert.rejects(
-      () => failFastSup.start(),
-      (err: unknown) =>
-        err instanceof SupervisorError &&
-        err.code === 'SOCKET_CONNECT_FAILED' &&
-        /ENOTSOCK/.test(err.message),
-    )
-    assert.ok(Date.now() - startedAt < 2500, 'non-transient socket error should fail fast')
+    const delayed = await missingSup.start()
+    assert.equal(delayed.initResult.dshVersion, '0.3.0-rc.2')
+    await delayed.shutdown()
+
+    // 3. Regular file and directory paths fail fast well before the 5000ms timeout
+    for (const [label, script] of [
+      ['regular file', nonTransientScript],
+      ['directory', directoryScript],
+    ] as const) {
+      const failFastSup = new DshSupervisor({
+        config,
+        mcpServers: {},
+        sigtermGraceMs: 200,
+        spawnSpec: {
+          command: process.execPath,
+          args: ({ socketPath }) => [script, socketPath],
+          skipVersionCheck: true,
+          skipProfileBootstrap: true,
+        },
+      })
+      const startedAt = Date.now()
+      await assert.rejects(
+        () => failFastSup.start(),
+        (err: unknown) =>
+          err instanceof SupervisorError &&
+          err.code === 'SOCKET_CONNECT_FAILED' &&
+          /ENOTSOCK/.test(err.message),
+        `${label} should fail with ENOTSOCK`,
+      )
+      assert.ok(Date.now() - startedAt < 2500, `${label} socket path should fail fast`)
+    }
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
