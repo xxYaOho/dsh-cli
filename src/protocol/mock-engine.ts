@@ -424,6 +424,9 @@ export class MockEngine implements ClientEngine {
     this.assertOpen()
     const record = this.requireSession(params.sessionId)
     this.sentTurns.push(params)
+    if (params.mode === 'steer' && this.activeTurnId !== null) {
+      return { accepted: true as const }
+    }
 
     this.nextTurnNum += 1
     const turnId = `mock-turn-${this.nextTurnNum}`

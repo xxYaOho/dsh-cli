@@ -43,6 +43,134 @@ function screenPlain(app: DshTuiApp): string {
   return app.tui.getScreenLines().map((l) => stripTerminalSequences(l)).join('\n')
 }
 
+function statusBarPlain(app: DshTuiApp): string {
+  app.tui.renderNow()
+  return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+}
+
+test('Message insert: Ctrl+Enter steers the running turn without consuming queued follow-ups, while Enter still queues', async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let turnCount = 0
+  const h = await createHarness(async (ctx) => {
+    turnCount += 1
+    if (turnCount === 1) {
+      ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '首轮运行中' })
+      await firstGate
+      return
+    }
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `第 ${turnCount} 轮完成` })
+  })
+  try {
+    await h.app.submitPrompt('开始任务')
+    await h.app.submitPrompt('先排队一条')
+    assert.equal(h.app.isRunning, true)
+    assert.equal(h.app.queuedCount, 1)
+    assert.equal(h.engine.sentTurns.length, 1)
+
+    // 空草稿按插话键不消费本地队列，也不发送。
+    h.mt.emitInput('\x1b[13;5u')
+    assert.equal(h.engine.sentTurns.length, 1)
+    assert.equal(h.app.queuedCount, 1)
+
+    h.app.editor.setText('插入到当前轮')
+    h.mt.emitInput('\x1b[13;5u')
+    await waitFor(() => h.engine.sentTurns.length === 2, 1000, 'Ctrl+Enter steer call')
+    assert.equal(h.engine.sentTurns[1]?.text, '插入到当前轮')
+    assert.equal(h.engine.sentTurns[1]?.mode, 'steer')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(h.app.queuedCount, 1, 'steer must leave local follow-up queue intact')
+    assert.equal(h.app.isRunning, true, 'steer must not start a new turn')
+    assert.ok(screenPlain(h.app).includes('插入到当前轮'), 'steered message stays visible in transcript')
+    assert.ok(statusBarPlain(h.app).includes('已插话'), 'status bar should acknowledge the inserted message')
+
+    h.app.editor.setText('再排一条')
+    h.mt.emitInput('\r')
+    await waitFor(() => h.app.queuedCount === 2, 1000, 'Enter still queues while running')
+    assert.equal(h.engine.sentTurns.length, 2)
+    assert.equal(h.app.editor.getText(), '')
+
+    releaseFirst()
+    await waitFor(() => !h.app.isRunning && h.app.queuedCount === 0, 3000, 'queued follow-ups flushed')
+    assert.deepEqual(
+      h.engine.sentTurns.map((turn: TurnSendParams) => [turn.text, turn.mode]),
+      [
+        ['开始任务', 'followup'],
+        ['插入到当前轮', 'steer'],
+        ['先排队一条', 'followup'],
+        ['再排一条', 'followup'],
+      ],
+    )
+  } finally {
+    releaseFirst()
+    await h.app.dispose()
+  }
+})
+
+test('Message insert fallback: Ctrl+X then Ctrl+S steers, unrelated keys pass through, and idle shortcut submits normally', async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  const h = await createHarness(async (ctx) => {
+    if (ctx.params.text === '运行中任务') {
+      await firstGate
+      return
+    }
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '完成' })
+  })
+  try {
+    await h.app.submitPrompt('运行中任务')
+
+    h.mt.emitInput('\x18')
+    h.mt.emitInput('a')
+    assert.equal(h.app.editor.getText(), 'a', 'non-chord key after Ctrl+X must still reach the editor')
+
+    h.app.editor.setText('兜底插话')
+    h.mt.emitInput('\x18')
+    h.mt.emitInput('\x13')
+    await waitFor(() => h.engine.sentTurns.some((turn) => turn.mode === 'steer'), 1000, 'chord steer call')
+    assert.equal(h.engine.sentTurns[1]?.text, '兜底插话')
+    assert.equal(h.engine.sentTurns[1]?.mode, 'steer')
+    assert.equal(h.app.editor.getText(), '')
+
+    releaseFirst()
+    await waitFor(() => !h.app.isRunning, 2000, 'running turn finished')
+
+    h.app.editor.setText('空闲提交')
+    h.mt.emitInput('\x1b[27;5;13~')
+    await waitFor(() => h.engine.sentTurns.length === 3, 1000, 'idle modifyOtherKeys Ctrl+Enter submit')
+    assert.equal(h.engine.sentTurns[2]?.text, '空闲提交')
+    assert.equal(h.engine.sentTurns[2]?.mode, 'followup')
+    assert.equal(h.app.editor.getText(), '')
+    await waitFor(() => !h.app.isRunning, 2000, 'idle submit turn finished')
+  } finally {
+    releaseFirst()
+    await h.app.dispose()
+  }
+})
+
+test('Message insert: Ctrl+Enter is ignored while an approval card owns input', async () => {
+  const h = await createHarness(async (ctx) => {
+    await ctx.requestApproval({ toolName: 'bash', reason: '需要权限' }).catch(() => {})
+  })
+  try {
+    await h.app.submitPrompt('触发审批')
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000, 'approval card')
+    h.app.editor.setText('不应插话')
+    h.mt.emitInput('\x1b[13;5u')
+    await sleep(30)
+    assert.equal(h.engine.sentTurns.length, 1)
+    assert.equal(h.app.editor.getText(), '不应插话')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.hasActiveCard(), 2000, 'approval card cancelled')
+  } finally {
+    await h.app.dispose()
+  }
+})
+
 test('H1: local settle when cancelTurn returns cancelled:false still flushes queued follow-up', async () => {
   let releaseFirst!: () => void
   const firstGate = new Promise<void>((r) => {
