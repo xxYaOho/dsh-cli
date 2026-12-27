@@ -424,7 +424,7 @@ await server.listen()
 test('classifyDshVersion and probeDshVersion enforce >=0.4.0-alpha.1 <0.4.1 and report clear hints', () => {
   assert.equal(DSH_COMPAT_MIN, '0.4.0-alpha.1')
   assert.equal(DSH_COMPAT_MAX_EXCLUSIVE, '0.4.1')
-  assert.equal(DSH_RECOMMENDED_VERSION, '0.4.0-alpha.1')
+  assert.equal(DSH_RECOMMENDED_VERSION, '0.4.0-rc.1')
 
   assert.equal(classifyDshVersion('0.4.0-alpha.1'), 'compatible')
   assert.equal(classifyDshVersion('0.4.0-rc.1'), 'compatible')
@@ -449,7 +449,7 @@ test('classifyDshVersion and probeDshVersion enforce >=0.4.0-alpha.1 <0.4.1 and 
     const oldRes = probeDshVersion(mkBin('dsh-old', '0.3.0-rc.5'))
     assert.match(oldRes.warning ?? '', /older than supported range/)
     assert.match(oldRes.warning ?? '', /dsc update --upgrade-dsh/)
-    assert.match(oldRes.warning ?? '', /@deepseek-ai\/dsh@0\.4\.0-alpha\.1/)
+    assert.match(oldRes.warning ?? '', /@deepseek-ai\/dsh@0\.4\.0-rc\.1/)
 
     const newRes = probeDshVersion(mkBin('dsh-new', '0.4.1'))
     assert.match(newRes.warning ?? '', /newer than tested range/)

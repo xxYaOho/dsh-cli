@@ -8,7 +8,7 @@
   <img alt="TypeScript" src="https://img.shields.io/badge/TypeScript-ESM-3178c6?style=flat-square" />
   <img alt="Node" src="https://img.shields.io/badge/Node-%3E%3D24.22.3-339933?style=flat-square" />
 <!-- dsh-compat:badge:start -->
-  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.4.0--alpha.1-3377ff?style=flat-square" />
+  <img alt="DSH" src="https://img.shields.io/badge/DSH-0.4.0--rc.1-3377ff?style=flat-square" />
 <!-- dsh-compat:badge:end -->
   <img alt="License" src="https://img.shields.io/badge/License-MIT-555555?style=flat-square" />
 </p>
@@ -43,7 +43,7 @@
 - `git`
 - Node.js `^24.22.3 || >=26.13.1`（已安装 `pnpm >= 10` 时优先使用，否则自动回退 `npm`）
 <!-- dsh-compat:range:start -->
-- `@deepseek-ai/dsh`（兼容范围 `>=0.4.0-alpha.1 <0.4.1`，推荐基线 `0.4.0-alpha.1`）
+- `@deepseek-ai/dsh`（兼容范围 `>=0.4.0-alpha.1 <0.4.1`，推荐基线 `0.4.0-rc.1`）
 <!-- dsh-compat:range:end -->
 - 支持 Truecolor 与 DEC Mode 2026 的现代终端（推荐 Ghostty）
 
@@ -80,7 +80,7 @@ curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | b
 
 <!-- dsh-compat:install:start -->
 ```bash
-npm install -g @deepseek-ai/dsh@0.4.0-alpha.1
+npm install -g @deepseek-ai/dsh@0.4.0-rc.1
 dsh --version
 ```
 <!-- dsh-compat:install:end -->
