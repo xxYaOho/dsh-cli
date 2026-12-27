@@ -88,6 +88,10 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
         'high',
         '--models',
         'model-b',
+        '--input',
+        'text,image',
+        '--default-input',
+        'text',
         '--reasoning-efforts',
         'low,high',
         '--api-key-env',
@@ -136,6 +140,16 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
     assert.equal(patchText.includes('"serverName": "demo"'), true)
     assert.equal(patchText.includes('"id": "mcp-manager"'), false, 'must not overwrite global mcp-manager.servers')
     assert.equal(patchText.includes('/abs/dist/bridge/index.js'), true)
+    const overrideJson = JSON.parse(patchText) as Array<Record<string, unknown>>
+    const overrideInsert = (overrideJson.find((row) => 'insert' in row) as {
+      insert: Array<{ id?: string; config?: Record<string, unknown> }>
+    }).insert
+    const overrideRow = overrideInsert.find((row) => row.id === 'dsh-cli-provider-teatin-route')
+    assert.deepEqual(overrideRow?.config?.defaultInput, ['text'])
+    assert.deepEqual(
+      (overrideRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['model-a', ['text', 'image']], ['model-b', ['text', 'image']]],
+    )
 
     // 3. --no-reasoning sets reasoningEfforts: false
     const noReasonRunDir = path.join(tmp, 'run-noreason')
@@ -171,6 +185,17 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
     assert.equal(noReasonText.includes('"serverName": "disabledSrv"'), true)
     assert.equal(noReasonText.includes('"disabled": true'), true)
     assert.equal(noReasonText.includes('"enabled": false'), false, 'server row must use row-level disabled, not config.enabled')
+    const noReasonJson = JSON.parse(noReasonText) as Array<Record<string, unknown>>
+    const noReasonInsert = (noReasonJson.find((row) => 'insert' in row) as {
+      insert: Array<{ id?: string; config?: Record<string, unknown> }>
+    }).insert
+    const noReasonRow = noReasonInsert.find((row) => row.id === 'dsh-cli-provider-teatin-plain')
+    assert.equal(Object.hasOwn(noReasonRow?.config ?? {}, 'defaultInput'), false, 'unconfigured custom route must leave defaultInput unset')
+    assert.deepEqual(
+      (noReasonRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['plain-m', undefined]],
+      'unconfigured custom route must leave model input unset',
+    )
 
     // 4. Persisted builtin + custom providers from settings.json are injected cleanly without credential isolation
     const persistedDir = path.join(tmp, 'persisted-cfg')
@@ -186,8 +211,9 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
             api: 'openai-completions',
             baseURL: 'https://gw.example/v1',
             apiKeyEnv: 'GW_TOKEN',
+            defaultInput: ['text'],
             models: [
-              { id: 'gw-1', reasoningEfforts: ['off', 'high'] },
+              { id: 'gw-1', reasoningEfforts: ['off', 'high'], input: ['text', 'image'] },
               { id: 'gw-2', reasoningEfforts: { off: null, high: 'high' } },
             ],
           },
@@ -214,8 +240,9 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
       insert: Array<Record<string, unknown>>
     }).insert
     const gwProvider = persistedInsert.find((row) => row.id === 'dsh-cli-provider-custom-gw') as {
-      config: { models: Array<{ id: string; reasoningEfforts?: Record<string, unknown> }> }
+      config: { defaultInput?: string[]; models: Array<{ id: string; input?: string[]; reasoningEfforts?: Record<string, unknown> }> }
     }
+    assert.deepEqual(gwProvider.config.defaultInput, ['text'])
     for (const modelId of ['gw-1', 'gw-2']) {
       const model = gwProvider.config.models.find((m) => m.id === modelId)
       assert.ok(model, `missing model ${modelId}`)
@@ -223,6 +250,8 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
       assert.equal(model.reasoningEfforts.off, null)
       assert.equal(model.reasoningEfforts.high, 'high')
     }
+    assert.deepEqual(gwProvider.config.models.find((m) => m.id === 'gw-1')?.input, ['text', 'image'])
+    assert.equal(gwProvider.config.models.find((m) => m.id === 'gw-2')?.input, undefined)
     assert.equal(persistedText.includes('"off": null'), true)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })

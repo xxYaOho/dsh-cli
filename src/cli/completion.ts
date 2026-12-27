@@ -180,6 +180,8 @@ _dsc() {
     '--base-url[Base URL for custom pi-ai route]:url:' \\
     '--api[API protocol for custom route]:protocol:(openai-completions openai-responses anthropic-messages google-generative-ai)' \\
     '--models[Extra model ids (comma-separated)]:models:' \\
+    '--input[Input modalities for custom route models (text,image)]:modalities:' \\
+    '--default-input[Default input modalities for custom route (text,image)]:modalities:' \\
     '--reasoning-efforts[Allowed thinking levels (comma-separated)]:efforts:' \\
     '--no-reasoning[Disable reasoning for custom route]' \\
     '--context-window[Context window size]:tokens:' \\
@@ -220,7 +222,7 @@ _dsc_completions() {
   local permissions="read-only workspace-write auto danger-full-access"
   local efforts="off minimal low medium high xhigh max"
   local api_protocols="openai-completions openai-responses anthropic-messages google-generative-ai"
-  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --startup-timeout-ms -v --version -h --help"
+  local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --input --default-input --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --startup-timeout-ms -v --version -h --help"
   local update_opts="-y --yes --upgrade-dsh --skip-dsh --ref --dir --bin-dir --repo --script-url --force -h --help"
 
   if [[ "\${COMP_CWORD}" -eq 1 ]]; then
@@ -333,6 +335,8 @@ complete -c dsc -n "__fish_use_subcommand" -l api-key-env -r -d "Env var holding
 complete -c dsc -n "__fish_use_subcommand" -l base-url -r -d "Base URL for custom pi-ai route"
 complete -c dsc -n "__fish_use_subcommand" -l api -r -a "openai-completions openai-responses anthropic-messages google-generative-ai" -d "API protocol"
 complete -c dsc -n "__fish_use_subcommand" -l models -r -d "Extra model ids (comma-separated)"
+complete -c dsc -n "__fish_use_subcommand" -l input -r -d "Input modalities for custom route models"
+complete -c dsc -n "__fish_use_subcommand" -l default-input -r -d "Default input modalities for custom route"
 complete -c dsc -n "__fish_use_subcommand" -l reasoning-efforts -r -d "Allowed thinking levels"
 complete -c dsc -n "__fish_use_subcommand" -l no-reasoning -d "Disable reasoning for custom route"
 complete -c dsc -n "__fish_use_subcommand" -l context-window -r -d "Context window size"

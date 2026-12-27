@@ -19,7 +19,10 @@ import {
   type ClientEngine,
   type DisconnectInfo,
   type HistoryToolEntry,
+  type ImageMapEntry,
+  type ImageReference,
   type McpServerStatus,
+  type ModelInputModality,
   type ReasoningEffortOption,
   type RuntimeInitResult,
   type SessionCreateResult,
@@ -40,6 +43,13 @@ import {
   writeSystemClipboard,
 } from './clipboard.js'
 import { isQuoteTriggerKey, parseUserInput, type BuiltinName } from './input-parser.js'
+import {
+  appendImageMapBlock,
+  extractImageReferenceIndexes,
+  imagePlaceholder,
+  parseImageMapBlock,
+} from '../protocol/image-refs.js'
+import { scanImagePathSpans } from './image-input.js'
 import { ProcessInspectorController } from './process-inspector.js'
 import {
   AboutScreenController,
@@ -102,7 +112,10 @@ export interface DshTuiAppOptions {
 
 interface FollowUpItem {
   text: string
+  modelText: string
   files: string[]
+  images: ImageReference[]
+  displayImages: ImageReference[]
 }
 
 type DeferredMainOp =
@@ -111,7 +124,7 @@ type DeferredMainOp =
   | { kind: 'process-collapse'; views: readonly Component[]; replacement: Component }
   | { kind: 'assistant-delta'; text: string }
   | { kind: 'close-assistant' }
-  | { kind: 'user'; text: string }
+  | { kind: 'user'; text: string; images?: ImageReference[] }
   | { kind: 'notice'; text: string }
   | { kind: 'error'; text: string }
   | { kind: 'divider'; label: string }
@@ -190,6 +203,9 @@ export class DshTuiApp {
   private readonly followUpQueue: FollowUpItem[] = []
   private activeOverlay: SelectOverlayController | null = null
   private readonly sessionHistory: QuoteHistoryMessage[] = []
+  private readonly imageCatalog = new Map<number, string>()
+  private nextImageNumber = 1
+  private imagePathsExpanded = false
   private activeHistoryAssistant: QuoteHistoryMessage | null = null
   private sidebar: SidebarController | null = null
   private splitActive = false
@@ -769,6 +785,11 @@ export class DshTuiApp {
       return { consume: true }
     }
 
+    if (matchesKey(data, 'ctrl+o') || data === '\x0f') {
+      this.toggleImagePaths()
+      return { consume: true }
+    }
+
     if (isQuoteTriggerKey(data)) {
       this.enterOrRefreshQuoteMode()
       return { consume: true }
@@ -1061,18 +1082,26 @@ export class DshTuiApp {
         const rawDraft = this.editor.getText()
         let extraText = ''
         let extraFiles: string[] = []
+        let extraImages: ImageReference[] = []
         if (rawDraft.trim()) {
           const knownSkills = this.skillsCatalog.map((s) => s.name)
           const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
           if (parsed.kind !== 'command') {
-            extraText = parsed.text
+            if (this.imagesBlockedForCurrentModel(parsed.text)) {
+              this.editor.setText(rawDraft)
+              this.resumeFromSidebar(false)
+              return
+            }
+            const rewritten = this.rewriteDraftImagePaths(parsed.text)
+            extraText = rewritten.text
             extraFiles = parsed.files
+            extraImages = rewritten.images
             this.editor.setText('')
           }
         }
         this.resumeFromSidebar(false)
         const markdown = assembleQuotesMarkdown(items, extraText)
-        if (markdown) void this.enqueueOrDispatchText(markdown, extraFiles)
+        if (markdown) void this.enqueueOrDispatchTurn(this.buildFollowUpItem(markdown, extraFiles, extraImages))
       },
     })
     this.sidebar = sidebar
@@ -1201,9 +1230,124 @@ export class DshTuiApp {
     this.hintBar.setQuoteCount(this.quoteStore.size)
   }
 
-  private async enqueueOrDispatchText(text: string, files: string[]): Promise<void> {
-    if (!text) return
-    const item: FollowUpItem = { text, files }
+  private resetImageCatalog(): void {
+    this.imageCatalog.clear()
+    this.nextImageNumber = 1
+    this.imagePathsExpanded = false
+    this.transcript.setImagePathsExpanded(false)
+  }
+
+  private registerImageEntries(entries: readonly ImageReference[] | undefined): void {
+    if (entries === undefined) return
+    for (const entry of entries) {
+      if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0) continue
+      if (!this.imageCatalog.has(entry.index)) this.imageCatalog.set(entry.index, entry.path)
+      if (entry.index >= this.nextImageNumber) this.nextImageNumber = entry.index + 1
+    }
+  }
+
+  private currentModelInputModalities(): ModelInputModality[] | undefined {
+    return this.initResult.providers
+      .find((provider) => provider.id === this.currentStatus.provider)
+      ?.models.find((model) => model.id === this.currentStatus.model)
+      ?.inputModalities
+  }
+
+  private currentModelAcceptsImages(): boolean {
+    const modalities = this.currentModelInputModalities()
+    return modalities === undefined || modalities.includes('image')
+  }
+
+  private blockedImageNotice(): string {
+    return [
+      `当前模型 ${this.currentStatus.provider}/${this.currentStatus.model} 不支持图片输入，已拦截发送并保留草稿。`,
+      '请切换到支持图片的模型；若该服务商实际支持图片，可在 settings.json 中为服务商设置 "defaultInput": ["text", "image"] 或为模型设置 "input": ["text", "image"]，',
+      '自定义路由可加 --default-input text,image 或 --input text,image。',
+    ].join('')
+  }
+
+  private notifyImagesBlocked(hint: string): void {
+    this.transcript.appendNotice(this.blockedImageNotice())
+    this.hintBar.setHint(hint)
+    this.scheduleRender()
+  }
+
+  private imagesBlockedForCurrentModel(text: string, hint = '当前模型不支持图片输入 · 已保留草稿'): boolean {
+    if (this.currentModelAcceptsImages()) return false
+    const spans = scanImagePathSpans(text, {
+      cwd: this.currentStatus.cwd,
+      ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
+    })
+    if (spans.length === 0) return false
+    this.notifyImagesBlocked(hint)
+    return true
+  }
+
+  private rewriteDraftImagePaths(text: string): { text: string; images: ImageReference[] } {
+    const spans = scanImagePathSpans(text, {
+      cwd: this.currentStatus.cwd,
+      ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
+    })
+    if (spans.length === 0) return { text, images: [] }
+    const images: ImageReference[] = []
+    let out = ''
+    let cursor = 0
+    for (const span of spans) {
+      const index = this.nextImageNumber
+      this.nextImageNumber += 1
+      this.imageCatalog.set(index, span.path)
+      images.push({ index, path: span.path })
+      out += text.slice(cursor, span.start) + imagePlaceholder(index)
+      cursor = span.end
+    }
+    out += text.slice(cursor)
+    return { text: out, images }
+  }
+
+  private buildFollowUpItem(text: string, files: string[], newImages: readonly ImageReference[]): FollowUpItem {
+    const attached = new Set(newImages.map((image) => image.index))
+    const entries: ImageMapEntry[] = []
+    const seen = new Set<number>()
+    for (const index of extractImageReferenceIndexes(text)) {
+      const imagePath = this.imageCatalog.get(index)
+      if (imagePath === undefined || seen.has(index)) continue
+      seen.add(index)
+      entries.push({ index, path: imagePath, attached: attached.has(index) })
+    }
+    for (const image of newImages) {
+      if (seen.has(image.index)) continue
+      seen.add(image.index)
+      entries.push({ index: image.index, path: image.path, attached: true })
+    }
+    return {
+      text,
+      modelText: appendImageMapBlock(text, entries),
+      files,
+      images: [...newImages],
+      displayImages: entries.map((entry) => ({ index: entry.index, path: entry.path })),
+    }
+  }
+
+  private toggleImagePaths(): void {
+    if (this.imageCatalog.size === 0) {
+      this.hintBar.setHint('当前会话没有图片')
+      this.scheduleRender()
+      return
+    }
+    this.imagePathsExpanded = !this.imagePathsExpanded
+    this.transcript.setImagePathsExpanded(this.imagePathsExpanded)
+    this.hintBar.setHint(
+      this.imagePathsExpanded ? '已展开图片原始路径 · Ctrl+O 收起' : '已收起图片原始路径 · Ctrl+O 展开',
+    )
+    this.scheduleRender()
+  }
+
+  private async enqueueOrDispatchTurn(item: FollowUpItem): Promise<void> {
+    if (!item.text) return
+    if (item.images.length > 0 && !this.currentModelAcceptsImages()) {
+      this.notifyImagesBlocked('当前模型不支持图片输入 · 未发送')
+      return
+    }
     if (this.runningState || this.cancellingState) {
       this.followUpQueue.push(item)
       this.hintBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
@@ -1261,26 +1405,33 @@ export class DshTuiApp {
       return
     }
 
-    let text = parsed.text
+    if (this.imagesBlockedForCurrentModel(parsed.text)) {
+      this.editor.setText(raw)
+      return
+    }
+
+    const rewritten = this.rewriteDraftImagePaths(parsed.text)
+    let text = rewritten.text
     if (this.quoteStore.selectedCount > 0) {
       const quotes = this.quoteStore.takeSelected()
-      text = assembleQuotesMarkdown(quotes, parsed.text)
+      text = assembleQuotesMarkdown(quotes, rewritten.text)
     }
+    const item = this.buildFollowUpItem(text, parsed.files, rewritten.images)
     if (source === 'insert') {
       this.editor.setText('')
       if (this.runningState && !this.cancellingState) {
-        await this.dispatchSteer({ text, files: parsed.files })
+        await this.dispatchSteer(item)
         return
       }
     }
-    await this.enqueueOrDispatchText(text, parsed.files)
+    await this.enqueueOrDispatchTurn(item)
   }
 
   private async dispatchTurn(item: FollowUpItem): Promise<void> {
     this.runningState = true
     this.cancellingState = false
     this.pendingTurnUserText = item.text
-    this.dispatchMainOp({ kind: 'user', text: item.text })
+    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages })
     this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
@@ -1288,8 +1439,9 @@ export class DshTuiApp {
     try {
       await this.engine.sendTurn({
         sessionId: this.currentSessionId,
-        text: item.text,
+        text: item.modelText,
         files: item.files,
+        ...(item.images.length > 0 ? { images: item.images } : {}),
         mode: 'followup',
       })
     } catch (err) {
@@ -1302,7 +1454,7 @@ export class DshTuiApp {
   }
 
   private async dispatchSteer(item: FollowUpItem): Promise<void> {
-    this.dispatchMainOp({ kind: 'user', text: item.text })
+    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages })
     this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
     this.hintBar.setHint('已插话 · 将在下一步读取')
@@ -1310,8 +1462,9 @@ export class DshTuiApp {
     try {
       await this.engine.sendTurn({
         sessionId: this.currentSessionId,
-        text: item.text,
+        text: item.modelText,
         files: item.files,
+        ...(item.images.length > 0 ? { images: item.images } : {}),
         mode: 'steer',
       })
     } catch (err) {
@@ -1701,6 +1854,7 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.resetImageCatalog()
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
       this.uncommittedAssistantBlocks.length = 0
@@ -1778,6 +1932,7 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.resetImageCatalog()
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
       this.uncommittedAssistantBlocks.length = 0
@@ -1855,10 +2010,34 @@ export class DshTuiApp {
     if (history.omittedTurns > 0) {
       this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
     }
-    this.processStore.importResumeHistory(history.turns)
-    for (const turn of this.processStore.turns) {
-      this.transcript.appendUserMessage(turn.userText)
-      if (turn.userText) this.sessionHistory.push({ role: 'user', text: turn.userText })
+    const normalizedTurns = history.turns.map((turn) => {
+      const parsed = parseImageMapBlock(turn.userText)
+      const seen = new Set<number>()
+      const images: ImageReference[] = []
+      for (const entry of turn.images ?? parsed.entries) {
+        if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0 || seen.has(entry.index)) continue
+        seen.add(entry.index)
+        images.push({ index: entry.index, path: entry.path })
+      }
+      return {
+        ...turn,
+        userText: parsed.text,
+        ...(images.length > 0 ? { images } : {}),
+      }
+    })
+    this.resetImageCatalog()
+    this.registerImageEntries(history.images)
+    for (const turn of normalizedTurns) this.registerImageEntries(turn.images)
+    this.processStore.importResumeHistory(normalizedTurns)
+    const turns = this.processStore.turns
+    for (let index = 0; index < turns.length; index += 1) {
+      const turn = turns[index]
+      if (turn === undefined) continue
+      const source = normalizedTurns[index]
+      const userText = source?.userText ?? turn.userText
+      const images = source?.images ?? []
+      this.transcript.appendUserMessage(userText, images)
+      if (userText) this.sessionHistory.push({ role: 'user', text: userText })
       if (turn.steps.some((step) => step.kind !== 'assistant')) {
         this.transcript.appendProcessRow(createTurnSummaryView(turn))
       }
@@ -2046,7 +2225,7 @@ export class DshTuiApp {
         this.activeAssistantSegmentText = ''
         break
       case 'user':
-        this.transcript.appendUserMessage(op.text)
+        this.transcript.appendUserMessage(op.text, op.images ?? [])
         break
       case 'notice':
         this.transcript.appendNotice(op.text)

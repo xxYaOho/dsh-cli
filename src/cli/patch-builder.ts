@@ -218,6 +218,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     const reasoningEfforts = buildReasoningEffortsMap(route.reasoningEfforts)
     const models = route.models.map((id) => ({
       ...compileSettingsModel(id, route.contextWindow, route.maxTokens),
+      ...(route.input !== undefined ? { input: [...route.input] } : {}),
       reasoningEfforts,
     }))
     inserts.push({
@@ -229,6 +230,7 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
         apiKeyEnv: route.apiKeyEnv,
         api: route.api,
         baseURL: route.baseURL,
+        ...(route.defaultInput !== undefined ? { defaultInput: [...route.defaultInput] } : {}),
         models,
       },
     })

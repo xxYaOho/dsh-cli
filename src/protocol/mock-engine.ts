@@ -33,6 +33,7 @@ import {
   type HistoryStep,
   type HistoryToolEntry,
   type HistoryTurn,
+  type ImageReference,
   type McpServerStatus,
   type McpStatusParams,
   type ProviderCatalogEntry,
@@ -58,6 +59,7 @@ import {
   type WorktreeEntry,
   type WorktreeListParams,
 } from './types.js'
+import { parseImageMapBlock } from './image-refs.js'
 
 export interface MockTurnContext {
   sessionId: string
@@ -121,6 +123,37 @@ export interface MockEngineOptions {
 interface MockSessionRecord {
   status: StatusSnapshot
   history: HistoryTurn[]
+  images: Map<number, string>
+}
+
+function uniqueImageReferences(entries: readonly ImageReference[]): ImageReference[] {
+  const seen = new Set<number>()
+  const result: ImageReference[] = []
+  for (const entry of entries) {
+    if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0 || seen.has(entry.index)) continue
+    seen.add(entry.index)
+    result.push({ index: entry.index, path: entry.path })
+  }
+  return result
+}
+
+function normalizeStoredHistory(turns: readonly HistoryTurn[]): { turns: HistoryTurn[]; images: Map<number, string> } {
+  const catalog = new Map<number, string>()
+  const normalized = turns.map((turn) => {
+    const parsed = parseImageMapBlock(turn.userText)
+    const turnImages = uniqueImageReferences(
+      turn.images ?? parsed.entries.map(({ index, path }) => ({ index, path })),
+    )
+    for (const image of turnImages) {
+      if (!catalog.has(image.index)) catalog.set(image.index, image.path)
+    }
+    return {
+      ...turn,
+      userText: parsed.text,
+      ...(turnImages.length > 0 ? { images: turnImages } : {}),
+    }
+  })
+  return { turns: normalized, images: catalog }
 }
 
 interface ActiveTurnHistory {
@@ -270,7 +303,8 @@ export class MockEngine implements ClientEngine {
 
     if (options.initialHistory) {
       for (const [id, turns] of Object.entries(options.initialHistory)) {
-        this.sessions.set(id, { status: { ...this.baseStatus }, history: [...turns] })
+        const normalized = normalizeStoredHistory(turns)
+        this.sessions.set(id, { status: { ...this.baseStatus }, history: normalized.turns, images: normalized.images })
       }
     }
 
@@ -379,7 +413,7 @@ export class MockEngine implements ClientEngine {
       planMode: false,
       planPending: undefined,
     }
-    this.sessions.set(sessionId, { status, history: [] })
+    this.sessions.set(sessionId, { status, history: [], images: new Map() })
     this.worktrees.set(sessionId, [
       { path: params.cwd, branch: status.branch ?? 'main', active: true, managed: false },
     ])
@@ -417,6 +451,9 @@ export class MockEngine implements ClientEngine {
     const totalTurns = record.history.length
     const omittedTurns = Math.max(0, totalTurns - maxRecent)
     const turns = record.history.slice(omittedTurns)
+    const images: ImageReference[] = [...record.images.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([index, imagePath]) => ({ index, path: imagePath }))
     return {
       sessionId: params.sessionId,
       status: { ...record.status },
@@ -424,6 +461,7 @@ export class MockEngine implements ClientEngine {
         totalTurns,
         omittedTurns,
         turns: structuredClone(turns),
+        ...(images.length > 0 ? { images } : {}),
       },
     }
   }
@@ -452,13 +490,26 @@ export class MockEngine implements ClientEngine {
     this.activeTurnId = turnId
 
     this.emit({ kind: 'turn.started', sessionId: params.sessionId, turnId })
+    const parsedTurn = parseImageMapBlock(params.text)
+    const turnImages = uniqueImageReferences(
+      parsedTurn.entries.map(({ index, path }) => ({ index, path })),
+    )
+    for (const image of turnImages) {
+      if (!record.images.has(image.index)) record.images.set(image.index, image.path)
+    }
+    for (const image of params.images ?? []) {
+      if (Number.isSafeInteger(image.index) && image.index >= 1 && image.path.length > 0 && !record.images.has(image.index)) {
+        record.images.set(image.index, image.path)
+      }
+    }
 
     const steps: HistoryStep[] = []
     const history: ActiveTurnHistory = {
       record,
       turn: {
         turnId,
-        userText: params.text,
+        userText: parsedTurn.text,
+        ...(turnImages.length > 0 ? { images: turnImages } : {}),
         assistantText: '',
         tools: [],
         steps,

@@ -44,6 +44,8 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `--base-url <url>` | 自定义 `pi-ai` 路由的接口基础地址 | 触发自定义路由与凭据隔离 |
 | `--api <protocol>` | 自定义 `pi-ai` 路由使用的 API 协议 | 默认 `openai-completions` |
 | `--models <csv>` | 为自定义路由追加额外可选模型 ID（逗号分隔） | 主 `--model` 自动置于首位并去重 |
+| `--input <csv>` | 为自定义路由的全部模型显式声明输入能力 | 可选 `text`、`image`；覆盖目录与 `defaultInput`；也可覆盖 settings.json 中已配置 provider 的模型 |
+| `--default-input <csv>` | 为自定义路由或已配置 provider 声明回退输入能力 | 可选 `text`、`image`；仅在模型未声明 `input` 且未命中内置目录时生效 |
 | `--reasoning-efforts <csv>` | 允许的 `pi-ai` 推理强度列表（逗号分隔） | 可选：`off,minimal,low,medium,high,xhigh,max` |
 | `--no-reasoning` | 禁用自定义路由的推理能力 | 与 `-e` 及 `--reasoning-efforts` 互斥 |
 | `--context-window <n>` | 自定义路由的模型上下文窗口大小（正整数） | 未指定时由后端模型目录或默认值解析 |
@@ -81,6 +83,8 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_BASE_URL` | `--base-url` | 自定义路由 Base URL |
 | `DSH_CLI_API` | `--api` | 自定义路由协议 |
 | `DSH_CLI_MODELS` | `--models` | 自定义路由额外模型列表（逗号分隔） |
+| `DSH_CLI_INPUT` | `--input` | 自定义路由模型输入能力（`text,image`） |
+| `DSH_CLI_DEFAULT_INPUT` | `--default-input` | 自定义路由或已配置 provider 的回退输入能力 |
 | `DSH_CLI_REASONING_EFFORTS` | `--reasoning-efforts` | 自定义路由允许的推理强度列表 |
 | `DSH_CLI_PERMISSION` | `--permission` | 初始权限预设 |
 | `DSH_CLI_ENV_CREDENTIALS` | `--env-credentials` | 布尔值：`1`、`true`、`yes`、`on`（不区分大小写）视为开启 |
@@ -198,6 +202,7 @@ CLI 参数
       "api": "openai-completions",
       "baseURL": "https://gateway.example/v1",
       "apiKeyEnv": "MY_GATEWAY_API_KEY",
+      "defaultInput": ["text", "image"],
       "models": [
         {
           "id": "gpt-4o",
@@ -285,6 +290,27 @@ dsc \
   --api-key-env CUSTOM_GATEWAY_KEY \
   --no-reasoning
 ```
+
+### 输入能力声明（`input` / `defaultInput`）
+
+图片输入能否发给模型由三项按以下优先级决定（与 DSH `llm-pi-ai` 解析顺序一致）：
+
+1. 模型级 `input`（`settings.json` 的 `providers.<id>.models[].input`，或自定义路由的 `--input` / `DSH_CLI_INPUT`，对路由内全部模型生效）。
+2. 内置 pi-ai 目录能力：provider id 命中已安装目录（如 `kimi-coding`、`moonshotai`）且对应模型在目录中时自动继承，无需重复声明。
+3. 路由级 `defaultInput`（`settings.json` 的 `providers.<id>.defaultInput`，或自定义路由的 `--default-input` / `DSH_CLI_DEFAULT_INPUT`）。
+4. 以上均未声明时，未命中目录的自定义 provider 按纯文本处理，不默认发送图片。
+
+说明与示例：
+
+- **默认策略**：不盲目把所有路由默认声明为 `text+image`。若上游实际不支持图片却声明支持，请求会因携带 `image_url` 被上游以 400 拒绝，且图片会留在会话历史中，导致后续纯文本消息也持续失败。因此默认继承目录能力，未命中的自定义路由默认只支持文本，并在用户携带图片时提前拦截提示。
+- **自定义路由**：需要图片能力时显式声明 `--default-input text,image`（或 `--input text,image` 强制覆盖目录能力）：
+  ```bash
+  dsc --provider my-gateway -m vision-model \
+    --base-url https://api.example.com/v1 --api-key-env CUSTOM_GATEWAY_KEY \
+    --default-input text,image
+  ```
+- **持久化 provider**：在 `settings.json` 的 provider 上写 `defaultInput`，或在具体模型条目上写 `input`（`dsc setting provider` 编辑时会保留已有字段）；也可在启动时用 `--input` / `--default-input` 临时覆盖当前选中的 dsh-cli provider。
+- **声明后仍被拦截**：若模型明确声明不支持图片（例如目录中的纯文本模型），在 `dsc` 输入框粘贴或拖入图片路径后发送会被拦截并提示切换模型或调整能力声明；Bridge 的 `turn.send` 也会返回 `MODEL_DOES_NOT_SUPPORT_IMAGES`，不会把图片转交给模型或写入占位文本。
 
 ---
 

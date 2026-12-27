@@ -4,13 +4,35 @@ import type {
   AskUserQuestionItem,
   ApprovalOutcome,
   FileDiff,
+  ImageMediaType,
 } from '../protocol/types.js'
 
 export type DshDisposer = () => void
 
+export interface DshImageAttachmentRef {
+  readonly attachmentId: string
+  readonly mediaType: ImageMediaType
+  readonly bytes: number
+  readonly width: number
+  readonly height: number
+  readonly name?: string
+  readonly originalDimensions?: { readonly width: number; readonly height: number }
+}
+
+export interface DshSaveImageAttachment {
+  readonly data: Uint8Array
+  readonly mediaType: ImageMediaType
+  readonly name?: string
+}
+
+export interface DshAttachmentStore {
+  saveImages(inputs: readonly DshSaveImageAttachment[]): Promise<readonly DshImageAttachmentRef[]>
+}
+
 export interface DshContentBlock {
   readonly type: string
   readonly text?: string
+  readonly attachment?: DshImageAttachmentRef
 }
 
 export interface DshUserMessage {
@@ -154,6 +176,7 @@ export interface DshLlmModelInfo {
 
 export interface DshLlmResolvedModelInfo extends DshLlmModelInfo {
   readonly context?: { readonly contextWindow: number }
+  readonly inputModalities?: readonly string[]
   readonly reasoning?: {
     readonly efforts: readonly { readonly id: string; readonly name: string; readonly description?: string }[]
     readonly defaultEffort?: string

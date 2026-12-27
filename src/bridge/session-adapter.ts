@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { ProtocolError } from '../protocol/types.js'
+import { parseImageMapBlock } from '../protocol/image-refs.js'
+import { admitTurnImages } from './image-attachments.js'
 import { getOptionalService } from './dsh-types.js'
 import type {
   BridgeEvent,
@@ -16,6 +18,7 @@ import type {
   SessionResumeParams,
   SessionResumeResult,
   HistoryStep,
+  ImageReference,
   SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
@@ -28,6 +31,8 @@ import type {
   DshAgentHandle,
   DshAgentPresets,
   DshAssistantStreamEvent,
+  DshAttachmentStore,
+  DshContentBlock,
   DshContext,
   DshDisposer,
   DshMessage,
@@ -36,6 +41,7 @@ import type {
   DshSessionEvent,
   DshCompaction,
   DshPermissionPresets,
+  DshUserMessage,
 } from './dsh-types.js'
 import { SessionMetricsTracker } from './session-metrics.js'
 
@@ -78,6 +84,23 @@ function record(value: unknown): RecordLike | undefined {
 
 function textOf(value: unknown): string | undefined {
   return typeof value === 'string' ? value : undefined
+}
+
+async function assertModelAcceptsImages(ctx: DshContext, active: ActiveSession): Promise<void> {
+  const selection = active.agent.model.current() ?? ctx.agentDefaultModel.currentSelection()
+  if (selection === undefined) return
+  let inputModalities: readonly string[] | undefined
+  try {
+    const info = await ctx.llm.resolveModelInfo(selection.provider, selection.model, AbortSignal.timeout(5_000))
+    inputModalities = info.inputModalities
+  } catch {
+    return
+  }
+  if (inputModalities === undefined || inputModalities.includes('image')) return
+  throw new ProtocolError(
+    'MODEL_DOES_NOT_SUPPORT_IMAGES',
+    `Model ${selection.provider}/${selection.model} does not accept image input. Switch to a model that declares image input, or add "image" to defaultInput/input for this custom provider (for example --default-input text,image or --input text,image).`,
+  )
 }
 
 function argumentsTextOf(value: unknown): string | undefined {
@@ -246,7 +269,16 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
       const message = (data ?? record(event) ?? event) as DshMessage
       if (message.source?.kind !== 'user' || openTurn === undefined) continue
       const turn = ensureTurn(openTurn)
-      turn.userText += messageText(message)
+      const parsed = parseImageMapBlock(messageText(message))
+      turn.userText += parsed.text
+      if (parsed.entries.length > 0) {
+        const images = turn.images ?? (turn.images = [])
+        for (const entry of parsed.entries) {
+          if (!images.some((image) => image.index === entry.index)) {
+            images.push({ index: entry.index, path: entry.path })
+          }
+        }
+      }
       continue
     }
     if (event.type === 'assistant/message') {
@@ -314,7 +346,21 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
   const limit = maxRecentTurns <= 0 ? 0 : Math.floor(maxRecentTurns)
   const ordered = [...turns.values()].sort((a, b) => Number(a.turnId) - Number(b.turnId))
   const recent = limit === 0 ? [] : ordered.slice(-limit)
-  return { totalTurns, omittedTurns: Math.max(0, totalTurns - recent.length), turns: recent }
+  const catalog = new Map<number, string>()
+  for (const turn of ordered) {
+    for (const image of turn.images ?? []) {
+      if (!catalog.has(image.index)) catalog.set(image.index, image.path)
+    }
+  }
+  const images: ImageReference[] = [...catalog.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([index, imagePath]) => ({ index, path: imagePath }))
+  return {
+    totalTurns,
+    omittedTurns: Math.max(0, totalTurns - recent.length),
+    turns: recent,
+    ...(images.length > 0 ? { images } : {}),
+  }
 }
 
 export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps): SessionAdapter {
@@ -644,10 +690,17 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
     async send(params) {
       const active = requireActive(params.sessionId)
-      const message = {
+      if (params.images !== undefined && params.images.length > 0) {
+        await assertModelAcceptsImages(ctx, active)
+      }
+      const attachments = getOptionalService<DshAttachmentStore>(ctx, 'attachments')
+      const imageRefs = await admitTurnImages(attachments, params.images)
+      const content: DshContentBlock[] = [{ type: 'text', text: params.text }]
+      for (const ref of imageRefs) content.push({ type: 'image', attachment: ref })
+      const message: DshUserMessage = {
         id: randomUUID(),
-        role: 'user' as const,
-        content: [{ type: 'text' as const, text: params.text }],
+        role: 'user',
+        content,
         source: { kind: 'user' },
       }
       if (params.mode === 'steer') active.agent.steer(message)

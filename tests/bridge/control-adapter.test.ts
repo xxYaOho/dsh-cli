@@ -33,6 +33,47 @@ test('normalizeLocalizedText follows the system locale when no explicit locale i
   }
 })
 
+test('collectRuntimeCatalog exposes resolved inputModalities on provider models', async () => {
+  const { createControlAdapter } = await import('../../dist/bridge/control-adapter.js')
+  const POOL = {
+    'm-image': { provider: 'p-one', id: 'm-image', name: 'Image Model', inputModalities: ['text', 'image'] },
+    'm-text': { provider: 'p-one', id: 'm-text', name: 'Text Model', inputModalities: ['text'] },
+    'm-unknown': { provider: 'p-one', id: 'm-unknown', name: 'Unknown Model' },
+    'm-filtered': { provider: 'p-one', id: 'm-filtered', name: 'Filtered Model', inputModalities: ['text', 'audio', 'image'] },
+  } as const
+  const ctx = {
+    on: () => () => {},
+    get: () => undefined,
+    llm: {
+      listProviders: () => [{ id: 'p-one', name: 'Provider One' }],
+      listModels: async () => Object.values(POOL).map(({ provider, id, name }) => ({ provider, id, name })),
+      resolveModelInfo: async (_provider: string, modelId: keyof typeof POOL) => POOL[modelId],
+    },
+    skills: { list: async () => [] },
+  } as never
+  const control = createControlAdapter(ctx, {
+    sessions: { active: () => undefined } as never,
+    emit: () => {},
+    routeSource: 'test',
+    dshVersion: '0.4.0-alpha.1',
+  })
+  try {
+    const catalog = await control.collectRuntimeCatalog()
+    const models = catalog.providers[0]?.models ?? []
+    assert.deepEqual(
+      models.map((model) => [model.id, model.inputModalities]),
+      [
+        ['m-image', ['text', 'image']],
+        ['m-text', ['text']],
+        ['m-unknown', undefined],
+        ['m-filtered', ['text', 'image']],
+      ],
+    )
+  } finally {
+    control.dispose()
+  }
+})
+
 test('collectRuntimeCatalog filters broken presets and uses upstream custom preset labels (T8)', async () => {
   const { createControlAdapter } = await import('../../dist/bridge/control-adapter.js')
   const presetsService = {
