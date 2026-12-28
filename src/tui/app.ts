@@ -722,6 +722,70 @@ export class DshTuiApp {
       case 'account.updated':
         break
 
+      case 'turn.notice': {
+        this.processStore.recordTurnNotice(event.turnId, event.text)
+        this.dispatchMainOp({ kind: 'notice', text: event.text })
+        this.scheduleRender()
+        break
+      }
+
+      case 'subagent.started': {
+        this.processStore.recordSubagentStarted({
+          agentSessionId: event.agentSessionId,
+          ...(event.parentCallId === undefined ? {} : { parentCallId: event.parentCallId }),
+          name: event.name,
+          ...(event.label === undefined ? {} : { label: event.label }),
+          depth: event.depth,
+        })
+        this.scheduleRender()
+        break
+      }
+
+      case 'subagent.text': {
+        this.processStore.recordSubagentText(event.agentSessionId, event.channel, event.text)
+        this.scheduleRender()
+        break
+      }
+
+      case 'subagent.tool.started': {
+        this.processStore.recordSubagentToolStarted({
+          agentSessionId: event.agentSessionId,
+          callId: event.callId,
+          name: event.name,
+          argumentsJson: event.argumentsJson,
+        })
+        this.scheduleRender()
+        break
+      }
+
+      case 'subagent.tool.finished': {
+        this.processStore.recordSubagentToolFinished({
+          agentSessionId: event.agentSessionId,
+          callId: event.callId,
+          name: event.name,
+          ok: event.ok,
+          summary: event.summary,
+          ...(event.diffs !== undefined ? { diffs: event.diffs } : {}),
+          ...(event.error !== undefined ? { error: event.error } : {}),
+        })
+        this.scheduleRender()
+        break
+      }
+
+      case 'subagent.turn.started':
+      case 'subagent.turn.finished':
+        // Child turn boundaries are already visible through their text/tool events.
+        break
+
+      case 'subagent.finished': {
+        this.processStore.recordSubagentFinished(event.agentSessionId, {
+          ...(event.closingText === undefined ? {} : { closingText: event.closingText }),
+          ...(event.stopReason === undefined ? {} : { stopReason: event.stopReason }),
+        })
+        this.scheduleRender()
+        break
+      }
+
       default: {
         const _exhaustive: never = event
         void _exhaustive
@@ -1620,9 +1684,11 @@ export class DshTuiApp {
         }
         try {
           const list = await this.engine.listSessions()
+          // Subagent child sessions are internal workspaces of a parent turn; hide them from resume.
+          const sessions = list.sessions.filter((item) => item.origin !== 'subagent')
           this.activeOverlay = showResumeSelector(
             this.tui,
-            list.sessions,
+            sessions,
             (id) => {
               this.activeOverlay = null
               void this.resumeById(id)
@@ -2036,8 +2102,9 @@ export class DshTuiApp {
       const source = normalizedTurns[index]
       const userText = source?.userText ?? turn.userText
       const images = source?.images ?? []
-      this.transcript.appendUserMessage(userText, images)
+      if (userText || images.length > 0) this.transcript.appendUserMessage(userText, images)
       if (userText) this.sessionHistory.push({ role: 'user', text: userText })
+      for (const notice of turn.notices ?? []) this.transcript.appendNotice(notice)
       if (turn.steps.some((step) => step.kind !== 'assistant')) {
         this.transcript.appendProcessRow(createTurnSummaryView(turn))
       }

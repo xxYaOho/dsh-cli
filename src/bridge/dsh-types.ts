@@ -143,6 +143,8 @@ export interface DshSessionListRow {
     readonly createdAt?: string
     readonly updatedAt?: string
     readonly title?: string
+    /** DSH product classification when the session was created from another one. */
+    readonly origin?: 'subagent' | 'side' | 'rewind'
   }
   readonly live?: boolean
   readonly persisted?: boolean

@@ -333,6 +333,8 @@ export interface SessionListItem {
   cwd?: string
   updatedAt?: string
   live?: boolean
+  /** DSH session origin when this session was created from another one. */
+  origin?: 'subagent' | 'side' | 'rewind'
 }
 
 export interface SessionListResult {
@@ -364,6 +366,8 @@ export interface HistoryTurn {
   steps?: HistoryStep[]
   /** Image mapping entries referenced by this turn, when present. */
   images?: ImageReference[]
+  /** Runtime notification bodies delivered inside this turn (for example subagent settlement notices). */
+  notices?: string[]
 }
 
 export interface SessionResumeParams {
@@ -674,6 +678,68 @@ export type BridgeEvent =
   | { kind: 'status.updated'; status: StatusSnapshot }
   | { kind: 'turn.finished'; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string; metrics?: TurnMetrics }
   | { kind: 'account.updated'; state: AccountStateResult }
+  | {
+      /** A descendant subagent session registered with this bridge session. */
+      kind: 'subagent.started'
+      agentSessionId: string
+      parentSessionId: string
+      /** Parent-owned delegation tool call that produced this child, when bound. */
+      parentCallId?: string
+      name: string
+      label?: string
+      depth: number
+      mode: 'one-shot' | 'continuable' | 'external' | 'unknown'
+    }
+  | {
+      /** One complete assistant/thinking message appended by a descendant session. */
+      kind: 'subagent.text'
+      agentSessionId: string
+      turnId?: string
+      channel: 'assistant' | 'thinking'
+      text: string
+    }
+  | {
+      kind: 'subagent.tool.started'
+      agentSessionId: string
+      turnId?: string
+      callId: string
+      name: string
+      argumentsJson: string
+    }
+  | {
+      kind: 'subagent.tool.finished'
+      agentSessionId: string
+      turnId?: string
+      callId: string
+      name: string
+      ok: boolean
+      summary: string
+      diffs?: FileDiff[]
+      error?: string
+    }
+  | { kind: 'subagent.turn.started'; agentSessionId: string; turnId: string }
+  | { kind: 'subagent.turn.finished'; agentSessionId: string; turnId: string; reason: 'completed' | 'cancelled' | 'error'; error?: string }
+  | {
+      /** A descendant settled; the closing text comes from its settlement notice. */
+      kind: 'subagent.finished'
+      agentSessionId: string
+      parentSessionId: string
+      name?: string
+      label?: string
+      summary?: string
+      closingText?: string
+      stopReason?: string
+    }
+  | {
+      /** Runtime notification delivered as a user message of a non-user source inside one turn. */
+      kind: 'turn.notice'
+      turnId: string
+      text: string
+      summary?: string
+      stopReason?: string
+      agentSessionId?: string
+      name?: string
+    }
 
 export interface WireError {
   code: string

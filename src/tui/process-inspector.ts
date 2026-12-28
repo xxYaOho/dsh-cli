@@ -16,6 +16,7 @@ import {
   sanitizeProcessText,
   type ProcessTreeNode,
 } from './process-tree-model.js'
+import { classifyToolActivity } from './activity-wave.js'
 import type { ProcessTurnRecord } from './process-store.js'
 import { semantic } from './theme.js'
 import type { HistoryToolEntry } from '../protocol/types.js'
@@ -65,6 +66,14 @@ function toolState(tool: HistoryToolEntry): { label: string; styled: string } {
   }
   if (tool.ok === false) return { label: 'failed', styled: semantic.error('✗ failed') }
   return { label: 'done', styled: semantic.success('✓ done') }
+}
+
+function subagentNodeState(node: ProcessTreeNode): { label: string; styled: string } {
+  const status = node.subagent?.status ?? 'running'
+  if (status === 'running') return { label: 'running', styled: semantic.warning('◌ running') }
+  if (status === 'completed') return { label: 'done', styled: semantic.success('✓ done') }
+  if (status === 'cancelled') return { label: 'cancelled', styled: semantic.muted('⨯ cancelled') }
+  return { label: 'failed', styled: semantic.error('✗ failed') }
 }
 
 export class ProcessInspectorController {
@@ -345,6 +354,9 @@ export class ProcessInspectorController {
       lines.push(
         `${semantic.accentBold(`Turn ${turnIndex + 1}`)} ${semantic.muted(inlineProcessText(turn.turnId))} · ${inlineProcessText(turn.status)}${user === '' ? '' : ` · ${inlineProcessText(user)}`}`,
       )
+      for (const notice of turn.notices ?? []) {
+        lines.push(semantic.muted(`  ${inlineProcessText(notice)}`))
+      }
       if (turnNodes.length === 0) {
         lines.push(semantic.muted('  (no process nodes)'))
         continue
@@ -367,6 +379,8 @@ export class ProcessInspectorController {
     let state: string
     if (node.kind === 'tool' && node.tool !== undefined) {
       state = toolState(node.tool).styled
+    } else if (node.kind === 'subagent') {
+      state = subagentNodeState(node).styled
     } else if (node.kind === 'thinking') {
       state = semantic.accent('●')
     } else {
@@ -391,6 +405,10 @@ export class ProcessInspectorController {
       appendWrappedText(lines, node.assistantText ?? '', cols)
       return
     }
+    if (node.kind === 'subagent') {
+      this.appendSubagentDetails(lines, node, cols)
+      return
+    }
     const tool = node.tool
     if (tool === undefined) return
     const state = toolState(tool)
@@ -404,6 +422,39 @@ export class ProcessInspectorController {
       for (const line of formatFullDiffLines(tool.diffs, diffWidth)) {
         lines.push(`    ${singleLineText(line)}`)
       }
+    }
+  }
+
+  private appendSubagentDetails(lines: string[], node: ProcessTreeNode, cols: number): void {
+    const activity = node.subagent
+    if (activity === undefined) return
+    const state = subagentNodeState(node)
+    lines.push(`${semantic.muted('    status:')} ${state.styled}`)
+    const meta: string[] = [`depth ${activity.depth}`]
+    if (activity.label !== undefined) meta.push(`label ${inlineProcessText(activity.label)}`)
+    lines.push(semantic.muted(`    ${meta.join(' · ')}`))
+    if (activity.text !== '') {
+      lines.push(semantic.muted('    output:'))
+      appendWrappedText(lines, activity.text, cols)
+    }
+    if (activity.thinking !== undefined && activity.thinking !== '') {
+      lines.push(semantic.muted('    thinking:'))
+      appendWrappedText(lines, activity.thinking, cols)
+    }
+    if (activity.tools.length > 0) {
+      lines.push(semantic.muted('    tools:'))
+      for (const tool of activity.tools) {
+        const target = classifyToolActivity(tool.name, tool.argumentsJson).target
+        const icon = tool.finished === false
+          ? semantic.warning('◌')
+          : tool.ok ? semantic.success('✓') : semantic.error('✗')
+        const label = `${tool.name}${target === undefined ? '' : ` · ${inlineProcessText(target)}`}`
+        lines.push(`    ${icon} ${truncateToWidth(label, Math.max(1, cols - 10), '')}`)
+      }
+    }
+    if (activity.closingText !== undefined) {
+      lines.push(semantic.muted('    closing:'))
+      appendWrappedText(lines, activity.closingText, cols)
     }
   }
 }

@@ -225,10 +225,49 @@ function nonEmptyIdOf(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+function isDelegationToolName(name: string): boolean {
+  return name === 'subagent' || name === 'subagent_fork'
+}
+
+function declaredDelegationName(argumentsJson: string | undefined): string | undefined {
+  if (argumentsJson === undefined || argumentsJson === '') return undefined
+  try {
+    const parsed: unknown = JSON.parse(argumentsJson)
+    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+      const name = (parsed as RecordLike).name
+      return typeof name === 'string' && name !== '' ? name : undefined
+    }
+  } catch {
+    // Delegation arguments are streamed JSON; an unparseable prefix has no name yet.
+  }
+  return undefined
+}
+
+const SETTLED_CLOSING_MARKER = 'Its closing message:'
+
+function closingTextFromNotice(text: string): string | undefined {
+  const index = text.indexOf(SETTLED_CLOSING_MARKER)
+  if (index === -1) return undefined
+  const closing = text.slice(index + SETTLED_CLOSING_MARKER.length).trim()
+  return closing === '' ? undefined : closing
+}
+
+interface SubagentDescendantRecord {
+  parentSessionId: string
+  agentSessionId: string
+  name: string
+  label?: string
+  depth: number
+  mode: 'one-shot' | 'continuable' | 'external' | 'unknown'
+  parentCallId?: string
+  settled?: boolean
+}
+
 export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
   const turns = new Map<string, HistoryTurn>()
   const toolCalls = new Map<string, { turnId: string; tool: HistoryToolEntry }>()
   let openTurn: string | undefined
+  const pendingNotices: string[] = []
 
   const ensureTurn = (turnId: string): HistoryTurn => {
     const existing = turns.get(turnId)
@@ -236,6 +275,11 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
     const created: HistoryTurn = { turnId, userText: '', assistantText: '', tools: [], steps: [] }
     turns.set(turnId, created)
     return created
+  }
+
+  const appendTurnNotice = (turn: HistoryTurn, notice: string): void => {
+    const notices = turn.notices ?? (turn.notices = [])
+    notices.push(notice)
   }
 
   const appendTextStep = (turn: HistoryTurn, kind: 'thinking' | 'assistant', text: string): void => {
@@ -256,6 +300,10 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
       if (turnId !== undefined) {
         ensureTurn(turnId)
         openTurn = turnId
+        if (pendingNotices.length > 0) {
+          const turn = ensureTurn(turnId)
+          for (const notice of pendingNotices.splice(0)) appendTurnNotice(turn, notice)
+        }
       }
       continue
     }
@@ -267,6 +315,14 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
     }
     if (event.type === 'user/message') {
       const message = (data ?? record(event) ?? event) as DshMessage
+      if (message.source?.kind === 'subagent-settled') {
+        const notice = messageText(message)
+        if (notice !== '') {
+          if (openTurn !== undefined) appendTurnNotice(ensureTurn(openTurn), notice)
+          else pendingNotices.push(notice)
+        }
+        continue
+      }
       if (message.source?.kind !== 'user' || openTurn === undefined) continue
       const turn = ensureTurn(openTurn)
       const parsed = parseImageMapBlock(messageText(message))
@@ -345,6 +401,10 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
   const totalTurns = turns.size
   const limit = maxRecentTurns <= 0 ? 0 : Math.floor(maxRecentTurns)
   const ordered = [...turns.values()].sort((a, b) => Number(a.turnId) - Number(b.turnId))
+  if (pendingNotices.length > 0 && ordered.length > 0) {
+    const last = ordered[ordered.length - 1]
+    if (last !== undefined) for (const notice of pendingNotices.splice(0)) appendTurnNotice(last, notice)
+  }
   const recent = limit === 0 ? [] : ordered.slice(-limit)
   const catalog = new Map<number, string>()
   for (const turn of ordered) {
@@ -371,10 +431,254 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   let liveTurn: string | undefined
   let streamAttemptId: string | undefined
   let streamAttemptEmittedDelta = false
+  const subagentDescendants = new Map<string, SubagentDescendantRecord>()
+  const openDelegationCalls = new Map<string, Map<string, { name?: string; seq: number }>>()
+  const descendantToolNames = new Map<string, Map<string, string>>()
+  let delegationCallSeq = 0
 
   const resetStreamAttemptTracking = (): void => {
     streamAttemptId = undefined
     streamAttemptEmittedDelta = false
+  }
+
+  const clearSubagentTracking = (): void => {
+    subagentDescendants.clear()
+    openDelegationCalls.clear()
+    descendantToolNames.clear()
+    delegationCallSeq = 0
+  }
+
+  const trackOpenDelegation = (sessionId: string, callId: string, declaredName: string | undefined): void => {
+    if (callId === '') return
+    let open = openDelegationCalls.get(sessionId)
+    if (open === undefined) {
+      open = new Map()
+      openDelegationCalls.set(sessionId, open)
+    }
+    delegationCallSeq += 1
+    open.set(callId, { ...(declaredName === undefined ? {} : { name: declaredName }), seq: delegationCallSeq })
+  }
+
+  const untrackOpenDelegation = (sessionId: string, callId: string): void => {
+    openDelegationCalls.get(sessionId)?.delete(callId)
+  }
+
+  /** Bind one catalog child to the parent's still-open delegation tool call. */
+  const bindDelegationCall = (parentSessionId: string, entry: SubagentDescendantRecord): void => {
+    const open = openDelegationCalls.get(parentSessionId)
+    if (open === undefined || open.size === 0) return
+    let matched: string | undefined
+    if (entry.name !== undefined) {
+      for (const [callId, info] of open) {
+        if (info.name !== undefined && info.name === entry.name) {
+          matched = callId
+          break
+        }
+      }
+    }
+    if (matched === undefined) {
+      let oldestSeq = Number.POSITIVE_INFINITY
+      for (const [callId, info] of open) {
+        if (info.seq < oldestSeq) {
+          oldestSeq = info.seq
+          matched = callId
+        }
+      }
+    }
+    if (matched === undefined) return
+    open.delete(matched)
+    entry.parentCallId = matched
+  }
+
+  const registerDescendantFromCatalog = (
+    parentSessionId: string,
+    data: RecordLike | undefined,
+    emitStarted = true,
+  ): void => {
+    const childId = textOf(data?.childId)
+    if (childId === undefined || childId === '') return
+    const existing = subagentDescendants.get(childId)
+    if (existing !== undefined) {
+      if (existing.parentCallId === undefined) bindDelegationCall(parentSessionId, existing)
+      return
+    }
+    const modeValue = textOf(data?.mode)
+    const mode: SubagentDescendantRecord['mode'] =
+      modeValue === 'one-shot' || modeValue === 'continuable' || modeValue === 'external'
+        ? modeValue
+        : 'unknown'
+    const parent = subagentDescendants.get(parentSessionId)
+    const parentDepth = parentSessionId === activeSession?.sessionId ? 0 : parent?.depth
+    const depth = parentDepth === undefined ? 1 : parentDepth + 1
+    const name = textOf(data?.name) ?? textOf(data?.label) ?? 'subagent'
+    const label = textOf(data?.label)
+    const entry: SubagentDescendantRecord = {
+      parentSessionId,
+      agentSessionId: childId,
+      name,
+      ...(label === undefined ? {} : { label }),
+      depth,
+      mode,
+    }
+    subagentDescendants.set(childId, entry)
+    bindDelegationCall(parentSessionId, entry)
+    if (!emitStarted) return
+    deps.emit({
+      kind: 'subagent.started',
+      agentSessionId: childId,
+      parentSessionId,
+      ...(entry.parentCallId === undefined ? {} : { parentCallId: entry.parentCallId }),
+      name,
+      ...(label === undefined ? {} : { label }),
+      depth,
+      mode,
+    })
+  }
+
+  const emitSettlementNotice = (message: DshMessage): void => {
+    const source = record(message.source)
+    if (source === undefined || source.kind !== 'subagent-settled') return
+    const senderSessionId = textOf(source.senderSessionId)
+    const summary = textOf(source.summary)
+    const stopReason = textOf(source.stopReason)
+    const closingText = closingTextFromNotice(messageText(message))
+    const entry = senderSessionId === undefined ? undefined : subagentDescendants.get(senderSessionId)
+    if (entry !== undefined && entry.settled !== true) {
+      entry.settled = true
+      deps.emit({
+        kind: 'subagent.finished',
+        agentSessionId: entry.agentSessionId,
+        parentSessionId: activeSession?.sessionId ?? entry.parentSessionId,
+        name: entry.name,
+        ...(entry.label === undefined ? {} : { label: entry.label }),
+        ...(summary === undefined ? {} : { summary }),
+        ...(closingText === undefined ? {} : { closingText }),
+        ...(stopReason === undefined ? {} : { stopReason }),
+      })
+    }
+    deps.emit({
+      kind: 'turn.notice',
+      turnId: liveTurn ?? '',
+      text: messageText(message),
+      ...(summary === undefined ? {} : { summary }),
+      ...(stopReason === undefined ? {} : { stopReason }),
+      ...(senderSessionId === undefined ? {} : { agentSessionId: senderSessionId }),
+      ...(entry?.name === undefined ? {} : { name: entry.name }),
+    })
+  }
+
+  const handleDescendantSessionEvent = (session: DshSession, event: DshSessionEvent): void => {
+    const sessionId = session.id
+    const descendant = subagentDescendants.get(sessionId)
+    if (descendant === undefined) {
+      // A live session outside this bridge's tree only pulls itself in through
+      // its own catalog (for example a grandchild announced by an unknown parent).
+      if (event.type === 'subagent/catalog') registerDescendantFromCatalog(sessionId, parseEventData(event))
+      return
+    }
+    const data = parseEventData(event)
+    if (event.type === 'subagent/catalog') {
+      registerDescendantFromCatalog(sessionId, data)
+      return
+    }
+    if (event.type === 'turn/start') {
+      deps.emit({
+        kind: 'subagent.turn.started',
+        agentSessionId: sessionId,
+        turnId: turnIdOf(data?.turn) ?? '',
+      })
+      return
+    }
+    if (event.type === 'turn/end') {
+      const mapped = mapTurnEndReason(data?.reason)
+      deps.emit({
+        kind: 'subagent.turn.finished',
+        agentSessionId: sessionId,
+        turnId: turnIdOf(data?.turn) ?? '',
+        reason: mapped.reason,
+        ...(mapped.error === undefined ? {} : { error: mapped.error }),
+      })
+      return
+    }
+    if (event.type === 'tool/call') {
+      const turnId = turnIdOf(data?.turn)
+      const callId = textOf(data?.callId) ?? ''
+      const name = textOf(data?.name) ?? 'unknown'
+      const argumentsJson = argumentsTextOf(data?.arguments) ?? '{}'
+      let toolNames = descendantToolNames.get(sessionId)
+      if (toolNames === undefined) {
+        toolNames = new Map()
+        descendantToolNames.set(sessionId, toolNames)
+      }
+      toolNames.set(callId, name)
+      if (isDelegationToolName(name)) trackOpenDelegation(sessionId, callId, declaredDelegationName(argumentsJson))
+      deps.emit({
+        kind: 'subagent.tool.started',
+        agentSessionId: sessionId,
+        ...(turnId === undefined ? {} : { turnId }),
+        callId,
+        name,
+        argumentsJson,
+      })
+      return
+    }
+    if (event.type === 'tool/result') {
+      const turnId = turnIdOf(data?.turn)
+      const message = record(data?.message) as DshMessage | undefined
+      const callId = message?.toolCallId ?? ''
+      const name = descendantToolNames.get(sessionId)?.get(callId) ?? 'unknown'
+      descendantToolNames.get(sessionId)?.delete(callId)
+      if (isDelegationToolName(name)) untrackOpenDelegation(sessionId, callId)
+      const finished: BridgeEvent = {
+        kind: 'subagent.tool.finished',
+        agentSessionId: sessionId,
+        ...(turnId === undefined ? {} : { turnId }),
+        callId,
+        name,
+        ok: message?.isError !== true,
+        summary: messageText(message),
+      }
+      const diffs = narrowDiffs(data?.meta)
+      if (diffs !== undefined) finished.diffs = diffs
+      const error = errorMessageFromTool(data ?? {}, message)
+      if (error !== undefined) finished.error = error
+      deps.emit(finished)
+      return
+    }
+    if (event.type === 'assistant/message') {
+      const message = record(data?.message) as DshMessage | undefined
+      const turnId = turnIdOf(data?.turn)
+      const reasoning = reasoningText(message)
+      if (reasoning !== '') {
+        deps.emit({
+          kind: 'subagent.text',
+          agentSessionId: sessionId,
+          ...(turnId === undefined ? {} : { turnId }),
+          channel: 'thinking',
+          text: reasoning,
+        })
+      }
+      const text = messageText(message)
+      if (text !== '') {
+        deps.emit({
+          kind: 'subagent.text',
+          agentSessionId: sessionId,
+          ...(turnId === undefined ? {} : { turnId }),
+          channel: 'assistant',
+          text,
+        })
+      }
+    }
+  }
+
+  const rebuildSubagentRegistry = (events: readonly DshSessionEvent[]): void => {
+    clearSubagentTracking()
+    const rootId = activeSession?.sessionId
+    if (rootId === undefined) return
+    for (const event of events) {
+      if (event.type !== 'subagent/catalog') continue
+      registerDescendantFromCatalog(rootId, parseEventData(event), false)
+    }
   }
 
   const requireActive = (sessionId: string): ActiveSession => {
@@ -395,6 +699,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     liveTurn = undefined
     metrics.reset()
     resetStreamAttemptTracking()
+    clearSubagentTracking()
   }
 
   const installActive = (sessionId: string, handle: DshAgentHandle): ActiveSession => {
@@ -403,6 +708,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     activeSession = installed
     metrics.reset()
     resetStreamAttemptTracking()
+    clearSubagentTracking()
     return installed
   }
 
@@ -442,9 +748,21 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   }))
 
   disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
-    if (activeSession === undefined || session.id !== activeSession.sessionId) return
+    if (activeSession === undefined) return
+    if (session.id !== activeSession.sessionId) {
+      handleDescendantSessionEvent(session, event)
+      return
+    }
     const turnMetrics = metrics.onEvent(event)
     const data = parseEventData(event)
+    if (event.type === 'subagent/catalog') {
+      registerDescendantFromCatalog(activeSession.sessionId, data)
+      return
+    }
+    if (event.type === 'user/message') {
+      emitSettlementNotice((data ?? record(event) ?? event) as DshMessage)
+      return
+    }
     if (event.type === 'turn/start') {
       const turnId = turnIdOf(data?.turn) ?? ''
       liveTurn = turnId
@@ -456,13 +774,17 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
       const callId = textOf(data?.callId) ?? ''
       const name = textOf(data?.name) ?? 'unknown'
+      const argumentsJson = argumentsTextOf(data?.arguments) ?? '{}'
+      if (isDelegationToolName(name)) {
+        trackOpenDelegation(activeSession.sessionId, callId, declaredDelegationName(argumentsJson))
+      }
       liveToolCalls.set(callId, name)
       deps.emit({
         kind: 'tool.started',
         turnId,
         callId,
         name,
-        argumentsJson: argumentsTextOf(data?.arguments) ?? '{}',
+        argumentsJson,
       })
       return
     }
@@ -472,6 +794,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       const callId = message?.toolCallId ?? ''
       const name = liveToolCalls.get(callId) ?? 'unknown'
       liveToolCalls.delete(callId)
+      if (isDelegationToolName(name)) untrackOpenDelegation(activeSession.sessionId, callId)
       const finished: BridgeEvent = {
         kind: 'tool.finished',
         turnId,
@@ -582,13 +905,17 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
     async list() {
       const rows = await ctx.sessionQuery.listSessions()
-      const sessions: SessionListItem[] = rows.map((row) => ({
-        id: row.header.id,
-        ...(row.header.title === undefined ? {} : { title: row.header.title }),
-        ...(row.header.cwd === undefined ? {} : { cwd: row.header.cwd }),
-        ...(row.header.updatedAt === undefined ? {} : { updatedAt: row.header.updatedAt }),
-        ...(row.live === undefined ? {} : { live: row.live }),
-      }))
+      const sessions: SessionListItem[] = rows.map((row) => {
+        const origin = row.header.origin
+        return {
+          id: row.header.id,
+          ...(row.header.title === undefined ? {} : { title: row.header.title }),
+          ...(row.header.cwd === undefined ? {} : { cwd: row.header.cwd }),
+          ...(row.header.updatedAt === undefined ? {} : { updatedAt: row.header.updatedAt }),
+          ...(origin === undefined ? {} : { origin }),
+          ...(row.live === undefined ? {} : { live: row.live }),
+        }
+      })
       return { sessions }
     },
 
@@ -643,6 +970,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         if (resumedNewly) {
           metrics.reset()
           for (const event of loaded.events) metrics.onEvent(event)
+          rebuildSubagentRegistry(loaded.events)
         }
         const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
         const status = await deps.buildStatus(installed.agent, installed.session)

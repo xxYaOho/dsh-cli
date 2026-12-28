@@ -154,3 +154,75 @@ test('foldHistory keeps legacy thinkingText, assistantText and tools compatible'
   assert.equal(turn.tools[0]?.summary, 'legacy output')
   assert.ok(turn.steps && turn.steps.length > 0)
 })
+
+function settledMessage(text: string) {
+  return {
+    type: 'user/message',
+    data: {
+      source: { kind: 'subagent-settled', form: 'notice', summary: 'notice', senderSessionId: 'child-1' },
+      content: [{ type: 'text', text }],
+    },
+  }
+}
+
+test('foldHistory records subagent-settled notices inside their turn', () => {
+  const history = foldHistory([
+    { type: 'turn/start', data: { turn: 1 } },
+    settledMessage('Background subagent calc finished. Its closing message:CHILD_DONE 4'),
+    {
+      type: 'assistant/message',
+      data: { turn: 1, message: { content: [{ type: 'text', text: 'ack' }] } },
+    },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ], 20)
+
+  const turn = history.turns[0]
+  assert.ok(turn)
+  assert.deepEqual(turn.notices, ['Background subagent calc finished. Its closing message:CHILD_DONE 4'])
+  assert.equal(turn.userText, '')
+})
+
+test('foldHistory attaches notices delivered before their turn to that turn', () => {
+  const history = foldHistory([
+    { type: 'turn/end', data: { turn: 0, reason: { kind: 'completed' } } },
+    settledMessage('early notice'),
+    { type: 'turn/start', data: { turn: 1 } },
+    {
+      type: 'assistant/message',
+      data: { turn: 1, message: { content: [{ type: 'text', text: 'reply' }] } },
+    },
+  ], 20)
+
+  const turn = history.turns.find((entry) => entry.turnId === '1')
+  assert.ok(turn)
+  assert.deepEqual(turn.notices, ['early notice'])
+})
+
+test('foldHistory ignores user prompts and other runtime sources for notices', () => {
+  const history = foldHistory([
+    { type: 'turn/start', data: { turn: 1 } },
+    userMessage('real prompt'),
+    {
+      type: 'user/message',
+      data: { source: { kind: 'runtime-context' }, content: [{ type: 'text', text: 'context body' }] },
+    },
+  ], 20)
+
+  const turn = history.turns[0]
+  assert.ok(turn)
+  assert.equal(turn.notices, undefined)
+  assert.equal(turn.userText, 'real prompt')
+})
+
+test('foldHistory appends trailing notices without a turn to the latest turn', () => {
+  const history = foldHistory([
+    { type: 'turn/start', data: { turn: 1 } },
+    userMessage('prompt'),
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+    settledMessage('stranded notice'),
+  ], 20)
+
+  const turn = history.turns[0]
+  assert.ok(turn)
+  assert.deepEqual(turn.notices, ['stranded notice'])
+})

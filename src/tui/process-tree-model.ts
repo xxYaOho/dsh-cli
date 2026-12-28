@@ -1,17 +1,29 @@
 import { replaceControlCharacters, stripTerminalSequences } from '@earendil-works/pi-tui'
 import type { HistoryToolEntry } from '../protocol/types.js'
 import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
-import type { ProcessStep, ProcessTurnRecord } from './process-store.js'
+import type { ProcessStep, ProcessTurnRecord, SubagentActivityRecord } from './process-store.js'
 
 export interface ProcessTreeNode {
   id: string
   turnIndex: number
   stepIndex: number
-  kind: ProcessStep['kind']
+  kind: ProcessStep['kind'] | 'subagent'
   thinkingText?: string
   thinkingDurationMs?: number
   tool?: HistoryToolEntry
   assistantText?: string
+  subagent?: SubagentActivityRecord
+}
+
+const SUBAGENT_STATUS_LABELS: Record<NonNullable<SubagentActivityRecord['status']>, string> = {
+  running: 'running',
+  completed: 'done',
+  cancelled: 'cancelled',
+  error: 'failed',
+}
+
+function subagentStatusLabel(status: NonNullable<SubagentActivityRecord['status']> | undefined): string {
+  return SUBAGENT_STATUS_LABELS[status ?? 'running']
 }
 
 function sanitize(text: string): string {
@@ -77,6 +89,15 @@ export function buildProcessTreeNodes(turns: readonly ProcessTurnRecord[]): Proc
         kind: 'tool',
         tool: step.tool,
       })
+      if (step.subagent !== undefined) {
+        nodes.push({
+          id: `${turnIndex}:${turn.turnId}:${stepIndex}:subagent`,
+          turnIndex,
+          stepIndex,
+          kind: 'subagent',
+          subagent: step.subagent,
+        })
+      }
     })
   })
   return nodes
@@ -93,6 +114,10 @@ export function processTreeNodeTitle(node: ProcessTreeNode): string {
   if (node.kind === 'assistant') {
     const preview = firstLine(sanitize(node.assistantText ?? ''))
     return preview === '' ? 'Assistant' : `Assistant · ${preview}`
+  }
+  if (node.kind === 'subagent') {
+    const name = inlineProcessText(node.subagent?.name ?? '') || 'subagent'
+    return `Subagent ${name} · ${subagentStatusLabel(node.subagent?.status)}`
   }
   const tool = node.tool
   // 对齐两屏公共语义：sidebar 用 !tool，inspector 用 tool === undefined，对类型内输入等价
