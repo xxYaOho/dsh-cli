@@ -16,7 +16,8 @@ import {
   sanitizeProcessText,
   type ProcessTreeNode,
 } from './process-tree-model.js'
-import type { ProcessTurnRecord } from './process-store.js'
+import { classifyToolActivity } from './activity-wave.js'
+import { subagentStatusLabel, type ProcessTurnRecord } from './process-store.js'
 import type { QuoteHistoryMessage, QuoteItem, QuoteStore } from './quote-store.js'
 import { BRAND_PRIMARY_HEX, semantic } from './theme.js'
 
@@ -671,6 +672,24 @@ export class SidebarController {
           const body = sanitizeProcessText(node.assistantText ?? '') || '(empty)'
           for (const l of wrapTextWithAnsi(body, innerW)) {
             lines.push(`    ${l}`)
+          }
+        } else if (node.kind === 'subagent' && node.subagent !== undefined) {
+          const activity = node.subagent
+          lines.push(`    ${theme.muted}${subagentStatusLabel(activity.status)}${RESET}`)
+          if (activity.text !== '') {
+            for (const l of wrapTextWithAnsi(sanitizeProcessText(activity.text), innerW)) {
+              lines.push(`    ${l}`)
+            }
+          }
+          for (const tool of activity.tools) {
+            const target = classifyToolActivity(tool.name, tool.argumentsJson).target
+            const label = `${tool.name}${target === undefined ? '' : ` · ${inlineProcessText(target)}`}`
+            lines.push(truncateToWidth(`    ${theme.muted}${label}${RESET}`, width, '…'))
+          }
+          if (activity.closingText !== undefined) {
+            for (const l of wrapTextWithAnsi(sanitizeProcessText(activity.closingText), innerW)) {
+              lines.push(`    ${theme.muted}${l}${RESET}`)
+            }
           }
         } else if (node.tool) {
           const t = node.tool

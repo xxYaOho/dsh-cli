@@ -17,6 +17,38 @@ export interface ProcessToolStep {
   kind: 'tool'
   tool: HistoryToolEntry
   durationMs: number
+  /** Live activity of the descendant session this delegation started, when known. */
+  subagent?: SubagentActivityRecord
+}
+
+export interface SubagentActivityRecord {
+  agentSessionId: string
+  name: string
+  label?: string
+  depth: number
+  status: 'running' | 'completed' | 'cancelled' | 'error'
+  /** Assistant text appended by the descendant session. */
+  text: string
+  thinking?: string
+  tools: HistoryToolEntry[]
+  closingText?: string
+  stopReason?: string
+}
+
+export type SubagentFinishedInput = {
+  closingText?: string
+  stopReason?: string
+}
+
+const SUBAGENT_STATUS_LABELS: Record<SubagentActivityRecord['status'], string> = {
+  running: 'running',
+  completed: 'done',
+  cancelled: 'cancelled',
+  error: 'failed',
+}
+
+export function subagentStatusLabel(status: SubagentActivityRecord['status'] | undefined): string {
+  return SUBAGENT_STATUS_LABELS[status ?? 'running']
 }
 
 export interface ProcessAssistantStep {
@@ -36,6 +68,8 @@ export interface ProcessTurnRecord {
   endedAt?: number
   steps: ProcessStep[]
   metrics?: TurnMetrics
+  /** Runtime notification bodies delivered inside this turn. */
+  notices?: string[]
 }
 
 export interface ProcessPhaseCounts {
@@ -106,6 +140,16 @@ interface ActiveTurn {
 
 function nonNegativeElapsed(startedAt: number, endedAt: number): number {
   return Math.max(0, endedAt - startedAt)
+}
+
+function isDelegationToolName(name: string): boolean {
+  return name === 'subagent' || name === 'subagent_fork'
+}
+
+function subagentStatusFromStopReason(stopReason: string | undefined): 'completed' | 'cancelled' | 'error' {
+  if (stopReason === 'aborted') return 'cancelled'
+  if (stopReason !== undefined && stopReason !== 'completed') return 'error'
+  return 'completed'
 }
 
 function copyTool(tool: HistoryToolEntry): HistoryToolEntry {
@@ -221,6 +265,7 @@ export class TurnProcessStore {
   private readonly records: ProcessTurnRecord[] = []
   private readonly now: () => number
   private active: ActiveTurn | null = null
+  private readonly activeSubagents = new Map<string, SubagentActivityRecord>()
 
   constructor(options: TurnProcessStoreOptions = {}) {
     this.now = options.now ?? Date.now
@@ -345,6 +390,130 @@ export class TurnProcessStore {
     return []
   }
 
+  recordSubagentStarted(input: {
+    agentSessionId: string
+    parentCallId?: string
+    name: string
+    label?: string
+    depth?: number
+  }): void {
+    if (this.activeSubagents.has(input.agentSessionId)) return
+    const owner = this.findSubagentOwnerStep(input.agentSessionId, input.parentCallId)
+    if (owner === undefined) return
+    const record: SubagentActivityRecord = {
+      agentSessionId: input.agentSessionId,
+      name: input.name,
+      ...(input.label === undefined ? {} : { label: input.label }),
+      depth: input.depth ?? 1,
+      status: 'running',
+      text: '',
+      tools: [],
+    }
+    owner.subagent = record
+    this.activeSubagents.set(input.agentSessionId, record)
+  }
+
+  recordSubagentText(agentSessionId: string, channel: 'assistant' | 'thinking', text: string): void {
+    if (text === '') return
+    const record = this.activeSubagents.get(agentSessionId)
+    if (record === undefined) return
+    if (channel === 'thinking') record.thinking = (record.thinking ?? '') + text
+    else record.text += text
+  }
+
+  recordSubagentToolStarted(input: {
+    agentSessionId: string
+    callId: string
+    name: string
+    argumentsJson: string
+  }): void {
+    const record = this.activeSubagents.get(input.agentSessionId)
+    if (record === undefined || input.callId === '') return
+    if (record.tools.some((tool) => tool.callId === input.callId)) return
+    record.tools.push({
+      callId: input.callId,
+      name: input.name,
+      argumentsJson: input.argumentsJson,
+      finished: false,
+      ok: false,
+      summary: '',
+    })
+  }
+
+  recordSubagentToolFinished(input: {
+    agentSessionId: string
+    callId: string
+    name: string
+    ok: boolean
+    summary: string
+    diffs?: FileDiff[]
+    error?: string
+  }): void {
+    const record = this.activeSubagents.get(input.agentSessionId)
+    if (record === undefined || input.callId === '') return
+    const tool = [...record.tools].reverse().find((entry) => entry.callId === input.callId)
+    if (tool === undefined) {
+      record.tools.push({
+        callId: input.callId,
+        name: input.name,
+        finished: true,
+        ok: input.ok,
+        summary: input.summary,
+        ...(input.diffs !== undefined ? { diffs: input.diffs.map((diff) => ({ ...diff })) } : {}),
+        ...(input.error !== undefined ? { error: input.error } : {}),
+      })
+      return
+    }
+    tool.finished = true
+    tool.ok = input.ok
+    tool.summary = input.summary
+    if (input.diffs !== undefined) tool.diffs = input.diffs.map((diff) => ({ ...diff }))
+    if (input.error !== undefined) tool.error = input.error
+  }
+
+  recordSubagentFinished(agentSessionId: string, info: SubagentFinishedInput = {}): void {
+    const record = this.activeSubagents.get(agentSessionId)
+    if (record === undefined || record.status !== 'running') return
+    record.status = subagentStatusFromStopReason(info.stopReason)
+    if (info.closingText !== undefined) record.closingText = info.closingText
+    if (info.stopReason !== undefined) record.stopReason = info.stopReason
+  }
+
+  recordTurnNotice(turnId: string, text: string): void {
+    if (text === '') return
+    for (let index = this.records.length - 1; index >= 0; index -= 1) {
+      const record = this.records[index]
+      if (record === undefined || record.turnId !== turnId) continue
+      const notices = record.notices ?? (record.notices = [])
+      notices.push(text)
+      return
+    }
+  }
+
+  private findSubagentOwnerStep(agentSessionId: string, parentCallId: string | undefined): ProcessToolStep | undefined {
+    if (parentCallId !== undefined && parentCallId !== '') {
+      for (let index = this.records.length - 1; index >= 0; index -= 1) {
+        const turn = this.records[index]
+        if (turn === undefined) continue
+        for (let stepIndex = turn.steps.length - 1; stepIndex >= 0; stepIndex -= 1) {
+          const step = turn.steps[stepIndex]
+          if (step?.kind === 'tool' && step.tool.callId === parentCallId && step.subagent === undefined) return step
+        }
+      }
+      return undefined
+    }
+    // Unbound child: attach to the most recent delegation call without a child yet.
+    for (let index = this.records.length - 1; index >= 0; index -= 1) {
+      const turn = this.records[index]
+      if (turn === undefined) continue
+      for (let stepIndex = turn.steps.length - 1; stepIndex >= 0; stepIndex -= 1) {
+        const step = turn.steps[stepIndex]
+        if (step?.kind === 'tool' && isDelegationToolName(step.tool.name) && step.subagent === undefined) return step
+      }
+    }
+    return undefined
+  }
+
   flushPhase(includeActive = false): ProcessBlock[] {
     if (this.active === null) return []
     this.commitThinking()
@@ -421,6 +590,7 @@ export class TurnProcessStore {
         startedAt: 0,
         endedAt: 0,
         steps,
+        ...(turn.notices === undefined ? {} : { notices: [...turn.notices] }),
       })
     }
   }
@@ -428,6 +598,7 @@ export class TurnProcessStore {
   clear(): void {
     this.records.length = 0
     this.active = null
+    this.activeSubagents.clear()
   }
 
   private commitThinking(): void {

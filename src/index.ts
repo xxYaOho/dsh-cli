@@ -242,7 +242,8 @@ async function initializeSession(
     })
   } else if (config.continueLatest) {
     const listed = await backend.engine.listSessions()
-    const latest = listed.sessions[0]
+    // Subagent child sessions are internal workspaces of a parent turn; never continue one.
+    const latest = listed.sessions.find((item) => item.origin !== 'subagent')
     if (latest) {
       session = await backend.engine.resumeSession({
         sessionId: latest.id,
