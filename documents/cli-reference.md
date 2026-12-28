@@ -233,7 +233,7 @@ CLI 参数
 - 语言选项为 `Auto`、`Chinese`、`English`（`settings.json` 顶层 `language` 规范值为 `auto` / `zh` / `en`，配置文件与命令行也接受 `chinese` / `english` 与 `zh` / `en` 别名）。
 - 生效优先级：`--language` > `DSH_CLI_LANGUAGE` > `settings.json` 的 `language` > `Auto`。`--language` 与 `DSH_CLI_LANGUAGE` 仅覆盖当前进程，不回写 `settings.json`；持久化请用 `dsc language <auto|chinese|english>`。
 - `Auto` 先读取 DSH 应用语言偏好 `locale.preference`（`$DSH_HOME/cordis.patch.yml`，其次 `profiles/desktop`、`profiles/web` 的 `cordis.patch.yml`，最后旧版 `settings.yaml`）；未设置或为 `null` 时回退终端 locale（`LC_ALL` > `LC_MESSAGES` > `LANG`），仅 `zh*` 解析为中文，其余与未设置均回退英文。
-- CLI 帮助、状态/错误提示、`dsc language` 命令输出与 TUI 语言相关浮层均使用解析后的语言；DSH 偏好为非中英文语言时回退英文。
+- CLI 帮助、状态/错误提示、`dsc language` 命令输出与 `dsc setting` 独立设置界面（菜单、提示、按钮、校验错误与路径页）均使用解析后的语言；DSH 偏好为非中英文语言时回退英文。
 
 ### DeepSeek 账号认证、首次引导与默认 Provider 裁决
 

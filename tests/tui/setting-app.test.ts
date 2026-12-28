@@ -84,6 +84,7 @@ function makeSettingContext(opts: {
   openUrls?: string[]
   onExit?: () => void
   initialSettings?: DshCliSettings
+  locale?: 'zh' | 'en'
   onUpsert?: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => DshCliSettings
 }) {
   const { tmp, mt, engine, initResult } = opts
@@ -97,6 +98,7 @@ function makeSettingContext(opts: {
     ctx: {
       version: '0.1.0',
       initialSection: opts.initialSection ?? ('provider' as const),
+      ...(opts.locale ? { locale: opts.locale } : {}),
       settingsPath,
       homeDir: tmp,
       settings: opts.initialSettings ? structuredClone(opts.initialSettings) : { version: 1 as const },
@@ -175,7 +177,7 @@ test('DshSettingApp: provider list is binary (DeepSeek account + custom API), no
     const plain = stripTerminalSequences(mt.peekWrites())
     assert.ok(plain.includes('DeepSeek 账号'), plain)
     assert.ok(plain.includes('未登录'), plain)
-    assert.ok(plain.includes('+ Add custom API'), plain)
+    assert.ok(plain.includes('+ 添加自定义服务商'), plain)
     assert.equal(plain.includes('Add built-in provider'), false)
     assert.equal(plain.includes('Add Built-in'), false)
 
@@ -183,7 +185,7 @@ test('DshSettingApp: provider list is binary (DeepSeek account + custom API), no
     mt.emitInput('\r')
     await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('登录 DeepSeek 账号'), 2000, 'account detail')
     mt.emitInput('\x1b')
-    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('+ Add custom API'), 2000, 'back to list')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('+ 添加自定义服务商'), 2000, 'back to list')
 
     mt.emitInput('q')
     await waitFor(() => exited, 2000, 'app exit')
@@ -192,6 +194,123 @@ test('DshSettingApp: provider list is binary (DeepSeek account + custom API), no
     const clears = countClearSequences(mt.peekWrites())
     assert.equal(clears.clear2J, 0)
     assert.equal(clears.clear3J, 0)
+  } finally {
+    await app.dispose()
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSettingApp: English locale localizes menus, prompts, errors, and account status', async () => {
+  const tmp = makeTempDir('dsh-setting-en-')
+  const mt = new MemoryTerminal(120, 36)
+  const engine = new MockEngine()
+  const initResult = await engine.init()
+  let exited = false
+  const { ctx } = makeSettingContext({
+    tmp,
+    mt,
+    engine,
+    initResult,
+    initialSection: 'home',
+    locale: 'en',
+    onExit: () => {
+      exited = true
+    },
+  })
+  const app = new DshSettingApp(ctx)
+  const menus = captureSettingMenus(app)
+  const han = /[\p{Script=Han}]/u
+
+  try {
+    await app.start()
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('DeepSeek account (Signed out) or custom providers'),
+      2000,
+      'English home render',
+    )
+    assert.equal(menus.current().title, 'dsc setting (v0.1.0)')
+    let plain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(plain.includes('↑↓ select · Enter open · Esc / q quit'), plain)
+    assert.ok(plain.includes('Exit settings'), plain)
+    assert.doesNotMatch(plain, han)
+
+    mt.emitInput('\x1b[B')
+    await wait(15)
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('dsc setting · Defaults'),
+      2000,
+      'English defaults render',
+    )
+    assert.deepEqual(
+      menus.current().items.map((item) => item.label),
+      ['Model', 'Reasoning Effort', 'Permission', 'Agent Mode', 'Auxiliary Model'],
+    )
+    assert.equal(menus.current().items[4]!.description, 'Follow main model (primary)')
+    assert.match(menus.current().subtitle ?? '', /^Saved to /)
+    plain = stripTerminalSequences(mt.peekWrites())
+    assert.doesNotMatch(plain, han)
+
+    mt.emitInput('\x1b')
+    await waitFor(() => menus.current().title === 'dsc setting (v0.1.0)', 2000, 'back to English home')
+
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('Config writes to'),
+      2000,
+      'English providers render',
+    )
+    assert.equal(menus.current().title, 'dsc setting · Providers')
+    assert.ok(
+      menus.current().items.some((item) => item.label === '+ Add custom API'),
+      'custom API entry uses English label',
+    )
+    plain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(plain.includes('↑↓ select · Enter confirm · Esc back · q quit'), plain)
+    assert.doesNotMatch(plain, han)
+
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('Current status: Signed out'),
+      2000,
+      'English account render',
+    )
+    assert.equal(menus.current().title, 'dsc setting · Providers · DeepSeek account')
+    assert.equal(menus.current().subtitle, 'Current status: Signed out')
+    assert.deepEqual(
+      menus.current().items.map((item) => item.label),
+      ['Sign in to DeepSeek account', 'Back'],
+    )
+    plain = stripTerminalSequences(mt.peekWrites())
+    assert.doesNotMatch(plain, han)
+
+    mt.emitInput('\x1b')
+    await waitFor(() => menus.current().title === 'dsc setting · Providers', 2000, 'back to providers')
+    mt.emitInput('\x1b[B')
+    await wait(15)
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('Step 1/6: enter a lowercase Provider ID'),
+      2000,
+      'English wizard prompt',
+    )
+    plain = stripTerminalSequences(mt.peekWrites())
+    assert.ok(plain.includes('dsc setting · Add Custom API'), plain)
+    assert.ok(plain.includes('Enter submit · Backspace delete · Esc cancel'), plain)
+
+    sendKeys(mt, 'Bad')
+    mt.emitInput('\r')
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('Provider ID must start with a lowercase letter'),
+      2000,
+      'English wizard validation error',
+    )
+    assert.doesNotMatch(stripTerminalSequences(mt.peekWrites()), han)
+
+    mt.emitInput('\x1b')
+    await waitFor(() => menus.current().title === 'dsc setting · Providers', 2000, 'cancel wizard')
+    mt.emitInput('q')
+    await waitFor(() => exited && mt.stopped, 2000, 'English app exit')
   } finally {
     await app.dispose()
     fs.rmSync(tmp, { recursive: true, force: true })
@@ -224,7 +343,7 @@ test('DshSettingApp: 4-protocol custom wizard masks key, defers setCredential un
 
     try {
       await app.start()
-      await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤') || stripTerminalSequences(mt.peekWrites()).includes('+ Add custom API'), 2000, 'provider list')
+      await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('步骤') || stripTerminalSequences(mt.peekWrites()).includes('+ 添加自定义服务商'), 2000, 'provider list')
 
       // Down to "+ Add custom API" -> Enter
       mt.emitInput('\x1b[B')
@@ -496,7 +615,7 @@ test('DshSettingApp: DeepSeek login opens injected URL, refreshes provider catal
     mt.emitInput('\r')
     await wait(20)
     mt.emitInput('\r')
-    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('dsc setting · Defaults · Model'), 2000, 'default model view')
+    await waitFor(() => stripTerminalSequences(mt.peekWrites()).includes('dsc setting · 默认设置 · 模型'), 2000, 'default model view')
 
     const modelViewPlain = stripTerminalSequences(mt.peekWrites())
     assert.ok(modelViewPlain.includes('deepseek-flash'), modelViewPlain)
@@ -712,8 +831,99 @@ test('runCli(["setting", "path"]) opens inline path inspector instantly without 
   }
 })
 
-test('buildSettingPathEntries marks legacy prefs fallback cleanly', () => {
-  const entries = buildSettingPathEntries({
+test('runCli(["setting", "path"]) follows language precedence and keeps temporary overrides ephemeral', async () => {
+  const tmp = makeTempDir('dsh-setting-language-')
+  const dshHome = path.join(tmp, 'dsh')
+  const configDir = path.join(tmp, 'config')
+  const repo = path.join(tmp, 'repo')
+  fs.mkdirSync(dshHome, { recursive: true })
+  fs.mkdirSync(configDir, { recursive: true })
+  fs.mkdirSync(path.join(repo, '.git'), { recursive: true })
+  const settingsPath = path.join(configDir, 'settings.json')
+  const writeSettings = (settings: Record<string, unknown>): void => {
+    fs.writeFileSync(settingsPath, JSON.stringify(settings, null, 2), { mode: 0o600 })
+  }
+  const readSettings = (): Record<string, unknown> =>
+    JSON.parse(fs.readFileSync(settingsPath, 'utf8')) as Record<string, unknown>
+  const writeDshPreference = (preference: string): void => {
+    fs.writeFileSync(
+      path.join(dshHome, 'cordis.patch.yml'),
+      `- id: locale\n  config:\n    preference: ${preference}\n`,
+    )
+  }
+  const baseEnv: NodeJS.ProcessEnv = {
+    DSH_HOME: dshHome,
+    DSH_CLI_CONFIG_DIR: configDir,
+    LANG: 'en_US.UTF-8',
+  }
+  const renderPathSetting = async (opts: {
+    env?: NodeJS.ProcessEnv
+    args?: string[]
+  }): Promise<string> => {
+    const mt = new MemoryTerminal(120, 36)
+    const res = await runCli(
+      ['setting', 'path', '--dsh-bin', '/nonexistent/dsh-should-not-run', ...(opts.args ?? [])],
+      {
+        cwd: repo,
+        env: opts.env ?? baseEnv,
+        homedir: tmp,
+        terminal: mt,
+        attachProcessHandlers: false,
+      },
+    )
+    await waitFor(
+      () => stripTerminalSequences(mt.peekWrites()).includes('dsc setting ·'),
+      3000,
+      'setting path render',
+    )
+    const plain = stripTerminalSequences(mt.peekWrites())
+    mt.emitInput('q')
+    await res.done
+    assert.equal(res.backend, undefined)
+    return plain
+  }
+
+  try {
+    writeSettings({ version: 1, language: 'auto' })
+
+    let plain = await renderPathSetting({})
+    assert.ok(plain.includes('dsc setting · Paths'), plain)
+    assert.ok(plain.includes('1. DSH Core (Highest Priority)'), plain)
+    assert.doesNotMatch(plain, /[\p{Script=Han}]/u)
+    assert.deepEqual(readSettings(), { version: 1, language: 'auto' })
+
+    writeDshPreference('zh')
+    plain = await renderPathSetting({})
+    assert.ok(plain.includes('dsc setting · 路径'), plain)
+    assert.ok(plain.includes('1. DSH 核心（最高优先级）'), plain)
+    assert.deepEqual(readSettings(), { version: 1, language: 'auto' }, 'Auto does not rewrite settings')
+
+    writeSettings({ version: 1, language: 'en' })
+    plain = await renderPathSetting({ env: { ...baseEnv, LANG: 'zh_CN.UTF-8' } })
+    assert.ok(plain.includes('dsc setting · Paths'), plain)
+    assert.ok(plain.includes('Settings File'), plain)
+
+    writeSettings({ version: 1, language: 'auto' })
+    plain = await renderPathSetting({ args: ['--language', 'chinese'] })
+    assert.ok(plain.includes('dsc setting · 路径'), plain)
+    assert.equal(readSettings().language, 'auto', '--language must not persist')
+
+    plain = await renderPathSetting({
+      env: { ...baseEnv, LANG: 'en_US.UTF-8', DSH_CLI_LANGUAGE: 'chinese' },
+    })
+    assert.ok(plain.includes('dsc setting · 路径'), plain)
+    assert.equal(readSettings().language, 'auto', 'DSH_CLI_LANGUAGE must not persist')
+
+    fs.rmSync(path.join(dshHome, 'cordis.patch.yml'))
+    plain = await renderPathSetting({ env: { ...baseEnv, LANG: 'zh_CN.UTF-8' } })
+    assert.ok(plain.includes('dsc setting · 路径'), plain)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('buildSettingPathEntries localizes labels, groups, and notes in both languages', () => {
+  const params = {
     dshHome: '/h/.dsh',
     agentsHome: '/h/.agents',
     settingsPath: '/h/.dsh/config/dsh-cli/settings.json',
@@ -728,10 +938,20 @@ test('buildSettingPathEntries marks legacy prefs fallback cleanly', () => {
     credentialsExists: true,
     projectCandidates: [{ path: '/p/.dsh/cli.json', label: '.dsh/cli.json', exists: false }],
     activeProjectPath: null,
-    mcpCandidates: [{ layer: 'project-agents', filePath: '/p/.agents/mcp_config.json', exists: true }],
-  })
-  assert.ok(entries.some((e) => e.label === 'Legacy Prefs' && e.status === 'legacy'))
+    mcpCandidates: [{ layer: 'project-agents' as const, filePath: '/p/.agents/mcp_config.json', exists: true }],
+  }
+  const entries = buildSettingPathEntries(params)
+  assert.ok(entries.some((e) => e.label === '旧版偏好' && e.status === 'legacy'))
+  assert.ok(entries.some((e) => e.group === '2. dsh-cli 用户设置'))
   assert.ok(entries.some((e) => e.label === 'project-agents' && e.status === 'active'))
+  assert.ok(entries.some((e) => e.note === '当前只读回退中，下次保存自动迁移'))
+
+  const en = buildSettingPathEntries(params, 'en')
+  assert.ok(en.some((e) => e.label === 'Legacy Prefs' && e.status === 'legacy'))
+  assert.ok(en.some((e) => e.group === '2. dsh-cli User Settings'))
+  assert.ok(en.some((e) => e.group === '1. DSH Core (Highest Priority)' && e.label === 'Global Patch'))
+  assert.ok(en.some((e) => e.note === 'Read-only fallback; migrates on next save'))
+  assert.ok(en.some((e) => e.label === 'project-agents' && e.status === 'active'))
 })
 
 test('CustomProviderWizard editing preserves provider and model fields not managed by wizard (T1)', async () => {
@@ -783,6 +1003,7 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
     let persisted: SettingsProviderConfig | undefined
     const wizard = new CustomProviderWizard({
       engine: engine as never,
+      locale: 'en',
       view,
       render: () => {},
       onCancelWizard: () => {},
@@ -856,13 +1077,43 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
   assert.deepEqual(mm1.compat, { maxTokensField: 'max_tokens' })
 })
 
-test('formatAccountStatusLabel distinguishes unknown/unread state from signed-out (MINOR)', () => {
+test('formatAccountStatusLabel distinguishes unknown/unread state from signed-out in both languages', () => {
   assert.equal(formatAccountStatusLabel(null), '状态未知')
   assert.equal(formatAccountStatusLabel(undefined), '状态未知')
   assert.equal(formatAccountStatusLabel({ status: 'signed-out', attempt: null, webServerReady: false }), '未登录')
   assert.equal(
     formatAccountStatusLabel({ status: 'credential-stored', attempt: null, webServerReady: true }),
     '已登录',
+  )
+  assert.equal(formatAccountStatusLabel(null, 'en'), 'Status unknown')
+  assert.equal(formatAccountStatusLabel(undefined, 'en'), 'Status unknown')
+  assert.equal(
+    formatAccountStatusLabel({ status: 'signed-out', attempt: null, webServerReady: false }, 'en'),
+    'Signed out',
+  )
+  assert.equal(
+    formatAccountStatusLabel(
+      {
+        status: 'credential-stored',
+        attempt: null,
+        webServerReady: true,
+        profile: { id: 'p1', name: 'Ada', contact: 'ada@example.com' },
+      },
+      'en',
+    ),
+    'Signed in (Ada · ada@example.com)',
+  )
+  assert.equal(
+    formatAccountStatusLabel(
+      {
+        status: 'credential-stored',
+        attempt: null,
+        webServerReady: true,
+        profile: { id: 'p1', name: 'Ada', contact: 'ada@example.com' },
+      },
+      'zh',
+    ),
+    '已登录（Ada · ada@example.com）',
   )
 })
 
@@ -890,7 +1141,7 @@ async function enterAuxiliaryMenu(
   menus: { current: () => SettingMenuOptions },
 ): Promise<void> {
   await app.start()
-  await waitFor(() => menus.current().title === 'dsc setting · Defaults', 2000, 'default-list menu')
+  await waitFor(() => menus.current().title === 'dsc setting · 默认设置', 2000, 'default-list menu')
   const items = menus.current().items
   const auxIdx = items.findIndex((i) => i.value === 'auxiliary')
   assert.ok(auxIdx >= 0, 'default-list contains auxiliary item')
@@ -899,7 +1150,7 @@ async function enterAuxiliaryMenu(
     await wait(15)
   }
   mt.emitInput('\r')
-  await waitFor(() => menus.current().title.includes('Auxiliary Model'), 2000, 'auxiliary-model menu')
+  await waitFor(() => menus.current().title.includes('辅助模型'), 2000, 'auxiliary-model menu')
 }
 
 test('DshSettingApp: default-list places Auxiliary Model after Agent Mode and submenu exposes no task items', async () => {
@@ -915,9 +1166,9 @@ test('DshSettingApp: default-list places Auxiliary Model after Agent Mode and su
     await enterAuxiliaryMenu(app, mt, menus)
     const labels = menus.current().items.map((i) => i.label)
     assert.deepEqual(labels, [
-      '(Reset to default)',
-      'Follow main model (primary)',
-      'Auto (DSH auxiliary default)',
+      '（重置为默认）',
+      '跟随主模型（primary）',
+      '自动（DSH 辅助默认）',
       'mock-pro',
       'mock-lite',
     ])
@@ -926,13 +1177,13 @@ test('DshSettingApp: default-list places Auxiliary Model after Agent Mode and su
     }
 
     mt.emitInput('\x1b')
-    await waitFor(() => menus.current().title === 'dsc setting · Defaults', 2000, 'back to default-list')
+    await waitFor(() => menus.current().title === 'dsc setting · 默认设置', 2000, 'back to default-list')
     assert.deepEqual(menus.current().items.map((i) => i.label), [
-      'Model',
-      'Reasoning Effort',
-      'Permission',
-      'Agent Mode',
-      'Auxiliary Model',
+      '模型',
+      '推理强度',
+      '权限',
+      '代理模式',
+      '辅助模型',
     ])
   } finally {
     await app.dispose()
@@ -979,7 +1230,7 @@ test('DshSettingApp: Auxiliary Model primary selection persists and preserves ot
     await wait(15)
     mt.emitInput('\r')
     await waitFor(
-      () => stripTerminalSequences(mt.peekWrites()).includes('共享辅助模型已设为 Follow main model (primary)'),
+      () => stripTerminalSequences(mt.peekWrites()).includes('共享辅助模型已设为跟随主模型（primary）'),
       2000,
       'success notice for primary',
     )
@@ -998,7 +1249,7 @@ test('DshSettingApp: Auxiliary Model primary selection persists and preserves ot
       'sentinel-from-callback',
       'this.settings updated from callback return value',
     )
-    assert.equal(menus.current().title, 'dsc setting · Defaults')
+    assert.equal(menus.current().title, 'dsc setting · 默认设置')
   } finally {
     await app.dispose()
     fs.rmSync(tmp, { recursive: true, force: true })
