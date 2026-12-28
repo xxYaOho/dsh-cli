@@ -52,6 +52,43 @@ export function paintTruecolor(text: string, options: Omit<SemanticStyleOptions,
 
 export const BRAND_PRIMARY_HEX = '#3377ff'
 
+export type AppAppearance = 'dark' | 'light'
+
+// Drawer surface tokens: a subtle shift from the common terminal background in both
+// schemes, so the overlay reads as a layer without fighting the terminal palette.
+export const drawerBg: Record<AppAppearance, string> = {
+  dark: '#23272e',
+  light: '#e9edf2',
+}
+
+export function drawerBackgroundAnsi(appearance: AppAppearance): string {
+  const hex = drawerBg[appearance]
+  const r = parseInt(hex.slice(1, 3), 16)
+  const g = parseInt(hex.slice(3, 5), 16)
+  const b = parseInt(hex.slice(5, 7), 16)
+  return `\x1b[48;2;${r};${g};${b}m`
+}
+
+const SGR_RESET = '\x1b[0m'
+
+// Keep the drawer background alive across segment resets inside a rendered line.
+export function paintDrawerBackground(line: string, bgAnsi: string): string {
+  const withBg = line.split(SGR_RESET).join(`${SGR_RESET}${bgAnsi}`)
+  return `${bgAnsi}${withBg}${SGR_RESET}`
+}
+
+export function inferAppearanceFromBackground(
+  background: { r: number; g: number; b: number } | undefined,
+): AppAppearance | undefined {
+  if (!background) return undefined
+  const channel = (value: number): number => {
+    const s = value / 255
+    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }
+  const luminance = 0.2126 * channel(background.r) + 0.7152 * channel(background.g) + 0.0722 * channel(background.b)
+  return luminance > 0.5 ? 'light' : 'dark'
+}
+
 export const semantic = {
   primary: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX }),
   primaryBold: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX, bold: true }),

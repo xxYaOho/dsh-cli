@@ -3,7 +3,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
-import { stripTerminalSequences, TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui'
+import { stripTerminalSequences, TuiAltScreen, TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import type { DshCliSettings, SettingsDefaults } from '../../dist/protocol/types.js'
 import {
@@ -17,7 +17,7 @@ import { DshEditor } from '../../dist/tui/autocomplete.js'
 import { QuestionCard } from '../../dist/tui/overlays.js'
 import { editorTheme } from '../../dist/tui/theme.js'
 import { QuoteStore } from '../../dist/tui/quote-store.js'
-import { SidebarController } from '../../dist/tui/sidebar.js'
+import { DrawerController, drawerWidthFor, SidebarPanel } from '../../dist/tui/sidebar.js'
 import { DshSettingApp } from '../../dist/tui/setting-app.js'
 import {
   bottomLeftOverlayOptions,
@@ -148,7 +148,27 @@ test('DshEditor quote box renders within narrow widths (T9)', () => {
   }
 })
 
-test('SidebarController emits no cursor positions or lines beyond tiny terminal bounds (T9)', () => {
+test('drawerWidthFor covers the three width ranges and never exceeds the terminal', () => {
+  assert.equal(drawerWidthFor(24), 24, '<40 columns degrades to full width')
+  assert.equal(drawerWidthFor(39), 39, '<40 columns degrades to full width')
+  assert.equal(drawerWidthFor(40), 36, '40+ columns uses the 36 floor')
+  assert.equal(drawerWidthFor(60), 36)
+  assert.equal(drawerWidthFor(99), 39)
+  assert.equal(drawerWidthFor(100), 40)
+  assert.equal(drawerWidthFor(130), 52)
+  assert.equal(drawerWidthFor(160), 64)
+  assert.equal(drawerWidthFor(400), 64)
+  for (const cols of [1, 2, 10, 39, 40, 41, 60, 80, 100, 160, 240]) {
+    const w = drawerWidthFor(cols)
+    assert.ok(w >= 1 && w <= Math.max(1, cols), `drawer width ${w} out of range for cols=${cols}`)
+    assert.ok(w <= cols - 1 || cols < 40, `drawer leaves room for the main view at cols=${cols}`)
+  }
+  assert.equal(drawerWidthFor(0), 1)
+  assert.equal(drawerWidthFor(Number.NaN), 1)
+  assert.equal(drawerWidthFor(-5), 1)
+})
+
+test('SidebarPanel renders exact drawer height and fits tiny terminal bounds (T9)', () => {
   const cases: Array<[number, number, number, number]> = [
     [1, 1, 1, 1],
     [2, 2, 2, 2],
@@ -158,21 +178,99 @@ test('SidebarController emits no cursor positions or lines beyond tiny terminal 
     [NaN, NaN, 1, 1],
   ]
   for (const [w, h, expCols, expRows] of cases) {
-    const mt = new MemoryTerminal(w, h, false)
-    const sidebar = new SidebarController(mt, new QuoteStore(), { history: [], manageAltScreen: false })
-    try {
-      sidebar.open('quotes')
-      sidebar.render()
-      const screen = sidebar.getScreenLines()
-      assert.ok(screen.length <= expRows, `sidebar screen lines ${screen.length} > expected rows ${expRows}`)
-      assertLinesFit(screen, expCols, `sidebar screen @${w}x${h} (bound ${expCols}x${expRows})`)
-      const raw = mt.peekWrites()
-      for (const m of raw.matchAll(/\x1b\[(\d+);1H/g)) {
-        assert.ok(Number(m[1]) <= expRows, `cursor row ${m[1]} exceeds bound ${expRows}`)
-      }
-    } finally {
-      sidebar.dispose()
+    const panel = new SidebarPanel(new QuoteStore(), {
+      getTurns: () => [],
+      isRunning: () => false,
+      getRows: () => h,
+      requestRender: () => {},
+      onRequestClose: () => {},
+      onRequestSend: () => {},
+      onToggleZoom: () => {},
+    })
+    panel.open('quotes')
+    const screen = panel.render(w)
+    const expectedHeight = Math.max(1, expRows - 1)
+    assert.equal(screen.length, expectedHeight, `drawer height @${w}x${h}`)
+    assert.ok(screen.length <= expRows, `drawer lines ${screen.length} > rows ${expRows}`)
+    assertLinesFit(screen, expCols, `drawer screen @${w}x${h} (bound ${expCols}x${expRows})`)
+  }
+})
+
+test('DrawerController mounts a right-anchored full-height overlay leaving the status row intact and reflows on resize', () => {
+  const mt = new MemoryTerminal(120, 30, false)
+  const tui = new TuiAltScreen(mt, false, undefined, { mouse: true, wheelScrollLines: 'auto' })
+  tui.addChild({
+    invalidate() {},
+    render(width) {
+      return Array.from({ length: mt.rows }, (_, row) => `MAIN-${row}`.padEnd(width, ' '))
+    },
+  })
+  tui.start()
+  tui.renderNow()
+  const store = new QuoteStore()
+  const drawer = new DrawerController(tui, store, {
+    getTurns: () => [],
+    isRunning: () => false,
+    getRows: () => mt.rows,
+    getCols: () => mt.columns,
+    requestRender: () => tui.requestRender(),
+    onSendQuotes: () => {},
+    onClosed: () => {},
+  })
+  try {
+    drawer.open('process')
+    tui.renderNow()
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 72, width: 48, height: 29 })
+    const screen = tui.getScreenLines().map((line) => stripTerminalSequences(line))
+    assert.equal(screen.length, 30)
+    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Process'), 'row 0 keeps main text left and drawer right')
+    assert.ok(screen[29]?.startsWith('MAIN-29'), 'bottom status row is left untouched by margin.bottom=1')
+    for (const line of screen.slice(0, 29)) {
+      assert.ok(!line?.slice(0, 72).includes('Process'), 'drawer never bleeds into the main region')
     }
+
+    mt.resize(100, 24)
+    drawer.reflow()
+    tui.renderNow()
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 60, width: 40, height: 23 })
+    const resized = tui.getScreenLines().map((line) => stripTerminalSequences(line))
+    assert.equal(resized.length, 24)
+    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Process'))
+    assert.ok(resized[23]?.startsWith('MAIN-23'))
+
+    // full-window zoom: covers every row and follows terminal size without re-show
+    mt.consumeWrites()
+    drawer.toggleZoom()
+    tui.renderNow()
+    const zoomWrites = mt.consumeWrites()
+    assert.equal(zoomWrites.split('\x1b[?2026h').length - 1, 1, 'zoom toggle hide+reshow renders a single synced frame')
+    assert.equal(zoomWrites.split('\x1b[?2026l').length - 1, 1, 'zoom frame closes DEC 2026')
+    assert.equal(zoomWrites.includes('\x1b[?1049h'), false)
+    assert.equal(zoomWrites.includes('\x1b[?1049l'), false)
+    assert.equal(zoomWrites.includes('\x1b[2J'), false)
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 100, height: 24 })
+    assert.equal(drawer.isFocused(), true, 'zoom toggle keeps keyboard focus on the drawer')
+    const zoomed = tui.getScreenLines().map((line) => stripTerminalSequences(line))
+    assert.ok(!zoomed[23]?.startsWith('MAIN-23'), 'zoom covers the status row')
+    assert.ok(zoomed[0]?.includes('Process Inspector'), zoomed[0])
+    mt.resize(120, 30)
+    tui.renderNow()
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 120, height: 30 }, 'zoomed width 100% follows resize')
+    drawer.toggleZoom()
+    tui.renderNow()
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 72, width: 48, height: 29 })
+    mt.resize(100, 24)
+    drawer.reflow()
+    tui.renderNow()
+    mt.resize(39, 12)
+    drawer.reflow()
+    tui.renderNow()
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 39, height: 11 })
+    const narrow = tui.getScreenLines().map((line) => stripTerminalSequences(line))
+    assert.ok(narrow[11]?.startsWith('MAIN-11'), 'narrow full-width drawer still leaves the last row')
+  } finally {
+    drawer.dispose()
+    tui.stop()
   }
 })
 

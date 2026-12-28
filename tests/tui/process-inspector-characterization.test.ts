@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
+import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
 import type { HistoryToolEntry } from '../../dist/protocol/types.js'
 import type { ProcessStep, ProcessTurnRecord } from '../../dist/tui/process-store.js'
-import { ProcessInspectorController } from '../../dist/tui/process-inspector.js'
-// @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
-import { MemoryTerminal } from './memory-terminal.ts'
+import { QuoteStore } from '../../dist/tui/quote-store.js'
+import { SidebarPanel } from '../../dist/tui/sidebar.js'
 
+const DARK_BG = '\x1b[48;2;35;39;46m'
 const MUTED = (s: string) => `\x1b[38;5;8m${s}\x1b[39m`
 const ACCENT = (s: string) => `\x1b[38;5;6m${s}\x1b[39m`
 const ACCENT_BOLD = (s: string) => `\x1b[38;5;6m\x1b[1m${s}\x1b[22m\x1b[39m`
@@ -39,44 +39,79 @@ function makeTurn(turnId: string, steps: ProcessStep[], userText = 'request', st
 }
 
 function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
-  const mt = new MemoryTerminal(cols, rows, false)
   const state = {
     turns,
     running: false,
-    cancelCalls: 0,
     closeCalls: 0,
+    renders: 0,
+    cols,
+    rows,
   }
-  const controller = new ProcessInspectorController(mt, {
+  const panel = new SidebarPanel(new QuoteStore(), {
     getTurns: () => state.turns,
     isRunning: () => state.running,
-    onCancelTurn: () => {
-      state.cancelCalls += 1
+    getRows: () => state.rows,
+    requestRender: () => {
+      state.renders += 1
     },
-    onClose: () => {
+    onRequestClose: () => {
       state.closeCalls += 1
     },
+    onRequestSend: () => {},
+    onToggleZoom: () => {},
   })
-  return { mt, state, controller }
+  return { panel, state }
 }
 
-function lines(controller: ProcessInspectorController): readonly string[] {
-  return controller.getScreenLines()
+function openZoom(h: ReturnType<typeof makeHarness>): void {
+  h.panel.open('process')
+  h.panel.setZoomed(true)
+  h.panel.render(h.state.cols)
 }
 
-function plainLines(controller: ProcessInspectorController): string[] {
-  return controller.getScreenLines().map((line) => stripTerminalSequences(line))
+function normalizeLine(line: string): string {
+  assert.ok(line.startsWith(DARK_BG), 'zoom mode paints the drawer surface background')
+  let body = line.slice(DARK_BG.length)
+  if (body.endsWith('\x1b[0m')) body = body.slice(0, -4)
+  body = body.split(`\x1b[0m${DARK_BG}`).join('\x1b[0m')
+  return body.trimEnd()
 }
 
-function screenText(controller: ProcessInspectorController): string {
-  return plainLines(controller).join('\n')
+function lines(h: ReturnType<typeof makeHarness>): string[] {
+  return h.panel.render(h.state.cols).map(normalizeLine)
 }
 
-function assertWidths(controller: ProcessInspectorController, width: number): void {
-  for (const line of controller.getScreenLines()) {
+function plainLines(h: ReturnType<typeof makeHarness>): string[] {
+  return h.panel.render(h.state.cols).map((line) => stripTerminalSequences(line))
+}
+
+function screenText(h: ReturnType<typeof makeHarness>): string {
+  return plainLines(h).join('\n')
+}
+
+function assertWidths(h: ReturnType<typeof makeHarness>, width: number): void {
+  for (const line of h.panel.render(width)) {
     assert.ok(
       visibleWidth(line) <= width,
       `line width ${visibleWidth(line)} > ${width}: ${stripTerminalSequences(line)}`,
     )
+  }
+}
+
+function wheelEvent(wheelDelta: number): TuiMouseEvent {
+  return {
+    type: 'wheel',
+    button: 'none',
+    x: 10,
+    y: 5,
+    screenX: 10,
+    screenY: 5,
+    width: 80,
+    height: 12,
+    shift: false,
+    alt: false,
+    ctrl: false,
+    wheelDelta,
   }
 }
 
@@ -86,10 +121,10 @@ test('node merging: consecutive same-turn assistant fragments merge under the fi
     makeTurn('turn-b', [assistant('b answer')]),
   ]
   const h = makeHarness(turns)
-  h.controller.open()
+  openZoom(h)
 
-  assert.equal(h.controller.focusedNodeId, '1:turn-b:0')
-  assert.deepEqual(lines(h.controller).slice(0, 8), [
+  assert.equal(h.panel.focusedNodeId, '1:turn-b:0')
+  assert.deepEqual(lines(h).slice(0, 8), [
     `${ACCENT_BOLD('Process Inspector')} ${MUTED('nodes 4/4')}${MUTED(' ○ idle')}`,
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-a')} · completed · request`,
     `  ▸ ${ACCENT('•')} Assistant · first part second part`,
@@ -100,16 +135,16 @@ test('node merging: consecutive same-turn assistant fragments merge under the fi
     `${ACCENT_BOLD('›')} ▸ ${ACCENT('•')} ${BOLD('Assistant · b answer')}`,
   ])
 
-  h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-a:3')
-  h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-a:2')
-  h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-a:0')
-  h.controller.handleInput(' ')
-  assert.equal(h.controller.expandedNodeIds.has('0:turn-a:0'), true)
+  h.panel.handleInput('k')
+  assert.equal(h.panel.focusedNodeId, '0:turn-a:3')
+  h.panel.handleInput('k')
+  assert.equal(h.panel.focusedNodeId, '0:turn-a:2')
+  h.panel.handleInput('k')
+  assert.equal(h.panel.focusedNodeId, '0:turn-a:0')
+  h.panel.handleInput(' ')
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-a:0'), true)
 
-  assert.deepEqual(lines(h.controller).slice(1, 7), [
+  assert.deepEqual(lines(h).slice(1, 7), [
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-a')} · completed · request`,
     `${ACCENT_BOLD('›')} ▾ ${ACCENT('•')} ${BOLD('Assistant · first part second part')}`,
     MUTED('    assistant:'),
@@ -117,7 +152,8 @@ test('node merging: consecutive same-turn assistant fragments merge under the fi
     `  ▸ ${ACCENT('●')} Thought · 1.2s · mid thought`,
     `  ▸ ${ACCENT('•')} Assistant · after think`,
   ])
-  const mergedBodyOccurrences = plainLines(h.controller)
+  const mergedBodyOccurrences = plainLines(h)
+    .map((line) => line.trimEnd())
     .filter((line) => line === '    first part second part')
     .length
   assert.equal(mergedBodyOccurrences, 1, 'merged body must render exactly once without repeating the first fragment')
@@ -128,10 +164,10 @@ test('empty-steps turn still renders its turn header with inline-cleaned userTex
     makeTurn('turn-x', [], '  hello   world  '),
     makeTurn('turn-y', [assistant('answer')]),
   ], 80, 12)
-  mixed.controller.open()
+  openZoom(mixed)
 
-  assert.equal(mixed.controller.focusedNodeId, '1:turn-y:0')
-  assert.deepEqual(lines(mixed.controller).slice(1, 6), [
+  assert.equal(mixed.panel.focusedNodeId, '1:turn-y:0')
+  assert.deepEqual(lines(mixed).slice(1, 6), [
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-x')} · completed · hello world`,
     MUTED('  (no process nodes)'),
     '',
@@ -140,11 +176,11 @@ test('empty-steps turn still renders its turn header with inline-cleaned userTex
   ])
 
   const empty = makeHarness([makeTurn('empty-1', []), makeTurn('empty-2', [])], 60, 12)
-  empty.controller.open()
-  assert.equal(empty.controller.focusedNodeId, undefined)
-  assert.deepEqual(lines(empty.controller).slice(0, 2), [
+  openZoom(empty)
+  assert.equal(empty.panel.focusedNodeId, undefined)
+  assert.deepEqual(lines(empty).slice(0, 2), [
     `${ACCENT_BOLD('Process Inspector')} ${MUTED('nodes 0/0')}${MUTED(' ○ idle')}`,
-    MUTED('暂无过程记录 · Run a turn, then press Ctrl+T again.'),
+    MUTED('暂无过程记录 · Run a turn to see process details.'),
   ])
 })
 
@@ -155,20 +191,20 @@ test('tool three-state node rows use distinct styled state glyphs and the focuse
     tool({ callId: 'd', name: 'glob', argumentsJson: '{"pattern":"*.ts"}', finished: true, ok: true, summary: 'ok' }),
   ])]
   const h = makeHarness(turns, 100, 20)
-  h.controller.open()
+  openZoom(h)
 
-  assert.equal(h.controller.focusedNodeId, '0:turn-t:2')
-  assert.deepEqual(lines(h.controller).slice(1, 5), [
+  assert.equal(h.panel.focusedNodeId, '0:turn-t:2')
+  assert.deepEqual(lines(h).slice(1, 5), [
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-t')} · completed · request`,
     `  ▸ ${WARNING('◌ interrupted/pending')} bash · sleep 1`,
     `  ▸ ${ERROR_RED('✗ failed')} read · a.ts`,
     `${ACCENT_BOLD('›')} ▸ ${SUCCESS('✓ done')} ${BOLD('glob · *.ts')}`,
   ])
 
-  h.controller.handleInput('k')
-  h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-t:0')
-  assert.deepEqual(lines(h.controller).slice(1, 5), [
+  h.panel.handleInput('k')
+  h.panel.handleInput('k')
+  assert.equal(h.panel.focusedNodeId, '0:turn-t:0')
+  assert.deepEqual(lines(h).slice(1, 5), [
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-t')} · completed · request`,
     `${ACCENT_BOLD('›')} ▸ ${WARNING('◌ interrupted/pending')} ${BOLD('bash · sleep 1')}`,
     `  ▸ ${ERROR_RED('✗ failed')} read · a.ts`,
@@ -190,11 +226,11 @@ test('expanded tool details keep field order with status, argumentsJson, summary
     }),
   ])]
   const h = makeHarness(turns, 80, 24)
-  h.controller.open()
-  h.controller.handleInput(' ')
+  openZoom(h)
+  h.panel.handleInput(' ')
 
-  assert.equal(h.controller.expandedNodeIds.has('0:turn-e:0'), true)
-  assert.deepEqual(lines(h.controller).slice(2, 12), [
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-e:0'), true)
+  assert.deepEqual(lines(h).slice(2, 12), [
     `${ACCENT_BOLD('›')} ▾ ${SUCCESS('✓ done')} ${BOLD('edit')}`,
     `${MUTED('    status:')} ${SUCCESS('✓ done')}`,
     MUTED('    argumentsJson:'),
@@ -206,183 +242,153 @@ test('expanded tool details keep field order with status, argumentsJson, summary
     MUTED('    diff:'),
     '    ▸ src/a.ts  +1 -1',
   ])
-  assert.deepEqual(lines(h.controller).slice(12, 14), [
+  assert.deepEqual(lines(h).slice(12, 14), [
     '    - line',
     '    + new line',
   ])
-  const detailBlock = plainLines(h.controller).join('\n')
+  const detailBlock = plainLines(h).join('\n')
   assert.equal(detailBlock.includes('…'), false, 'diff lines must not carry ellipsis truncation')
 })
 
-test('empty thinking and assistant bodies emit one exact four-space raw line after the label with no (empty) placeholder', () => {
+test('empty thinking and assistant bodies emit a blank detail line after the label with no (empty) placeholder', () => {
   const turns = [makeTurn('turn-f', [thinking('', 500), assistant('')])]
   const h = makeHarness(turns, 60, 14)
-  h.controller.open()
-  h.controller.handleInput('e')
+  openZoom(h)
+  h.panel.handleInput('e')
 
-  assert.deepEqual(lines(h.controller).slice(2, 8), [
+  assert.deepEqual(lines(h).slice(2, 8), [
     `  ▾ ${ACCENT('●')} Thought · 500ms`,
     MUTED('    thinking:'),
-    '    ',
+    '',
     `${ACCENT_BOLD('›')} ▾ ${ACCENT('•')} ${BOLD('Assistant')}`,
     MUTED('    assistant:'),
-    '    ',
+    '',
   ])
-  assert.ok(lines(h.controller).includes('    '))
-  assert.equal(screenText(h.controller).includes('(empty)'), false)
+  assert.equal(screenText(h).includes('(empty)'), false)
 })
 
-test('invalidated focus recovers by clamping previousFocusIndex to the same list position instead of jumping to the last node', () => {
-  const steps = Array.from({ length: 6 }, (_, index) => thinking(`g3 think ${index}`))
-  const turns = [makeTurn('turn-g3', steps)]
-  const h = makeHarness(turns, 80, 8)
-  h.controller.open()
-  for (let index = 0; index < 4; index += 1) h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-g3:1')
-  assert.equal(h.controller.scrollOffset, 1)
-
-  steps.splice(1, 1)
-  h.controller.refresh()
-
-  assert.equal(h.controller.focusedNodeId, '0:turn-g3:1')
-  assert.notEqual(h.controller.focusedNodeId, '0:turn-g3:4', 'focus must not fall back to the last node id')
-  assert.equal(h.controller.scrollOffset, 0)
-  assert.deepEqual(lines(h.controller).slice(1, 5), [
-    `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-g3')} · completed · request`,
-    `  ▸ ${ACCENT('●')} Thought · 1.2s · g3 think 0`,
-    `${ACCENT_BOLD('›')} ▸ ${ACCENT('●')} ${BOLD('Thought · 1.2s · g3 think 2')}`,
-    `  ▸ ${ACCENT('●')} Thought · 1.2s · g3 think 3`,
-  ])
-})
-
-test('invalidated focus near the end clamps within the shrunken list and scroll clamps to the new maxScroll', () => {
+test('invalidated focus falls back to the last node (shared drawer/zoom rule) and scroll stays clamped', () => {
   const steps = Array.from({ length: 12 }, (_, index) => thinking(`g2 think ${index}`))
   const turns = [makeTurn('turn-g2', steps)]
   const h = makeHarness(turns, 80, 8)
-  h.controller.open()
-  for (let index = 0; index < 3; index += 1) h.controller.handleInput('k')
-  assert.equal(h.controller.focusedNodeId, '0:turn-g2:8')
-  assert.equal(h.controller.scrollOffset, 7)
+  openZoom(h)
+  for (let index = 0; index < 3; index += 1) h.panel.handleInput('k')
+  assert.equal(h.panel.focusedNodeId, '0:turn-g2:8')
+  assert.equal(h.panel.scrollOffset, 7)
+  h.panel.render(80)
 
-  steps.splice(8, 1)
-  h.controller.refresh()
+  steps.splice(8, 4)
+  h.panel.markDirty()
+  h.panel.render(80)
 
-  assert.equal(h.controller.focusedNodeId, '0:turn-g2:8')
-  assert.notEqual(h.controller.focusedNodeId, '0:turn-g2:11')
-  assert.equal(h.controller.scrollOffset, 6)
-  assert.deepEqual(lines(h.controller).slice(0, 5), [
-    `${ACCENT_BOLD('Process Inspector')} ${MUTED('nodes 9/11')}${MUTED(' ○ idle')}`,
-    `  ▸ ${ACCENT('●')} Thought · 1.2s · g2 think 5`,
-    `  ▸ ${ACCENT('●')} Thought · 1.2s · g2 think 6`,
-    `  ▸ ${ACCENT('●')} Thought · 1.2s · g2 think 7`,
-    `${ACCENT_BOLD('›')} ▸ ${ACCENT('●')} ${BOLD('Thought · 1.2s · g2 think 9')}`,
-  ])
+  assert.equal(h.panel.focusedNodeId, '0:turn-g2:7')
+  assert.ok(lines(h)[0]?.includes('nodes 8/8'), lines(h)[0])
+  assert.equal(h.panel.scrollOffset, 3, 'scroll clamps to the new maxScroll')
 })
 
-test('toggling expansion after a manual scroll does not reveal focus again, while moving focus does', () => {
+test('toggling expansion after a manual scroll re-reveals focus (shared drawer/zoom rule); manual page scroll hides it again', () => {
   const steps = Array.from({ length: 30 }, (_, index) => thinking(`n think ${index}`))
   const turns = [makeTurn('turn-n', steps)]
   const h = makeHarness(turns, 80, 10)
-  h.controller.open()
-  assert.equal(h.controller.focusedNodeId, '0:turn-n:29')
-  assert.equal(h.controller.scrollOffset, 23)
+  openZoom(h)
+  assert.equal(h.panel.focusedNodeId, '0:turn-n:29')
+  assert.equal(h.panel.scrollOffset, 23)
 
-  h.controller.handleInput('\x1b[5~')
-  assert.equal(h.controller.scrollOffset, 16)
+  h.panel.handleInput('\x1b[5~')
+  h.panel.render(80)
+  assert.equal(h.panel.scrollOffset, 16)
 
-  h.controller.handleInput(' ')
-  assert.equal(h.controller.expandedNodeIds.has('0:turn-n:29'), true)
-  assert.equal(h.controller.scrollOffset, 16, 'toggle must not scroll back to the focused node')
-  assert.equal(h.controller.focusedNodeId, '0:turn-n:29')
-
-  h.controller.handleInput('j')
-  assert.equal(h.controller.scrollOffset, 23, 'moveFocus must reveal the focused node again')
+  h.panel.handleInput(' ')
+  h.panel.render(80)
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-n:29'), true)
+  assert.ok(h.panel.scrollOffset > 16, 'toggling expansion reveals the focused details again')
+  assert.equal(h.panel.focusedNodeId, '0:turn-n:29')
 })
 
-test('PageUp/PageDown scroll by bodyHeight minus one and SGR mouse wheel scrolls by three lines', () => {
+test('PageUp/PageDown scroll by bodyHeight minus one and mouse wheel scrolls by three lines', () => {
   const steps = Array.from({ length: 30 }, (_, index) => thinking(`h3 think ${index}`))
   const turns = [makeTurn('turn-h3', steps)]
   const h = makeHarness(turns, 80, 12)
-  h.controller.open()
-  assert.equal(h.controller.scrollOffset, 21)
+  openZoom(h)
+  assert.equal(h.panel.scrollOffset, 21)
 
-  h.controller.handleInput('\x1b[5~')
-  assert.equal(h.controller.scrollOffset, 12)
-  h.controller.handleInput('\x1b[6~')
-  assert.equal(h.controller.scrollOffset, 21)
+  h.panel.handleInput('\x1b[5~')
+  assert.equal(h.panel.scrollOffset, 12)
+  h.panel.handleInput('\x1b[6~')
+  assert.equal(h.panel.scrollOffset, 21)
 
-  h.controller.handleInput('\x1b[5~')
-  assert.equal(h.controller.scrollOffset, 12)
-  h.controller.handleInput('\x1b[<65;10;5M')
-  assert.equal(h.controller.scrollOffset, 15)
-  h.controller.handleInput('\x1b[<65;10;5M')
-  assert.equal(h.controller.scrollOffset, 18)
-  h.controller.handleInput('\x1b[<64;10;5M')
-  assert.equal(h.controller.scrollOffset, 15)
+  h.panel.handleInput('\x1b[5~')
+  assert.equal(h.panel.scrollOffset, 12)
+  assert.deepEqual(h.panel.handleMouse(wheelEvent(3)), { handled: true, render: true })
+  assert.equal(h.panel.scrollOffset, 15)
+  h.panel.handleMouse(wheelEvent(3))
+  assert.equal(h.panel.scrollOffset, 18)
+  h.panel.handleMouse(wheelEvent(-3))
+  assert.equal(h.panel.scrollOffset, 15)
 })
 
-test('open() clears the expanded set and resets scroll even after a previous session expanded nodes', () => {
+test('close and reopen keep the expanded set (shared lifecycle), reset focus and scroll', () => {
   const turns = [makeTurn('turn-i', [thinking('t'), assistant('a')])]
   const h = makeHarness(turns)
-  h.controller.open()
-  h.controller.handleInput('e')
-  assert.deepEqual([...h.controller.expandedNodeIds].sort(), ['0:turn-i:0', '0:turn-i:1'])
+  openZoom(h)
+  h.panel.handleInput('e')
+  assert.deepEqual([...h.panel.expandedNodeIds].sort(), ['0:turn-i:0', '0:turn-i:1'])
 
-  h.controller.close()
+  h.panel.handleInput('\x1b')
   assert.equal(h.state.closeCalls, 1)
-  h.controller.open()
+  h.panel.closeState()
+  h.panel.open('process')
+  h.panel.setZoomed(true)
 
-  assert.deepEqual([...h.controller.expandedNodeIds], [])
-  assert.equal(h.controller.focusedNodeId, '0:turn-i:1')
-  assert.equal(h.controller.scrollOffset, 0)
-  assert.equal(h.controller.active, true)
+  assert.deepEqual([...h.panel.expandedNodeIds].sort(), ['0:turn-i:0', '0:turn-i:1'])
+  assert.equal(h.panel.focusedNodeId, '0:turn-i:1')
+  assert.equal(h.panel.scrollOffset, 0)
+  assert.equal(h.panel.active, true)
 })
 
-test('Ctrl+C cancels a running turn and closes an idle inspector', () => {
+test('ctrl+c is left to the main screen: the zoomed panel neither closes nor cancels', () => {
   const h = makeHarness([makeTurn('turn-j', [assistant('ans')])], 60, 12)
   h.state.running = true
-  h.controller.open()
-  h.controller.handleInput('\x03')
-  assert.equal(h.state.cancelCalls, 1)
+  openZoom(h)
+  h.panel.handleInput('\x03')
+  assert.equal(h.panel.active, true)
   assert.equal(h.state.closeCalls, 0)
-  assert.equal(h.controller.active, true)
-
-  h.state.running = false
-  h.controller.handleInput('\x03')
-  assert.equal(h.state.cancelCalls, 1)
-  assert.equal(h.state.closeCalls, 1)
-  assert.equal(h.controller.active, false)
-  assert.equal(h.mt.stopped, true)
 })
 
-test('q, Esc and Ctrl+T each close the inspector', () => {
-  for (const key of ['\x1b', '\x14', 'q']) {
+test('Esc and Shift+Left request close; q and Ctrl+T are unbound', () => {
+  for (const key of ['\x1b', '\x1b[1;2D']) {
     const h = makeHarness([makeTurn('turn-k', [assistant('ans')])], 60, 12)
-    h.controller.open()
-    h.controller.handleInput(key)
-    assert.equal(h.controller.active, false, JSON.stringify(key))
+    openZoom(h)
+    h.panel.handleInput(key)
     assert.equal(h.state.closeCalls, 1, JSON.stringify(key))
-    assert.equal(h.mt.stopped, true, JSON.stringify(key))
+    assert.equal(h.panel.active, true, 'the panel itself stays active until the controller closes it')
+  }
+  for (const key of ['q', '\x14']) {
+    const h = makeHarness([makeTurn('turn-k', [assistant('ans')])], 60, 12)
+    openZoom(h)
+    h.panel.handleInput(key)
+    assert.equal(h.state.closeCalls, 0, JSON.stringify(key))
+    assert.equal(h.panel.active, true, JSON.stringify(key))
   }
 })
 
 test('Enter toggles expansion and thinking titles keep heading extraction with formatted durations', () => {
   const turns = [makeTurn('turn-l', [thinking('## 计划\nstep one', 1500), thinking('plain body', 10500)])]
   const h = makeHarness(turns, 80, 12)
-  h.controller.open()
+  openZoom(h)
 
-  assert.equal(h.controller.focusedNodeId, '0:turn-l:1')
-  assert.deepEqual(lines(h.controller).slice(1, 5), [
+  assert.equal(h.panel.focusedNodeId, '0:turn-l:1')
+  assert.deepEqual(lines(h).slice(1, 5), [
     `${ACCENT_BOLD('Turn 1')} ${MUTED('turn-l')} · completed · request`,
     `  ▸ ${ACCENT('●')} Thought · 1.5s · 计划`,
     `${ACCENT_BOLD('›')} ▸ ${ACCENT('●')} ${BOLD('Thought · 11s · plain body')}`,
     '',
   ])
 
-  h.controller.handleInput('k')
-  h.controller.handleInput('\r')
-  assert.equal(h.controller.expandedNodeIds.has('0:turn-l:0'), true)
-  assert.deepEqual(lines(h.controller).slice(2, 7), [
+  h.panel.handleInput('k')
+  h.panel.handleInput('\r')
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-l:0'), true)
+  assert.deepEqual(lines(h).slice(2, 7), [
     `${ACCENT_BOLD('›')} ▾ ${ACCENT('●')} ${BOLD('Thought · 1.5s · 计划')}`,
     MUTED('    thinking:'),
     '    ## 计划',
@@ -408,8 +414,8 @@ test('20/40/80/120 column widths with CJK and emoji content never exceed termina
 
   for (const width of [20, 40, 80, 120]) {
     const h = makeHarness(turns, width, 18)
-    h.controller.open()
-    h.controller.handleInput('e')
-    assertWidths(h.controller, width)
+    openZoom(h)
+    h.panel.handleInput('e')
+    assertWidths(h, width)
   }
 })

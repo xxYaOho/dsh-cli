@@ -1,6 +1,7 @@
 import {
   Container,
   Markdown,
+  stripTerminalSequences,
   Text,
   truncateToWidth,
   visibleWidth,
@@ -462,7 +463,7 @@ function aggregateTurnPhase(turn: ProcessTurnRecord): ProcessPhaseBlock {
   }
 }
 
-/** Single collapsed summary row for a completed turn (expandable via Ctrl+T). */
+/** Single collapsed summary row for a completed turn (expandable via the Shift+→ drawer). */
 export function formatTurnSummaryLine(turn: ProcessTurnRecord): string {
   const aggregate = aggregateTurnPhase(turn)
   const countParts: string[] = []
@@ -484,7 +485,7 @@ export function formatTurnSummaryLine(turn: ProcessTurnRecord): string {
     ? ` · ${formatTokensPerSecond(speed)} tok/s`
     : ''
   const details = countParts.length > 0 ? ` · ${countParts.join(' · ')}` : ''
-  return `▸ ${label}${duration === '' ? '' : ` ${duration}`}${speedPart}${details} · ctrl+t 过程`
+  return `▸ ${label}${duration === '' ? '' : ` ${duration}`}${speedPart}${details} · ⇧→ 过程`
 }
 
 export function createTurnSummaryView(turn: ProcessTurnRecord): Component {
@@ -675,6 +676,31 @@ export class TranscriptContainer extends Container {
   appendStaticLines(lines: readonly string[]): void {
     this.appendLogical(new ImmutableBlock(lines, true))
   }
+
+  /**
+   * Find the rendered transcript line that contains the quoted source text.
+   * Matching normalizes whitespace and Markdown decoration so raw quote text can
+   * locate its rendered (styled, wrapped) line. Returns -1 when the source is gone.
+   */
+  findQuoteLine(quoteText: string, width: number): number {
+    const needles = quoteText
+      .split('\n')
+      .map((line) => normalizeQuoteMatch(line))
+      .filter((line) => line.length > 0)
+    if (needles.length === 0) return -1
+    const primary = Array.from(needles[0]!).slice(0, 24).join('')
+    const fallback = Array.from(primary).slice(0, 10).join('')
+    const lines = this.render(Math.max(1, Math.floor(width) || 1)).map((line) =>
+      normalizeQuoteMatch(stripTerminalSequences(line)),
+    )
+    let index = lines.findIndex((line) => line.includes(primary))
+    if (index < 0 && fallback.length >= 2) index = lines.findIndex((line) => line.includes(fallback))
+    return index
+  }
+}
+
+function normalizeQuoteMatch(text: string): string {
+  return text.replace(/[\s`*_#>~•│|]/g, '')
 }
 
 export interface ToolProgressEntry {

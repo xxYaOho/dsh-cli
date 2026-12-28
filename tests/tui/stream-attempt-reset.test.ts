@@ -217,15 +217,15 @@ test('turn.stream-reset ignores stale turn ids, idle state, and never clears ear
   }
 })
 
-test('turn.stream-reset drops only assistant-delta deferred ops and preserves the order of other ops', async () => {
+test('turn.stream-reset drops only assistant-delta deferred ops and preserves the order of other ops (full-screen subscreen)', async () => {
   const h = await createHarness()
   try {
     const { app } = h
     turnStarted(app, 'turn-deferred')
     assistantDelta(app, 'turn-deferred', 'FROZEN_OLD')
     app.tui.renderNow()
-    app.openSidebar()
-    await waitFor(() => app.isSidebarOpen, 2000, 'sidebar open')
+    app.openAboutScreen()
+    await waitFor(() => app.isAboutOpen, 2000, 'about open')
 
     assistantDelta(app, 'turn-deferred', '_FIRST')
     app.handleEvent({ kind: 'approval.requested', requestId: 'req-1', toolName: 'bash' })
@@ -240,8 +240,8 @@ test('turn.stream-reset drops only assistant-delta deferred ops and preserves th
     assert.deepEqual(deferred.map((op) => op.kind), ['card', 'assistant-delta'])
     assert.equal(deferred[1]?.text, 'DEFERRED_NEW')
 
-    h.mt.emitInput('\x1b[1;2D')
-    await waitFor(() => !app.isSidebarOpen, 2000, 'sidebar closed')
+    h.mt.emitInput('q')
+    await waitFor(() => !app.isAboutOpen, 2000, 'about closed')
     assert.ok(transcriptPlain(app).includes('DEFERRED_NEW'))
     assert.ok(!transcriptPlain(app).includes('FROZEN_OLD'))
     assert.ok(!transcriptPlain(app).includes('_FIRST'))
@@ -253,7 +253,103 @@ test('turn.stream-reset drops only assistant-delta deferred ops and preserves th
   }
 })
 
-type OverlayKind = 'sidebar' | 'inspector' | 'about'
+test('drawer open keeps the main turn live: deltas and stream-reset apply without deferral', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    app.openSidebar('process')
+    await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
+    assert.equal(deferredOps(app).length, 0)
+
+    turnStarted(app, 'turn-live-drawer')
+    assistantDelta(app, 'turn-live-drawer', 'LIVE_DURING_DRAWER')
+    assert.equal(deferredOps(app).length, 0, 'drawer open must not defer main ops')
+    app.tui.renderNow()
+    const screen = app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(screen.includes('LIVE_DURING_DRAWER'), 'main transcript keeps rendering under the drawer')
+    assert.ok(screen.includes('Process'), 'drawer remains visible on the same screen')
+    assert.ok(transcriptPlain(app).includes('LIVE_DURING_DRAWER'))
+    app.handleEvent({ kind: 'tool.started', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', argumentsJson: '{}' })
+    app.handleEvent({ kind: 'tool.finished', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', ok: true, summary: 'ok' })
+
+    assistantDelta(app, 'turn-live-drawer', 'LIVE_BEFORE_RESET')
+    app.tui.renderNow()
+    app.tui.renderNow()
+    assert.ok(transcriptPlain(app).includes('LIVE_BEFORE_RESET'))
+    app.handleEvent({ kind: 'turn.stream-reset', turnId: 'turn-live-drawer' })
+    app.tui.renderNow()
+    assert.ok(!transcriptPlain(app).includes('LIVE_BEFORE_RESET'), 'stream reset removes the uncommitted attempt immediately')
+    assert.ok(transcriptPlain(app).includes('LIVE_DURING_DRAWER'), 'committed text stays')
+    assert.equal(app.isSidebarOpen, true, 'stream reset keeps the drawer open')
+    assert.equal(deferredOps(app).length, 0)
+
+    app.handleEvent({ kind: 'turn.finished', turnId: 'turn-live-drawer', reason: 'completed' })
+  } finally {
+    await h.close()
+  }
+})
+
+test('approval card steals focus from the open drawer; Esc closes the card first and returns focus to the drawer', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    app.openSidebar('process')
+    await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
+    assert.equal(app.isDrawerFocused, true)
+
+    app.handleEvent({ kind: 'approval.requested', requestId: 'req-drawer', toolName: 'bash' })
+    app.tui.renderNow()
+    assert.equal(app.hasActiveCard(), true)
+    assert.equal(app.isDrawerFocused, false, 'approval card takes keyboard focus')
+    assert.equal(app.isSidebarOpen, true, 'drawer stays visible under the card')
+
+    h.mt.emitInput('\x1b')
+    await sleep(10)
+    app.tui.renderNow()
+    assert.equal(app.hasActiveCard(), false, 'first Esc closes the approval card')
+    assert.equal(app.isSidebarOpen, true, 'drawer stays open')
+    assert.equal(app.isDrawerFocused, true, 'focus returns to the drawer after the card closes')
+
+    h.mt.emitInput('\x1b')
+    app.tui.renderNow()
+    assert.equal(app.isSidebarOpen, false, 'second Esc closes the drawer')
+    assert.equal(app.tui.getFocusedComponent(), app.editor, 'focus returns to the editor')
+  } finally {
+    await h.close()
+  }
+})
+
+test('selector overlay opens above an open drawer; Esc closes the selector first and returns focus to the drawer', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    app.openSidebar('process')
+    await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
+    assert.equal(app.isDrawerFocused, true)
+
+    await (app as unknown as { runBuiltinCommand(name: string, args: string): Promise<void> }).runBuiltinCommand('effort', '')
+    app.tui.renderNow()
+    assert.equal(app.isDrawerFocused, false, 'selector overlay takes focus')
+    assert.ok(app.getActiveOverlayBounds(), 'selector overlay bounds exist above the drawer')
+    assert.equal(app.isSidebarOpen, true, 'drawer stays open under the selector')
+
+    h.mt.emitInput('\x1b')
+    await sleep(10)
+    app.tui.renderNow()
+    assert.equal(app.getActiveOverlayBounds(), undefined, 'first Esc closes the selector')
+    assert.equal(app.isSidebarOpen, true, 'drawer survives selector close')
+    assert.equal(app.isDrawerFocused, true, 'focus returns to the drawer')
+
+    h.mt.emitInput('\x1b')
+    app.tui.renderNow()
+    assert.equal(app.isSidebarOpen, false, 'second Esc closes the drawer')
+    assert.equal(app.tui.getFocusedComponent(), app.editor)
+  } finally {
+    await h.close()
+  }
+})
+
+type OverlayKind = 'about'
 
 const OVERLAY_CASES: Array<{
   kind: OverlayKind
@@ -261,26 +357,6 @@ const OVERLAY_CASES: Array<{
   open: (h: Harness) => void
   close: (h: Harness) => void
 }> = [
-  {
-    kind: 'sidebar',
-    isOpen: (app) => app.isSidebarOpen,
-    open: (h) => {
-      h.app.openSidebar()
-    },
-    close: (h) => {
-      h.mt.emitInput('\x1b[1;2D')
-    },
-  },
-  {
-    kind: 'inspector',
-    isOpen: (app) => app.isProcessInspectorOpen,
-    open: (h) => {
-      h.app.openProcessInspector()
-    },
-    close: (h) => {
-      h.mt.emitInput('\x1b')
-    },
-  },
   {
     kind: 'about',
     isOpen: (app) => app.isAboutOpen,

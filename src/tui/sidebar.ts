@@ -1,12 +1,20 @@
 import {
+  Box,
   decodePrintableKey,
   isKeyRelease,
   matchesKey,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
-  type Terminal,
+  type Component,
+  type OverlayBounds,
+  type OverlayHandle,
+  type OverlayOptions,
+  type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
+import type { HistoryToolEntry } from '../protocol/types.js'
 import { formatFullDiffLines } from './diff-lines.js'
 import {
   buildProcessTreeNodes,
@@ -18,28 +26,29 @@ import {
 } from './process-tree-model.js'
 import { classifyToolActivity } from './activity-wave.js'
 import { subagentStatusLabel, type ProcessTurnRecord } from './process-store.js'
-import type { QuoteHistoryMessage, QuoteItem, QuoteStore } from './quote-store.js'
-import { BRAND_PRIMARY_HEX, semantic } from './theme.js'
+import type { QuoteItem, QuoteStore } from './quote-store.js'
+import {
+  BRAND_PRIMARY_HEX,
+  drawerBackgroundAnsi,
+  paintDrawerBackground,
+  semantic,
+  type AppAppearance,
+} from './theme.js'
 
 export type SidebarTab = 'quotes' | 'process'
-export type SidebarLayoutMode = 'split' | 'overlay'
+export type DrawerCloseReason = 'back' | 'send' | 'jump'
 export type QuoteFocusZone = 'tabs' | 'list' | 'actions'
 export type QuoteActionKind = 'select' | 'all'
 
-export const SIDEBAR_SPLIT_MIN_COLS = 100
-export const SIDEBAR_MIN_WIDTH = 36
-export const SIDEBAR_MIN_MAIN_WIDTH = 52
+export const DRAWER_MIN_WIDTH = 36
+export const DRAWER_MAX_WIDTH = 64
+export const DRAWER_FULL_WIDTH_BELOW_COLS = 40
 
 const RESET = '\x1b[0m'
 const BOLD = '\x1b[1m'
 const DIM = '\x1b[2m'
 const UNDERLINE = '\x1b[4m'
 const REVERSE = '\x1b[7m'
-const ENTER_ALT_SCREEN = '\x1b[?1049h\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
-const LEAVE_ALT_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h\x1b[?1049l'
-const ENTER_SHARED_SCREEN = '\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'
-const LEAVE_SHARED_SCREEN = '\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'
-const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g
 
 function fgHex(hex: string): string {
   const r = parseInt(hex.slice(1, 3), 16)
@@ -74,6 +83,12 @@ const theme = {
   userPrompt: BOLD + PRIMARY,
 }
 
+export function drawerWidthFor(cols: number): number {
+  const c = Math.max(1, Math.floor(Number.isFinite(cols) ? cols : 1))
+  if (c < DRAWER_FULL_WIDTH_BELOW_COLS) return c
+  return Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor(c * 0.4)))
+}
+
 export function isSidebarOpenKey(data: string): boolean {
   if (data === '\x1b[1;2C') return true
   if (matchesKey(data, 'shift+right')) return true
@@ -86,42 +101,33 @@ export function isSidebarCloseKey(data: string): boolean {
   return false
 }
 
-export interface SidebarOptions {
-  initialTab?: SidebarTab
-  history: readonly QuoteHistoryMessage[]
-  getTurns?: () => readonly ProcessTurnRecord[]
-  isRunning?: () => boolean
-  onCancelTurn?: () => void
-  onBack?: (remainingQuotes: number) => void
-  onSendQuotes?: (items: QuoteItem[]) => void
-  manageAltScreen?: boolean
+export interface SidebarPanelOptions {
+  getTurns: () => readonly ProcessTurnRecord[]
+  isRunning: () => boolean
+  getRows: () => number
+  requestRender: () => void
+  onRequestClose: () => void
+  onRequestSend: (items: QuoteItem[]) => void
+  onToggleZoom: () => void
+  onRequestJumpToQuote?: (item: QuoteItem) => void
+  appearance?: AppAppearance
 }
 
-export type SidebarControllerOptions = SidebarOptions
-
-interface LeftVisualLine {
-  text: string
-  role: 'user' | 'assistant' | 'sep'
-  isHeading?: boolean
+export interface DrawerOptions {
+  getTurns: () => readonly ProcessTurnRecord[]
+  isRunning: () => boolean
+  getRows: () => number
+  getCols: () => number
+  requestRender: () => void
+  onSendQuotes: (items: QuoteItem[]) => void
+  onClosed: (tab: SidebarTab, reason: DrawerCloseReason) => void
+  onJumpToQuote?: (item: QuoteItem) => void
+  appearance?: AppAppearance
 }
 
 interface RightVisualLine {
   text: string
   cardIdx: number
-}
-
-interface SidebarLayout {
-  cols: number
-  rows: number
-  mode: SidebarLayoutMode
-  leftW: number
-  sideW: number
-  bodyH: number
-  listBodyH: number
-  sideLeftCol: number
-  bodyTop: number
-  cardRanges: { startRow: number; endRow: number }[]
-  rightLines: RightVisualLine[]
 }
 
 function charWidth(ch: string): number {
@@ -161,61 +167,76 @@ function padRight(str: string, width: number): string {
   return truncated + ' '.repeat(pad)
 }
 
-function buildLeftVisualLines(
-  history: readonly QuoteHistoryMessage[],
-  contentWidth: number,
-): { lines: LeftVisualLine[]; lastAssistantStartRow: number } {
-  const lines: LeftVisualLine[] = []
-  let lastAssistantStartRow = 0
-  history.forEach((msg, idx) => {
-    if (idx > 0) lines.push({ text: '', role: 'sep' })
-    if (msg.role === 'user') {
-      const wrapped = wrapPlain(msg.text, Math.max(1, contentWidth - 2))
-      wrapped.forEach((w, i) => {
-        lines.push({ text: (i === 0 ? '❯ ' : '  ') + w, role: 'user' })
-      })
-    } else {
-      lastAssistantStartRow = lines.length
-      for (const raw of msg.text.split('\n')) {
-        if (raw.trim() === '') {
-          lines.push({ text: '', role: 'assistant' })
-          continue
-        }
-        const isHeading = raw.startsWith('## ')
-        const clean = isHeading ? raw.slice(3) : raw.replace(/\*\*/g, '')
-        for (const w of wrapPlain(clean, contentWidth)) {
-          lines.push({ text: w, role: 'assistant', isHeading })
-        }
-      }
-    }
-  })
-  return { lines, lastAssistantStartRow }
+function countVisible(value: number): number {
+  return Number.isFinite(value) && value > 0 ? Math.floor(value) : 1
 }
 
-export class SidebarController {
-  private readonly terminal: Terminal
-  private readonly store: QuoteStore
-  private readonly history: readonly QuoteHistoryMessage[]
-  private readonly options: SidebarOptions
+function singleLineText(text: string): string {
+  return sanitizeProcessText(text).replace(/\n/g, ' ')
+}
 
+function appendWrappedText(
+  lines: string[],
+  text: string,
+  cols: number,
+  indent = '    ',
+): void {
+  const clean = sanitizeProcessText(text)
+  const wrapWidth = Math.max(1, cols - visibleWidth(indent))
+  for (const line of wrapTextWithAnsi(clean, wrapWidth)) lines.push(`${indent}${line}`)
+}
+
+function appendField(lines: string[], label: string, text: string, cols: number): void {
+  lines.push(semantic.muted(`    ${label}`))
+  appendWrappedText(lines, text === '' ? '(empty)' : text, cols)
+}
+
+function toolState(tool: HistoryToolEntry): { label: string; styled: string } {
+  if (tool.finished === false) {
+    return { label: 'interrupted/pending', styled: semantic.warning('◌ interrupted/pending') }
+  }
+  if (tool.ok === false) return { label: 'failed', styled: semantic.error('✗ failed') }
+  return { label: 'done', styled: semantic.success('✓ done') }
+}
+
+function subagentNodeState(node: ProcessTreeNode): { label: string; styled: string } {
+  const status = node.subagent?.status ?? 'running'
+  if (status === 'running') return { label: 'running', styled: semantic.warning('◌ running') }
+  if (status === 'completed') return { label: 'done', styled: semantic.success('✓ done') }
+  if (status === 'cancelled') return { label: 'cancelled', styled: semantic.muted('⨯ cancelled') }
+  return { label: 'failed', styled: semantic.error('✗ failed') }
+}
+
+export class SidebarPanel implements Component {
+  focused = false
   active = false
-  activeTab: SidebarTab = 'quotes'
-  layoutMode: SidebarLayoutMode = 'split'
+  activeTab: SidebarTab = 'process'
   quoteZone: QuoteFocusZone = 'list'
   activeCardIdx = 0
   activeAction: QuoteActionKind = 'select'
   editingCard = false
+  clearConfirm = false
+  zoomed = false
+  toast = ''
+  rightScroll = 0
+
+  private readonly options: SidebarPanelOptions
+  readonly store: QuoteStore
+  private readonly box: Box
+  private bodyLines: string[] = []
+  private cache: {
+    width: number
+    height: number
+    zoomed: boolean
+    focused: boolean
+    lines: readonly string[]
+  } | null = null
+  private dirty = true
+  private appearance: AppAppearance
+  private bgAnsi: string
   private editOriginalComment = ''
   private expandedQuoteIds = new Set<number>()
   private lastDeleted: { quoteText: string; comment: string; selected: boolean } | null = null
-  clearConfirm = false
-  toast = ''
-
-  leftScroll = 0
-  rightScroll = 0
-  private leftVisualLines: LeftVisualLine[] = []
-  private layout: SidebarLayout | null = null
-  private frameLines: string[] = []
   private toastTimer: ReturnType<typeof setTimeout> | null = null
   private clearConfirmTimer: ReturnType<typeof setTimeout> | null = null
 
@@ -226,26 +247,58 @@ export class SidebarController {
   private processScroll = 0
   private processMaxScroll = 0
   private processRevealFocus = true
+  private lastProcessBodyH = 1
+  private layoutCardRanges: { startRow: number; endRow: number }[] = []
+  private lastBodyTop = 2
 
-  constructor(terminal: Terminal, store: QuoteStore, options: SidebarOptions) {
-    this.terminal = terminal
+  constructor(store: QuoteStore, options: SidebarPanelOptions) {
     this.store = store
     this.options = options
-    this.history = options.history
-    this.activeTab = options.initialTab ?? 'quotes'
+    this.appearance = options.appearance ?? 'dark'
+    this.bgAnsi = drawerBackgroundAnsi(this.appearance)
+    this.box = new Box(0, 0, (line) => paintDrawerBackground(line, this.bgAnsi))
+    this.box.addChild({
+      render: () => this.bodyLines,
+      invalidate: () => {},
+    })
   }
 
-  getScreenLines(): readonly string[] {
-    return this.frameLines
+  setAppearance(appearance: AppAppearance): void {
+    if (this.appearance === appearance) return
+    this.appearance = appearance
+    this.bgAnsi = drawerBackgroundAnsi(appearance)
+    this.markDirty()
+  }
+
+  setZoomed(zoomed: boolean): void {
+    if (this.zoomed === zoomed) return
+    this.zoomed = zoomed
+    if (this.activeTab === 'process') this.processRevealFocus = true
+    this.markDirty()
+  }
+
+  get focusedNodeId(): string | undefined {
+    return this.processFocusId
+  }
+
+  get expandedNodeIds(): ReadonlySet<string> {
+    return this.processExpanded
+  }
+
+  get scrollOffset(): number {
+    return this.processScroll
+  }
+
+  markDirty(): void {
+    this.dirty = true
+  }
+
+  invalidate(): void {
+    this.dirty = true
+    this.box.invalidate()
   }
 
   open(tab?: SidebarTab): void {
-    if (this.active) {
-      if (tab && tab !== this.activeTab) {
-        this.switchTab(tab)
-      }
-      return
-    }
     this.active = true
     if (tab) this.activeTab = tab
     this.quoteZone = this.store.size > 0 ? 'list' : 'tabs'
@@ -257,45 +310,19 @@ export class SidebarController {
     this.toast = ''
     this.rightScroll = 0
     this.processScroll = 0
+    this.processMaxScroll = 0
     this.processRevealFocus = true
-    this.processNodes = buildProcessTreeNodes(this.options.getTurns?.() ?? [])
+    this.processNodes = buildProcessTreeNodes(this.options.getTurns())
     this.processFocusId = this.processNodes[this.processNodes.length - 1]?.id
     this.clearTimers()
-
-    this.terminal.write(this.options.manageAltScreen === false ? ENTER_SHARED_SCREEN : ENTER_ALT_SCREEN)
-    this.terminal.start(
-      (data) => this.handleInput(data),
-      () => this.render(),
-    )
-    this.positionLeftOnLatest()
-    this.render()
+    this.markDirty()
   }
 
-  refresh(): void {
-    if (this.active) this.render()
-  }
-
-  dispose(): void {
-    this.clearTimers()
-    if (!this.active) return
-    this.active = false
-    this.editingCard = false
-    this.terminal.write(this.options.manageAltScreen === false ? LEAVE_SHARED_SCREEN : LEAVE_ALT_SCREEN)
-    this.terminal.stop()
-  }
-
-  private finish(kind: 'back' | 'send', items?: QuoteItem[]): void {
-    if (!this.active) return
+  closeState(): void {
     this.active = false
     this.editingCard = false
     this.clearTimers()
-    this.terminal.write(this.options.manageAltScreen === false ? LEAVE_SHARED_SCREEN : LEAVE_ALT_SCREEN)
-    this.terminal.stop()
-    if (kind === 'send' && items) {
-      this.options.onSendQuotes?.(items)
-    } else {
-      this.options.onBack?.(this.store.size)
-    }
+    this.markDirty()
   }
 
   private clearTimers(): void {
@@ -309,6 +336,11 @@ export class SidebarController {
     }
   }
 
+  private repaint(): void {
+    this.markDirty()
+    this.options.requestRender()
+  }
+
   private showToast(msg: string, ms = 2200): void {
     this.toast = msg
     if (this.toastTimer) clearTimeout(this.toastTimer)
@@ -316,7 +348,7 @@ export class SidebarController {
       this.toastTimer = null
       if (!this.active) return
       this.toast = ''
-      this.render()
+      this.repaint()
     }, ms)
     this.toastTimer.unref()
   }
@@ -329,7 +361,7 @@ export class SidebarController {
     }
   }
 
-  private switchTab(tab: SidebarTab): void {
+  switchTab(tab: SidebarTab): void {
     if (this.activeTab === tab) return
     this.editingCard = false
     this.cancelClearConfirm()
@@ -339,77 +371,10 @@ export class SidebarController {
     } else {
       this.processRevealFocus = true
     }
-    this.render()
+    this.repaint()
   }
 
-  private computeDims(): Omit<SidebarLayout, 'cardRanges' | 'rightLines'> {
-    const cols = Math.max(20, Math.floor(this.terminal.columns || 100))
-    const rows = Math.max(6, Math.floor(this.terminal.rows || 30))
-    const canSplit = cols >= SIDEBAR_SPLIT_MIN_COLS && cols - 1 >= SIDEBAR_MIN_MAIN_WIDTH + SIDEBAR_MIN_WIDTH
-    const mode: SidebarLayoutMode = canSplit ? 'split' : 'overlay'
-    this.layoutMode = mode
-
-    let leftW = 0
-    let sideW = cols
-    if (mode === 'split') {
-      sideW = Math.max(SIDEBAR_MIN_WIDTH, Math.floor((cols - 1) * 0.4))
-      leftW = cols - 1 - sideW
-      if (leftW < SIDEBAR_MIN_MAIN_WIDTH) {
-        leftW = SIDEBAR_MIN_MAIN_WIDTH
-        sideW = Math.max(SIDEBAR_MIN_WIDTH, cols - 1 - leftW)
-      }
-    }
-
-    const bodyH = Math.max(1, rows - 2)
-    // Quotes tab reserves 3 rows at bottom of sidebar for divider + action buttons + hint line
-    const listBodyH = Math.max(1, bodyH - 3)
-    return {
-      cols,
-      rows,
-      mode,
-      leftW,
-      sideW,
-      bodyH,
-      listBodyH,
-      sideLeftCol: mode === 'split' ? leftW + 1 : 0,
-      bodyTop: 2,
-    }
-  }
-
-  private positionLeftOnLatest(): void {
-    const dims = this.computeDims()
-    if (dims.mode !== 'split') return
-    const leftContentW = Math.max(1, dims.leftW - 2)
-    const { lines, lastAssistantStartRow } = buildLeftVisualLines(this.history, leftContentW)
-    this.leftVisualLines = lines
-    this.leftScroll = Math.max(0, lastAssistantStartRow - 1)
-  }
-
-  private findQuoteAnchors(lines: readonly LeftVisualLine[]): Map<number, { row: number; needle: string }> {
-    const anchors = new Map<number, { row: number; needle: string }>()
-    for (const q of this.store.items) {
-      const needle = q.quoteText.split('\n')[0]?.trim().slice(0, 14) ?? ''
-      if (!needle) continue
-      const rowIdx = lines.findIndex((l) => l.text.includes(needle))
-      if (rowIdx >= 0) anchors.set(q.id, { row: rowIdx, needle })
-    }
-    return anchors
-  }
-
-  private syncLeftToActiveCard(): void {
-    if (this.layoutMode !== 'split' || !this.layout) return
-    const q = this.store.items[this.activeCardIdx]
-    if (!q) return
-    const anchors = this.findQuoteAnchors(this.leftVisualLines)
-    const info = anchors.get(q.id)
-    if (!info) return
-    const h = this.layout.bodyH
-    if (info.row < this.leftScroll || info.row >= this.leftScroll + h) {
-      this.leftScroll = Math.max(0, info.row - Math.floor(h / 3))
-    }
-  }
-
-  private renderTabBar(width: number, mode: SidebarLayoutMode): string {
+  private renderTabBar(width: number): string {
     const compact = width < 34
     const qLabel = ` Quotes (${this.store.size}) `
     const pLabel = compact ? ' Proc ' : ' Process '
@@ -428,67 +393,10 @@ export class SidebarController {
         : theme.muted
 
     const tabs = `${quotesStyle}${qLabel}${RESET} ${processStyle}${pLabel}${RESET}`
-    const backHint =
-      mode === 'overlay'
-        ? compact
-          ? `${theme.muted}← ⇧←${RESET} `
-          : `${theme.muted}← 返回 (⇧←/Esc)${RESET} ${theme.border}│${RESET} `
-        : ''
-    const rightHint =
-      mode === 'split' && width >= 44
-        ? `${theme.subtle}⇧← 返回${RESET}`
-        : ''
-
-    const leftPart = `${backHint}${tabs}`
-    if (!rightHint) return padRight(` ${leftPart}`, width)
-    const lw = visibleWidth(leftPart)
-    const rw = visibleWidth(rightHint)
-    if (lw + rw + 3 <= width) {
-      return ` ${leftPart}${' '.repeat(width - lw - rw - 2)}${rightHint} `
-    }
-    return padRight(` ${leftPart}`, width)
-  }
-
-  private renderLeftLine(
-    line: LeftVisualLine,
-    rowIdx: number,
-    width: number,
-    anchors: Map<number, { row: number; needle: string }>,
-    activeQuoteId: number | null,
-  ): string {
-    const plain = line.text
-    let matchedQuote: { id: number; needle: string } | null = null
-    for (const [qid, info] of anchors.entries()) {
-      if (info.row === rowIdx) {
-        matchedQuote = { id: qid, needle: info.needle }
-        if (qid === activeQuoteId) break
-      }
-    }
-    if (matchedQuote) {
-      const isActive = matchedQuote.id === activeQuoteId
-      const bg = isActive ? theme.quoteActiveBg : theme.quoteBg
-      const badge = isActive
-        ? `${theme.amberBold}[#${matchedQuote.id}]${RESET} `
-        : `${theme.amber}[#${matchedQuote.id}]${RESET} `
-      const idx = plain.indexOf(matchedQuote.needle)
-      if (idx >= 0) {
-        const before = plain.slice(0, idx)
-        const hit = plain.slice(idx, idx + matchedQuote.needle.length)
-        const after = plain.slice(idx + matchedQuote.needle.length)
-        return padRight(`${before}${badge}${bg}${hit}${RESET}${after}`, width)
-      }
-      return padRight(`${badge}${bg}${plain}${RESET}`, width)
-    }
-
-    let styled = plain
-    if (line.role === 'user') {
-      styled = plain.startsWith('❯ ')
-        ? `${theme.userPrompt}❯ ${RESET}${BOLD}${plain.slice(2)}${RESET}`
-        : `${BOLD}${plain}${RESET}`
-    } else if (line.isHeading) {
-      styled = `${theme.accentBold}${plain}${RESET}`
-    }
-    return padRight(styled, width)
+    const backHint = compact
+      ? `${theme.muted}← ⇧←${RESET} `
+      : `${theme.muted}← 返回 (⇧←/Esc)${RESET} ${theme.border}│${RESET} `
+    return padRight(` ${backHint}${tabs}`, width)
   }
 
   private buildQuoteCardLines(width: number): {
@@ -611,8 +519,8 @@ export class SidebarController {
       : inActions
         ? `${theme.muted}←→ 切换按钮 · Enter 确认发送 · ↑ 返回列表${RESET}`
         : compact
-          ? `${theme.muted}Space 选 · Enter 改 · d 删 · ↓ 发送${RESET}`
-          : `${theme.muted}space · select | enter · edit | d · delete | x · clear all${RESET}`
+          ? `${theme.muted}Space 选 · Enter 改 · d 删 · g 来源 · ↓ 发送${RESET}`
+          : `${theme.muted}space · select | enter · edit | g · source | d · delete | x · clear all${this.zoomed ? ' · f · drawer' : ''}${RESET}`
 
     return { line1, line2 }
   }
@@ -621,7 +529,7 @@ export class SidebarController {
     lines: string[]
     ranges: Map<string, { start: number; end: number }>
   } {
-    const turns = this.options.getTurns?.() ?? []
+    const turns = this.options.getTurns()
     const nodes = buildProcessTreeNodes(turns)
     this.processNodes = nodes
     const ranges = new Map<string, { start: number; end: number }>()
@@ -715,20 +623,11 @@ export class SidebarController {
     return { lines, ranges }
   }
 
-  render(): void {
-    if (!this.active) return
-    const dims = this.computeDims()
-    const { cols, rows, mode, leftW, sideW, bodyH, listBodyH } = dims
-
-    const leftContentW = Math.max(1, leftW - 2)
-    let leftLines: LeftVisualLine[] = []
-    if (mode === 'split') {
-      leftLines = buildLeftVisualLines(this.history, leftContentW).lines
-      this.leftVisualLines = leftLines
-      const maxLeftScroll = Math.max(0, leftLines.length - bodyH)
-      this.leftScroll = Math.max(0, Math.min(this.leftScroll, maxLeftScroll))
+  private buildBodyLines(width: number, height: number): string[] {
+    const H = Math.max(1, height)
+    if (this.zoomed && this.activeTab === 'process') {
+      return this.buildZoomProcessLines(width, H)
     }
-
     if (this.store.size === 0) {
       this.activeCardIdx = 0
       this.editingCard = false
@@ -738,18 +637,17 @@ export class SidebarController {
       this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, this.store.size - 1))
     }
 
-    const anchors = mode === 'split' ? this.findQuoteAnchors(leftLines) : new Map()
-    const activeQuoteId = this.activeTab === 'quotes' ? (this.store.items[this.activeCardIdx]?.id ?? null) : null
-
-    const sideInnerW = Math.max(4, sideW - 2)
-    let rightLines: RightVisualLine[] = []
-    let cardRanges: { startRow: number; endRow: number }[] = []
-    let sideBodyRows: string[] = []
+    const bodyH = Math.max(1, H - 2)
+    const sideInnerW = Math.max(4, width - 2)
+    const sideBodyRows: string[] = []
 
     if (this.activeTab === 'quotes') {
+      const listBodyH = Math.max(1, bodyH - 3)
       const built = this.buildQuoteCardLines(sideInnerW)
-      rightLines = built.lines
-      cardRanges = built.cardRanges
+      const rightLines = built.lines
+      const cardRanges = built.cardRanges
+      this.layoutCardRanges = cardRanges
+      this.lastBodyTop = 2
       if (this.quoteZone === 'list' && cardRanges[this.activeCardIdx]) {
         const r = cardRanges[this.activeCardIdx]!
         if (r.startRow < this.rightScroll) this.rightScroll = r.startRow
@@ -767,22 +665,25 @@ export class SidebarController {
           sideBodyRows.push(
             rIdx < rightLines.length
               ? ` ${padRight(rightLines[rIdx]!.text, sideInnerW)} `
-              : ' '.repeat(sideW),
+              : ' '.repeat(width),
           )
         } else if (y === listBodyH) {
           const borderColor = this.quoteZone === 'actions' ? theme.borderFocus : theme.border
-          sideBodyRows.push(`${borderColor}${'─'.repeat(sideW)}${RESET}`)
+          sideBodyRows.push(`${borderColor}${'─'.repeat(width)}${RESET}`)
         } else if (y === listBodyH + 1) {
           sideBodyRows.push(` ${padRight(footer.line1, sideInnerW)} `)
         } else if (y === listBodyH + 2) {
           sideBodyRows.push(` ${padRight(footer.line2, sideInnerW)} `)
         } else {
-          sideBodyRows.push(' '.repeat(sideW))
+          sideBodyRows.push(' '.repeat(width))
         }
       }
     } else {
       const pBodyH = Math.max(1, bodyH - 2)
+      this.lastProcessBodyH = pBodyH
       const built = this.buildProcessLines(sideInnerW)
+      this.layoutCardRanges = []
+      this.lastBodyTop = 2
       const focusedRange = this.processFocusId ? built.ranges.get(this.processFocusId) : undefined
       const viewport = computeProcessViewportScroll({
         scroll: this.processScroll,
@@ -795,109 +696,273 @@ export class SidebarController {
       this.processMaxScroll = viewport.maxScroll
       this.processRevealFocus = false
 
-      const procHint = this.options.isRunning?.()
-        ? `${theme.muted}↑↓ 移动 · Enter 展开 · Ctrl+C 取消本轮 · ⇧←/Esc 返回${RESET}`
-        : `${theme.muted}↑↓ 移动 · Enter 展开 · e/c 全展/收 · ⇧←/Esc 返回${RESET}`
+      const procHint = `${theme.muted}↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭${RESET}`
       for (let y = 0; y < bodyH; y++) {
         if (y < pBodyH) {
           const line = built.lines[this.processScroll + y] ?? ''
           sideBodyRows.push(` ${padRight(line, sideInnerW)} `)
         } else if (y === pBodyH) {
-          sideBodyRows.push(`${theme.border}${'─'.repeat(sideW)}${RESET}`)
+          sideBodyRows.push(`${theme.border}${'─'.repeat(width)}${RESET}`)
         } else {
           sideBodyRows.push(` ${padRight(procHint, sideInnerW)} `)
         }
       }
     }
 
-    this.layout = {
-      ...dims,
-      cardRanges,
-      rightLines,
+    const lines: string[] = []
+    lines.push(this.renderTabBar(width))
+    lines.push(`${this.quoteZone === 'tabs' ? theme.borderFocus : theme.border}${'─'.repeat(width)}${RESET}`)
+    for (let y = 0; y < bodyH; y++) {
+      lines.push(sideBodyRows[y] ?? ' '.repeat(width))
     }
-
-    const screenRows: string[] = []
-    const tabHeader = this.renderTabBar(sideW, mode)
-
-    if (mode === 'split') {
-      const sep = `${theme.border}│${RESET}`
-      const leftTitle = ` ${theme.muted}对话上下文 (${cols}×${rows})${RESET}`
-      screenRows.push(`${padRight(leftTitle, leftW)}${sep}${tabHeader}`)
-      screenRows.push(
-        `${theme.border}${'─'.repeat(leftW)}┼${this.quoteZone === 'tabs' ? theme.borderFocus : theme.border}${'─'.repeat(sideW)}${RESET}`,
-      )
-      for (let y = 0; y < bodyH; y++) {
-        const lIdx = this.leftScroll + y
-        const lStr =
-          lIdx < leftLines.length
-            ? ` ${this.renderLeftLine(leftLines[lIdx]!, lIdx, leftContentW, anchors, activeQuoteId)} `
-            : ' '.repeat(leftW)
-        screenRows.push(`${lStr}${sep}${sideBodyRows[y] ?? ' '.repeat(sideW)}`)
-      }
-    } else {
-      screenRows.push(tabHeader)
-      screenRows.push(
-        `${this.quoteZone === 'tabs' ? theme.borderFocus : theme.border}${'─'.repeat(sideW)}${RESET}`,
-      )
-      for (let y = 0; y < bodyH; y++) {
-        screenRows.push(sideBodyRows[y] ?? ' '.repeat(sideW))
-      }
-    }
-
-    const actualCols = Math.max(1, Math.floor(Number.isFinite(this.terminal.columns) ? this.terminal.columns : 1))
-    const actualRows = Math.max(1, Math.floor(Number.isFinite(this.terminal.rows) ? this.terminal.rows : 1))
-    const emitCols = Math.min(cols, actualCols)
-    const emitRows = Math.min(rows, actualRows)
-    const frame: string[] = []
-    for (let i = 0; i < emitRows; i++) {
-      frame.push(truncateToWidth(screenRows[i] ?? '', emitCols, ''))
-    }
-    this.frameLines = frame
-
-    let buf = '\x1b[?2026h\x1b[H'
-    for (let i = 0; i < emitRows; i++) {
-      buf += `\x1b[${i + 1};1H\x1b[2K${frame[i] ?? ''}`
-    }
-    buf += '\x1b[?2026l'
-    this.terminal.write(buf)
+    while (lines.length < H) lines.push(' '.repeat(width))
+    return lines.slice(0, H).map((line) => truncateToWidth(line, width, ''))
   }
 
-  private triggerActionSend(): void {
-    const mode = this.activeAction
-    const items = mode === 'all' ? this.store.takeAll() : this.store.takeSelected()
-    if (items.length === 0) {
-      this.showToast(mode === 'all' ? '没有引用卡可发送' : '请先勾选至少一条引用')
-      this.render()
+  private buildZoomProcessLines(width: number, height: number): string[] {
+    const rows = Math.max(1, height)
+    const turns = this.options.getTurns()
+    const nodes = buildProcessTreeNodes(turns)
+    this.processNodes = nodes
+    if (!this.processFocusId || !nodes.some((node) => node.id === this.processFocusId)) {
+      this.processFocusId = nodes[nodes.length - 1]?.id
+    }
+    if (nodes.length === 0) this.processFocusId = undefined
+    const content = this.buildZoomContent(nodes, turns, width)
+    const header = this.buildZoomHeader(nodes, width)
+    const footer = this.buildZoomFooter(width)
+    const bodyHeight = Math.max(0, rows - 2)
+    this.lastProcessBodyH = Math.max(1, bodyHeight)
+    const focusedRange = this.processFocusId === undefined ? undefined : content.ranges.get(this.processFocusId)
+    const viewport = computeProcessViewportScroll({
+      scroll: this.processScroll,
+      bodyHeight,
+      lineCount: content.lines.length,
+      focusRange: focusedRange,
+      revealFocus: this.processRevealFocus,
+    })
+    this.processScroll = viewport.scroll
+    this.processMaxScroll = viewport.maxScroll
+    this.processRevealFocus = false
+    this.layoutCardRanges = []
+    this.lastBodyTop = 2
+    const lines: string[] = []
+    if (rows === 1) {
+      lines.push(header)
+    } else {
+      lines.push(header)
+      for (let row = 0; row < bodyHeight; row += 1) {
+        lines.push(content.lines[this.processScroll + row] ?? '')
+      }
+      lines.push(footer)
+    }
+    while (lines.length < rows) lines.push('')
+    return lines.slice(0, rows).map((line) => truncateToWidth(line, width, ''))
+  }
+
+  private buildZoomHeader(nodes: readonly ProcessTreeNode[], cols: number): string {
+    const focusIndex =
+      this.processFocusId === undefined ? -1 : nodes.findIndex((node) => node.id === this.processFocusId)
+    const focus = focusIndex >= 0 ? `${focusIndex + 1}/${nodes.length}` : `0/${nodes.length}`
+    const running = this.options.isRunning() ? semantic.warning(' ● running') : semantic.muted(' ○ idle')
+    return truncateToWidth(
+      `${semantic.accentBold('Process Inspector')} ${semantic.muted(`nodes ${focus}`)}${running}`,
+      cols,
+      '',
+    )
+  }
+
+  private buildZoomFooter(cols: number): string {
+    const text = this.options.isRunning()
+      ? '↑↓/jk move · Space/Enter expand · e/c all · PgUp/PgDn scroll · Ctrl+C cancel · f drawer · Esc close'
+      : '↑↓/jk move · Space/Enter expand · e/c all · PgUp/PgDn scroll · f drawer · Esc close'
+    return truncateToWidth(semantic.muted(text), cols, '')
+  }
+
+  private buildZoomContent(
+    nodes: readonly ProcessTreeNode[],
+    turns: readonly ProcessTurnRecord[],
+    cols: number,
+  ): { lines: string[]; ranges: Map<string, { start: number; end: number }> } {
+    const lines: string[] = []
+    const ranges = new Map<string, { start: number; end: number }>()
+    if (nodes.length === 0) {
+      lines.push(semantic.muted('暂无过程记录 · Run a turn to see process details.'))
+      return { lines, ranges }
+    }
+
+    let previousTurnIndex = -1
+    for (let turnIndex = 0; turnIndex < turns.length; turnIndex += 1) {
+      const turn = turns[turnIndex]
+      if (turn === undefined) continue
+      const turnNodes = nodes.filter((node) => node.turnIndex === turnIndex)
+      if (turnIndex !== previousTurnIndex && previousTurnIndex >= 0) lines.push('')
+      previousTurnIndex = turnIndex
+      const user = turn.userText.trim()
+      lines.push(
+        `${semantic.accentBold(`Turn ${turnIndex + 1}`)} ${semantic.muted(inlineProcessText(turn.turnId))} · ${inlineProcessText(turn.status)}${user === '' ? '' : ` · ${inlineProcessText(user)}`}`,
+      )
+      for (const notice of turn.notices ?? []) {
+        lines.push(semantic.muted(`  ${inlineProcessText(notice)}`))
+      }
+      if (turnNodes.length === 0) {
+        lines.push(semantic.muted('  (no process nodes)'))
+        continue
+      }
+      for (const node of turnNodes) this.appendZoomNode(lines, ranges, node, cols)
+    }
+    return { lines, ranges }
+  }
+
+  private appendZoomNode(
+    lines: string[],
+    ranges: Map<string, { start: number; end: number }>,
+    node: ProcessTreeNode,
+    cols: number,
+  ): void {
+    const start = lines.length
+    const focused = node.id === this.processFocusId
+    const expanded = this.processExpanded.has(node.id)
+    const disclosure = expanded ? '▾' : '▸'
+    let state: string
+    if (node.kind === 'tool' && node.tool !== undefined) {
+      state = toolState(node.tool).styled
+    } else if (node.kind === 'subagent') {
+      state = subagentNodeState(node).styled
+    } else if (node.kind === 'thinking') {
+      state = semantic.accent('●')
+    } else {
+      state = semantic.accent('•')
+    }
+    const marker = focused ? semantic.accentBold('›') : ' '
+    const title = truncateToWidth(sanitizeProcessText(processTreeNodeTitle(node)), Math.max(1, cols - 8), '')
+    lines.push(`${marker} ${disclosure} ${state} ${focused ? semantic.bold(title) : title}`)
+
+    if (expanded) this.appendZoomNodeDetails(lines, node, cols)
+    ranges.set(node.id, { start, end: Math.max(start, lines.length - 1) })
+  }
+
+  private appendZoomNodeDetails(lines: string[], node: ProcessTreeNode, cols: number): void {
+    if (node.kind === 'thinking') {
+      lines.push(semantic.muted('    thinking:'))
+      appendWrappedText(lines, node.thinkingText ?? '', cols)
       return
     }
-    this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, Math.max(0, this.store.size - 1)))
-    this.finish('send', items)
+    if (node.kind === 'assistant') {
+      lines.push(semantic.muted('    assistant:'))
+      appendWrappedText(lines, node.assistantText ?? '', cols)
+      return
+    }
+    if (node.kind === 'subagent') {
+      this.appendZoomSubagentDetails(lines, node, cols)
+      return
+    }
+    const tool = node.tool
+    if (tool === undefined) return
+    const state = toolState(tool)
+    lines.push(`${semantic.muted('    status:')} ${state.styled}`)
+    appendField(
+      lines,
+      'argumentsJson:',
+      tool.argumentsJson === undefined || tool.argumentsJson.trim() === '' ? '(未记录)' : tool.argumentsJson,
+      cols,
+    )
+    appendField(lines, 'summary:', tool.summary, cols)
+    if (tool.error !== undefined) appendField(lines, 'error:', tool.error, cols)
+    if (tool.diffs !== undefined && tool.diffs.length > 0) {
+      lines.push(semantic.muted('    diff:'))
+      const diffWidth = Math.max(1, cols - 4)
+      for (const line of formatFullDiffLines(tool.diffs, diffWidth)) {
+        lines.push(`    ${singleLineText(line)}`)
+      }
+    }
+  }
+
+  private appendZoomSubagentDetails(lines: string[], node: ProcessTreeNode, cols: number): void {
+    const activity = node.subagent
+    if (activity === undefined) return
+    const state = subagentNodeState(node)
+    lines.push(`${semantic.muted('    status:')} ${state.styled}`)
+    const meta: string[] = [`depth ${activity.depth}`]
+    if (activity.label !== undefined) meta.push(`label ${inlineProcessText(activity.label)}`)
+    lines.push(semantic.muted(`    ${meta.join(' · ')}`))
+    if (activity.text !== '') {
+      lines.push(semantic.muted('    output:'))
+      appendWrappedText(lines, activity.text, cols)
+    }
+    if (activity.thinking !== undefined && activity.thinking !== '') {
+      lines.push(semantic.muted('    thinking:'))
+      appendWrappedText(lines, activity.thinking, cols)
+    }
+    if (activity.tools.length > 0) {
+      lines.push(semantic.muted('    tools:'))
+      for (const tool of activity.tools) {
+        const target = classifyToolActivity(tool.name, tool.argumentsJson).target
+        const icon = tool.finished === false
+          ? semantic.warning('◌')
+          : tool.ok ? semantic.success('✓') : semantic.error('✗')
+        const label = `${tool.name}${target === undefined ? '' : ` · ${inlineProcessText(target)}`}`
+        lines.push(`    ${icon} ${truncateToWidth(label, Math.max(1, cols - 10), '')}`)
+      }
+    }
+    if (activity.closingText !== undefined) {
+      lines.push(semantic.muted('    closing:'))
+      appendWrappedText(lines, activity.closingText, cols)
+    }
+  }
+
+  render(width: number): readonly string[] {
+    const w = countVisible(width)
+    const rows = countVisible(this.options.getRows())
+    const height = this.zoomed ? rows : Math.max(1, rows - 1)
+    const cache = this.cache
+    if (
+      !this.dirty &&
+      cache &&
+      cache.width === w &&
+      cache.height === height &&
+      cache.focused === this.focused &&
+      cache.zoomed === this.zoomed
+    ) {
+      return cache.lines
+    }
+    this.dirty = false
+    this.bodyLines = this.buildBodyLines(w, height)
+    const lines = this.box.render(w)
+    this.cache = { width: w, height, zoomed: this.zoomed, focused: this.focused, lines }
+    return lines
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (!this.active) return undefined
+    if (event.type === 'wheel') {
+      const raw = event.wheelDelta ?? 0
+      if (raw === 0) return undefined
+      const delta = raw < 0 ? -3 : 3
+      if (this.activeTab === 'quotes') {
+        this.rightScroll = Math.max(0, this.rightScroll + delta)
+      } else {
+        this.processScroll = Math.max(0, Math.min(this.processMaxScroll, this.processScroll + delta))
+        this.processRevealFocus = false
+      }
+      this.markDirty()
+      return { handled: true, render: true }
+    }
+    if (event.type === 'click' && event.button === 'left' && this.activeTab === 'quotes') {
+      const row = this.rightScroll + (event.y - this.lastBodyTop)
+      const cardIdx = this.layoutCardRanges.findIndex((range) => row >= range.startRow && row <= range.endRow)
+      if (cardIdx >= 0) {
+        this.quoteZone = 'list'
+        this.activeCardIdx = cardIdx
+        this.markDirty()
+        return { handled: true, render: true }
+      }
+    }
+    return undefined
   }
 
   handleInput(data: string): void {
     if (!this.active || data === '' || isKeyRelease(data)) return
-
-    if (data.startsWith('\x1b[<')) {
-      const re = new RegExp(SGR_MOUSE_RE.source, 'g')
-      let m: RegExpExecArray | null
-      while ((m = re.exec(data)) !== null) {
-        this.handleSgrMouse(Number(m[1]), Number(m[2]), Number(m[3]), m[4] === 'm')
-      }
-      return
-    }
-
-    if (data === '\x03' || matchesKey(data, 'ctrl+c')) {
-      if (this.editingCard) {
-        this.cancelEdit()
-        return
-      }
-      if (this.activeTab === 'process' && this.options.isRunning?.()) {
-        this.options.onCancelTurn?.()
-        return
-      }
-      this.finish('back')
-      return
-    }
 
     if (this.editingCard) {
       this.handleEditingKey(data)
@@ -912,7 +977,7 @@ export class SidebarController {
         this.activeCardIdx = 0
         this.quoteZone = 'tabs'
         this.showToast(`已清空全部 ${count} 条引用卡`)
-        this.render()
+        this.repaint()
         return
       }
       if (decoded === 'u' || decoded === 'U') {
@@ -921,31 +986,27 @@ export class SidebarController {
         this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, Math.max(0, this.store.size - 1)))
         if (this.store.size === 0) this.quoteZone = 'tabs'
         this.showToast(`已清理 ${removed} 条未勾选卡片`)
-        this.render()
+        this.repaint()
         return
       }
       this.cancelClearConfirm()
       this.showToast('已取消清理')
-      this.render()
+      this.repaint()
       return
     }
 
     if (isSidebarCloseKey(data) || data === '\x1b' || matchesKey(data, 'escape')) {
-      this.finish('back')
-      return
-    }
-
-    if (matchesKey(data, 'ctrl+t') || data === '\x14') {
-      if (this.activeTab === 'process') {
-        this.finish('back')
-      } else {
-        this.switchTab('process')
-      }
+      this.options.onRequestClose()
       return
     }
 
     const printable = decodePrintableKey(data)
     const key = printable ?? data
+
+    if (key === 'f' || key === 'F') {
+      this.options.onToggleZoom()
+      return
+    }
 
     if (key === '[' || key === '1') {
       this.switchTab('quotes')
@@ -979,7 +1040,7 @@ export class SidebarController {
       } else {
         this.quoteZone = 'tabs'
       }
-      this.render()
+      this.repaint()
       return
     }
 
@@ -992,11 +1053,10 @@ export class SidebarController {
         if (this.store.size > 0) {
           this.quoteZone = 'list'
           this.activeCardIdx = 0
-          this.syncLeftToActiveCard()
         } else {
           this.quoteZone = 'actions'
         }
-        this.render()
+        this.repaint()
         return
       }
       return
@@ -1005,18 +1065,17 @@ export class SidebarController {
     if (this.quoteZone === 'actions') {
       if (isLeft || isRight) {
         this.activeAction = this.activeAction === 'select' ? 'all' : 'select'
-        this.render()
+        this.repaint()
         return
       }
       if (isUp) {
         if (this.store.size > 0) {
           this.quoteZone = 'list'
           this.activeCardIdx = this.store.size - 1
-          this.syncLeftToActiveCard()
         } else {
           this.quoteZone = 'tabs'
         }
-        this.render()
+        this.repaint()
         return
       }
       if (isEnter) {
@@ -1030,28 +1089,26 @@ export class SidebarController {
     if (isUp) {
       if (this.activeCardIdx > 0) {
         this.activeCardIdx -= 1
-        this.syncLeftToActiveCard()
       } else {
         this.quoteZone = 'tabs'
       }
-      this.render()
+      this.repaint()
       return
     }
     if (isDown) {
       if (this.activeCardIdx < this.store.size - 1) {
         this.activeCardIdx += 1
-        this.syncLeftToActiveCard()
       } else {
         this.quoteZone = 'actions'
       }
-      this.render()
+      this.repaint()
       return
     }
     if (key === ' ') {
       const q = this.store.items[this.activeCardIdx]
       if (q) {
         this.store.toggle(q.id)
-        this.render()
+        this.repaint()
       }
       return
     }
@@ -1060,7 +1117,14 @@ export class SidebarController {
       if (q) {
         this.editOriginalComment = q.comment
         this.editingCard = true
-        this.render()
+        this.repaint()
+      }
+      return
+    }
+    if (key === 'g') {
+      const q = this.store.items[this.activeCardIdx]
+      if (q && this.options.onRequestJumpToQuote) {
+        this.options.onRequestJumpToQuote(q)
       }
       return
     }
@@ -1071,7 +1135,7 @@ export class SidebarController {
         this.store.setSelected(item.id, nextSelected)
       }
       this.showToast(nextSelected ? '已全选所有引用' : '已取消全选')
-      this.render()
+      this.repaint()
       return
     }
     if (key === 'v') {
@@ -1079,7 +1143,7 @@ export class SidebarController {
       if (q) {
         if (this.expandedQuoteIds.has(q.id)) this.expandedQuoteIds.delete(q.id)
         else this.expandedQuoteIds.add(q.id)
-        this.render()
+        this.repaint()
       }
       return
     }
@@ -1091,7 +1155,7 @@ export class SidebarController {
         this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, Math.max(0, this.store.size - 1)))
         if (this.store.size === 0) this.quoteZone = 'tabs'
         this.showToast(`已删除 #${q.id}（按 u 撤销）`)
-        this.render()
+        this.repaint()
       }
       return
     }
@@ -1104,7 +1168,7 @@ export class SidebarController {
       this.activeCardIdx = this.store.size - 1
       this.quoteZone = 'list'
       this.showToast(`已恢复引用 #${restored.id}`)
-      this.render()
+      this.repaint()
       return
     }
     if (key === 'x') {
@@ -1115,12 +1179,24 @@ export class SidebarController {
         this.clearConfirmTimer = null
         if (!this.active) return
         this.cancelClearConfirm()
-        this.render()
+        this.repaint()
       }, 3500)
       this.clearConfirmTimer.unref()
-      this.render()
+      this.repaint()
       return
     }
+  }
+
+  private triggerActionSend(): void {
+    const mode = this.activeAction
+    const items = mode === 'all' ? this.store.takeAll() : this.store.takeSelected()
+    if (items.length === 0) {
+      this.showToast(mode === 'all' ? '没有引用卡可发送' : '请先勾选至少一条引用')
+      this.repaint()
+      return
+    }
+    this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, Math.max(0, this.store.size - 1)))
+    this.options.onRequestSend(items)
   }
 
   private handleProcessKey(data: string, key: string): void {
@@ -1136,6 +1212,22 @@ export class SidebarController {
     }
     if (isRight) return
 
+    if (data === '\x1b[5~' || matchesKey(data, 'pageUp')) {
+      this.processScroll = Math.max(0, this.processScroll - Math.max(1, this.lastProcessBodyH - 1))
+      this.processRevealFocus = false
+      this.repaint()
+      return
+    }
+    if (data === '\x1b[6~' || matchesKey(data, 'pageDown')) {
+      this.processScroll = Math.max(
+        0,
+        Math.min(this.processMaxScroll, this.processScroll + Math.max(1, this.lastProcessBodyH - 1)),
+      )
+      this.processRevealFocus = false
+      this.repaint()
+      return
+    }
+
     if (this.processNodes.length === 0) return
     const curIdx = this.processNodes.findIndex((n) => n.id === this.processFocusId)
     const idx = curIdx >= 0 ? curIdx : this.processNodes.length - 1
@@ -1144,14 +1236,14 @@ export class SidebarController {
       const next = Math.max(0, idx - 1)
       this.processFocusId = this.processNodes[next]?.id
       this.processRevealFocus = true
-      this.render()
+      this.repaint()
       return
     }
     if (isDown) {
       const next = Math.min(this.processNodes.length - 1, idx + 1)
       this.processFocusId = this.processNodes[next]?.id
       this.processRevealFocus = true
-      this.render()
+      this.repaint()
       return
     }
     if (isEnter) {
@@ -1160,20 +1252,20 @@ export class SidebarController {
         if (this.processExpanded.has(id)) this.processExpanded.delete(id)
         else this.processExpanded.add(id)
         this.processRevealFocus = true
-        this.render()
+        this.repaint()
       }
       return
     }
     if (key === 'e') {
       for (const n of this.processNodes) this.processExpanded.add(n.id)
       this.processRevealFocus = true
-      this.render()
+      this.repaint()
       return
     }
     if (key === 'c') {
       this.processExpanded.clear()
       this.processRevealFocus = true
-      this.render()
+      this.repaint()
       return
     }
   }
@@ -1184,14 +1276,14 @@ export class SidebarController {
       this.store.updateComment(item.id, this.editOriginalComment)
     }
     this.editingCard = false
-    this.render()
+    this.repaint()
   }
 
   private handleEditingKey(data: string): void {
     const item = this.store.items[this.activeCardIdx]
     if (!item) {
       this.editingCard = false
-      this.render()
+      this.repaint()
       return
     }
     if (data === '\x1b' || matchesKey(data, 'escape')) {
@@ -1200,53 +1292,182 @@ export class SidebarController {
     }
     if (data === '\r' || data === '\n' || matchesKey(data, 'enter')) {
       this.editingCard = false
-      this.render()
+      this.repaint()
       return
     }
     if (data === '\x7f' || data === '\b' || matchesKey(data, 'backspace')) {
       this.store.updateComment(item.id, [...item.comment].slice(0, -1).join(''))
-      this.render()
+      this.repaint()
       return
     }
     const decoded = decodePrintableKey(data)
     const input = decoded ?? (!data.startsWith('\x1b') && !/[\x00-\x1f\x7f]/.test(data) ? data : '')
     if (input) {
       this.store.updateComment(item.id, item.comment + input)
-      this.render()
+      this.repaint()
+    }
+  }
+}
+
+export class DrawerController {
+  readonly panel: SidebarPanel
+  private readonly tui: TUI
+  private readonly options: DrawerOptions
+  private handle: OverlayHandle | null = null
+  private shownCols = 0
+  private zoomed = false
+
+  constructor(tui: TUI, store: QuoteStore, options: DrawerOptions) {
+    this.tui = tui
+    this.options = options
+    this.panel = new SidebarPanel(store, {
+      getTurns: options.getTurns,
+      isRunning: options.isRunning,
+      getRows: options.getRows,
+      requestRender: options.requestRender,
+      ...(options.appearance === undefined ? {} : { appearance: options.appearance }),
+      onRequestClose: () => this.close('back'),
+      onRequestSend: (items) => this.closeWithSend(items),
+      onToggleZoom: () => this.toggleZoom(),
+      onRequestJumpToQuote: (item) => this.closeWithJump(item),
+    })
+  }
+
+  get active(): boolean {
+    return this.handle !== null
+  }
+
+  get activeTab(): SidebarTab {
+    return this.panel.activeTab
+  }
+
+  get isZoomed(): boolean {
+    return this.zoomed
+  }
+
+  isFocused(): boolean {
+    return this.handle?.isFocused() ?? false
+  }
+
+  getBounds(): OverlayBounds | undefined {
+    return this.handle?.getBounds()
+  }
+
+  markDirty(): void {
+    this.panel.markDirty()
+  }
+
+  setAppearance(appearance: AppAppearance): void {
+    this.panel.setAppearance(appearance)
+  }
+
+  open(tab?: SidebarTab): void {
+    if (this.handle) {
+      if (tab) this.panel.switchTab(tab)
+      if (!this.handle.isFocused()) this.handle.focus()
+      return
+    }
+    this.zoomed = false
+    this.panel.setZoomed(false)
+    this.panel.open(tab)
+    this.showOverlay(true)
+  }
+
+  focus(): void {
+    if (this.handle && !this.handle.isFocused()) this.handle.focus()
+  }
+
+  toggleZoom(): void {
+    if (!this.handle) return
+    const focused = this.handle.isFocused()
+    this.zoomed = !this.zoomed
+    this.panel.setZoomed(this.zoomed)
+    this.hideOverlay()
+    this.showOverlay(focused)
+    this.options.requestRender()
+  }
+
+  private overlayOptions(): OverlayOptions {
+    if (this.zoomed) {
+      return {
+        anchor: 'top-left',
+        width: '100%',
+        margin: 0,
+        nonCapturing: true,
+      }
+    }
+    const cols = countVisible(this.options.getCols())
+    this.shownCols = cols
+    return {
+      anchor: 'right-center',
+      width: drawerWidthFor(cols),
+      margin: { bottom: 1 },
+      nonCapturing: true,
     }
   }
 
-  private handleSgrMouse(btn: number, col1: number, row1: number, release: boolean): void {
-    if (!this.active || !this.layout || release) return
-    const L = this.layout
-    const x = col1 - 1
-    const y = row1 - 1
+  private showOverlay(focus: boolean): void {
+    this.handle = this.tui.showOverlay(this.panel, this.overlayOptions())
+    if (focus) this.handle.focus()
+  }
 
-    const inLeft = L.mode === 'split' && x >= 0 && x < L.leftW && y >= L.bodyTop
-    const inSide = x >= L.sideLeftCol && x < L.sideLeftCol + L.sideW && y >= L.bodyTop
+  private hideOverlay(): boolean {
+    const handle = this.handle
+    if (!handle) return false
+    const focused = handle.isFocused()
+    this.handle = null
+    handle.hide()
+    return focused
+  }
 
-    if (btn === 64 || btn === 65) {
-      const delta = btn === 64 ? -3 : 3
-      if (inLeft) {
-        this.leftScroll = Math.max(0, this.leftScroll + delta)
-      } else if (this.activeTab === 'quotes') {
-        this.rightScroll = Math.max(0, this.rightScroll + delta)
-      } else {
-        this.processScroll = Math.max(0, Math.min(this.processMaxScroll, this.processScroll + delta))
-      }
-      this.render()
-      return
-    }
+  reflow(): void {
+    if (!this.handle || this.zoomed) return
+    const cols = countVisible(this.options.getCols())
+    if (cols === this.shownCols) return
+    const focused = this.handle.isFocused()
+    this.hideOverlay()
+    this.showOverlay(focused)
+    this.options.requestRender()
+  }
 
-    if (btn === 0 && inSide && this.activeTab === 'quotes') {
-      const rRow = this.rightScroll + (y - L.bodyTop)
-      const hit = L.rightLines[rRow]
-      if (hit && hit.cardIdx >= 0) {
-        this.quoteZone = 'list'
-        this.activeCardIdx = hit.cardIdx
-        this.syncLeftToActiveCard()
-        this.render()
-      }
-    }
+  close(reason: DrawerCloseReason = 'back'): void {
+    if (!this.handle) return
+    const tab = this.panel.activeTab
+    this.hideOverlay()
+    this.panel.closeState()
+    this.zoomed = false
+    this.panel.setZoomed(false)
+    this.options.onClosed(tab, reason)
+  }
+
+  private closeWithSend(items: QuoteItem[]): void {
+    if (!this.handle) return
+    const tab = this.panel.activeTab
+    this.hideOverlay()
+    this.panel.closeState()
+    this.zoomed = false
+    this.panel.setZoomed(false)
+    this.options.onClosed(tab, 'send')
+    this.options.onSendQuotes(items)
+  }
+
+  private closeWithJump(item: QuoteItem): void {
+    if (!this.handle) return
+    const tab = this.panel.activeTab
+    this.hideOverlay()
+    this.panel.closeState()
+    this.zoomed = false
+    this.panel.setZoomed(false)
+    this.options.onClosed(tab, 'jump')
+    this.options.onJumpToQuote?.(item)
+  }
+
+  dispose(): void {
+    this.panel.closeState()
+    this.zoomed = false
+    this.panel.setZoomed(false)
+    const handle = this.handle
+    this.handle = null
+    handle?.hide()
   }
 }

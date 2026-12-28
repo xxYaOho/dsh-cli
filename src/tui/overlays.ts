@@ -975,7 +975,7 @@ export class InlineCardSlot extends Container {
 
   constructor(
     private readonly tui: TUI,
-    private readonly focusRestoreTarget: Component,
+    private readonly focusRestoreTarget: () => Component,
   ) {
     super()
   }
@@ -1002,7 +1002,7 @@ export class InlineCardSlot extends Container {
     this.clear()
     this.activeCard = null
     if (had) {
-      this.tui.setFocus(this.focusRestoreTarget)
+      this.tui.setFocus(this.focusRestoreTarget())
       this.tui.requestRender()
     }
   }

@@ -40,4 +40,4 @@ context: 2
 
 - **现象**：pi-tui `TuiMainScreen` 的 `Rendered line ... exceeds terminal width` 硬检查只存在于差分渲染循环；`fullRender` 循环不做行宽检查，直接把超宽行写进真实终端造成物理折行与布局错位。`tui.renderNow(true)` 会调用 `resetRenderState()` 清空 `previousLines`，使每次渲染都进入 `fullRender`，因此用 `renderNow(true)` 写的窄屏测试在未修代码上也能全绿通过。差分断言抛错时还会向 `os.tmpdir()` 写 `pi-tui-crash.log` 并执行 `this.stop()`。
 - **解法**：组件级测试直接断言 `component.render(width)` 所有返回行 `visibleWidth <= width`；真实 `TuiMainScreen` 集成测试使用非 force 渲染（`renderNow(false)`），首帧建立 `previousLines` 后通过输入事件改变选中项等局部状态触发差分渲染，连续渲染两次以上并覆盖 1、2、10、19 列及 `0`/`NaN` 退化尺寸。组件内部可用最小内部宽度避免负数 `.repeat()`，返回前统一按实际传入宽度 `truncateToWidth` 截断。
-- **回归锚点**：`tests/tui/overlay-bounds.test.ts`（含 `SettingScreenView` 非 force 连续差分渲染、`SidebarController` 发射行数/行宽/光标行列钳制）。
+- **回归锚点**：`tests/tui/overlay-bounds.test.ts`（含 `SettingScreenView` 非 force 连续差分渲染、`SidebarPanel`/`DrawerController` 的宽度三区间、抽屉与 zoom overlay 边界/reflow/单帧约束）。

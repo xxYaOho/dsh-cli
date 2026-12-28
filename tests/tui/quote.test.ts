@@ -4,8 +4,9 @@ import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import { MockEngine, type MockTurnDriver } from '../../dist/protocol/mock-engine.js'
 import type { HistoryTurn, StatusSnapshot } from '../../dist/protocol/types.js'
 import { DshTuiApp } from '../../dist/tui/app.js'
-import { QuoteStore, assembleQuotesMarkdown, type QuoteHistoryMessage, type QuoteItem } from '../../dist/tui/quote-store.js'
-import { SidebarController } from '../../dist/tui/sidebar.js'
+import { QuoteStore, assembleQuotesMarkdown, type QuoteItem } from '../../dist/tui/quote-store.js'
+import { DrawerController, SidebarPanel } from '../../dist/tui/sidebar.js'
+import { DshAltScreenTui } from '../../dist/tui/alt-screen-tui.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
@@ -22,11 +23,6 @@ async function waitFor(cond: () => boolean, timeoutMs = 4000, label = 'condition
 function countOccurrences(haystack: string, needle: string): number {
   return haystack.split(needle).length - 1
 }
-
-const SAMPLE_HISTORY: QuoteHistoryMessage[] = [
-  { role: 'user', text: '请解释引用评论功能' },
-  { role: 'assistant', text: '第一行助手回复\n第二行补充说明\n第三行结论' },
-]
 
 const defaultDriver: MockTurnDriver = async (ctx) => {
   ctx.emit({
@@ -227,137 +223,143 @@ test('DshTuiApp: status bar shows view quote hint when populated and hides when 
   }
 })
 
-test('SidebarController: tabs, responsive overlay on narrow viewports, focus-gated action bar, edit cancel and undo', () => {
+test('SidebarPanel: tabs, quote focus zones, edit cancel, delete/undo and send gating', () => {
   const store = new QuoteStore()
   store.add('第一段引用原文', { comment: '旧评论' })
   store.add('第二段引用原文', { comment: '第二条', selected: false })
 
-  const mt = new MemoryTerminal(110, 30, false)
   const sent: QuoteItem[][] = []
   let backs = 0
-  const sidebar = new SidebarController(mt, store, {
-    history: SAMPLE_HISTORY,
-    onBack: () => {
+  let renders = 0
+  const panel = new SidebarPanel(store, {
+    getTurns: () => [],
+    isRunning: () => false,
+    getRows: () => 30,
+    requestRender: () => {
+      renders++
+    },
+    onRequestClose: () => {
       backs++
     },
-    onSendQuotes: (items) => {
+    onRequestSend: (items) => {
       sent.push(items)
     },
+    onToggleZoom: () => {},
   })
 
-  sidebar.open('quotes')
-  try {
-    assert.equal(sidebar.layoutMode, 'split')
-    assert.equal(sidebar.activeTab, 'quotes')
-    assert.equal(sidebar.quoteZone, 'list')
-    const plain = sidebar.getScreenLines().map((l) => stripTerminalSequences(l))
-    assert.ok(plain[0]?.includes('Quotes (2)') && plain[0]?.includes('Process'), plain[0])
-    for (const line of sidebar.getScreenLines()) {
-      assert.ok(visibleWidth(line) <= 110)
-    }
-
-    // 单键 s 绝不误发
-    sidebar.handleInput('s')
-    assert.equal(sent.length, 0, 'single key s must not send quotes')
-    assert.equal(sidebar.active, true)
-
-    // 编辑评论按 Esc 取消并还原
-    sidebar.handleInput('\r')
-    assert.equal(sidebar.editingCard, true)
-    sidebar.handleInput('新增未保存')
-    sidebar.handleInput('\x1b')
-    assert.equal(sidebar.editingCard, false)
-    assert.equal(store.items[0]?.comment, '旧评论')
-
-    // 删除 + u 单步撤销
-    sidebar.handleInput('d')
-    assert.equal(store.size, 1)
-    sidebar.handleInput('u')
-    assert.equal(store.size, 2)
-
-    // 切 Tab 到 Process 再切回 Quotes
-    sidebar.handleInput(']')
-    assert.equal(sidebar.activeTab, 'process')
-    sidebar.handleInput('[')
-    assert.equal(sidebar.activeTab, 'quotes')
-
-    // 缩小到小视图（cols=72 < 100）：自动切为全屏覆盖模式且带返回提示
-    mt.resize(72, 24)
-    assert.equal(sidebar.layoutMode, 'overlay')
-    const narrowHeader = stripTerminalSequences(sidebar.getScreenLines()[0] ?? '')
-    assert.ok(narrowHeader.includes('返回') && narrowHeader.includes('Quotes'), narrowHeader)
-    for (const line of sidebar.getScreenLines()) {
-      assert.ok(visibleWidth(line) <= 72)
-    }
-
-    // 极窄宽度保护（cols=48 < 60）
-    mt.resize(48, 18)
-    assert.equal(sidebar.layoutMode, 'overlay')
-    for (const line of sidebar.getScreenLines()) {
-      assert.ok(visibleWidth(line) <= 48)
-    }
-
-    // 方向键移到底部动作栏，选中 [send select] 后按 Enter 才确认发送
-    mt.resize(110, 30)
-    sidebar.handleInput('\x1b[B') // list idx 0 -> 1
-    sidebar.handleInput('\x1b[B') // list -> actions
-    assert.equal(sidebar.quoteZone, 'actions')
-    assert.equal(sidebar.activeAction, 'select')
-    sidebar.handleInput('\r')
-    assert.equal(sidebar.active, false)
-    assert.equal(sent.length, 1)
-    assert.equal(sent[0]?.length, 1)
-    assert.equal(store.size, 1, 'unselected quote kept')
-  } finally {
-    sidebar.dispose()
+  panel.open('quotes')
+  const plain = () => panel.render(48).map((l) => stripTerminalSequences(l))
+  assert.equal(panel.activeTab, 'quotes')
+  assert.equal(panel.quoteZone, 'list')
+  assert.ok(plain()[0]?.includes('Quotes (2)') && plain()[0]?.includes('Process'), plain()[0])
+  assert.ok(plain().some((l) => l.includes('第一段引用原文')))
+  assert.ok(plain().some((l) => l.includes('第二段引用原文')))
+  for (const line of panel.render(48)) {
+    assert.ok(visibleWidth(line) <= 48)
   }
+
+  // 单键 s 绝不误发
+  panel.handleInput('s')
+  assert.equal(sent.length, 0, 'single key s must not send quotes')
+  assert.equal(panel.active, true)
+
+  // 编辑评论按 Esc 取消并还原
+  panel.handleInput('\r')
+  assert.equal(panel.editingCard, true)
+  panel.handleInput('新增未保存')
+  panel.handleInput('\x1b')
+  assert.equal(panel.editingCard, false)
+  assert.equal(store.items[0]?.comment, '旧评论')
+  assert.ok(renders > 0)
+
+  // 删除 + u 单步撤销
+  panel.handleInput('d')
+  assert.equal(store.size, 1)
+  panel.handleInput('u')
+  assert.equal(store.size, 2)
+
+  // 切 Tab 到 Process 再切回 Quotes
+  panel.handleInput(']')
+  assert.equal(panel.activeTab, 'process')
+  panel.handleInput('[')
+  assert.equal(panel.activeTab, 'quotes')
+
+  // 方向键移到底部动作栏，选中 [send select] 后按 Enter 才确认发送
+  panel.handleInput('\x1b[B')
+  panel.handleInput('\x1b[B')
+  assert.equal(panel.quoteZone, 'actions')
+  assert.equal(panel.activeAction, 'select')
+  panel.handleInput('\r')
+  assert.equal(sent.length, 1)
+  assert.equal(sent[0]?.length, 1)
+  assert.equal(store.size, 1, 'unselected quote kept')
   assert.equal(backs, 0)
+  panel.handleInput('\x1b')
+  assert.equal(backs, 1)
 })
 
-test('SidebarController: manageAltScreen false shares AltScreen with full-row DEC 2026 overwrite and clean mouse/cursor teardown', () => {
-  const rows = 26
-  for (const teardown of ['esc', 'dispose'] as const) {
-    const store = new QuoteStore()
-    store.add('共享引用原文')
-    const mt = new MemoryTerminal(110, rows, false)
-    const sidebar = new SidebarController(mt, store, {
-      history: SAMPLE_HISTORY,
-      manageAltScreen: false,
-    })
-    sidebar.open('quotes')
-    assert.equal(mt.started, true)
-    assert.equal(sidebar.active, true)
-    sidebar.handleInput(']')
-    sidebar.handleInput('[')
-    mt.resize(110, rows)
-    const openOutput = mt.writes.join('')
-    assert.ok(openOutput.startsWith('\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h'), 'hides cursor and enables mouse without 1049h')
-    assert.equal(openOutput.includes('\x1b[?1049h'), false)
-    assert.equal(openOutput.includes('\x1b[?1049l'), false)
+test('DrawerController: overlay open/close shares AltScreen with paired frames and restores focus', () => {
+  const store = new QuoteStore()
+  store.add('共享引用原文')
+  const mt = new MemoryTerminal(110, 26, false)
+  const tui = new DshAltScreenTui(mt)
+  const editor = {
+    invalidate() {},
+    render(width: number) {
+      return [`editor-${width}`]
+    },
+    handleInput() {},
+  }
+  tui.addChild(editor)
+  tui.setFocus(editor)
+  tui.startWithoutClear()
+  tui.renderNow()
+  mt.consumeWrites()
+
+  const closed: Array<[string, string]> = []
+  const drawer = new DrawerController(tui, store, {
+    getTurns: () => [],
+    isRunning: () => false,
+    getRows: () => mt.rows,
+    getCols: () => mt.columns,
+    requestRender: () => tui.requestRender(),
+    onSendQuotes: () => {},
+    onClosed: (tab, reason) => {
+      closed.push([tab, reason])
+    },
+  })
+  try {
+    drawer.open('quotes')
+    tui.renderNow()
+    assert.equal(drawer.active, true)
+    assert.equal(drawer.isFocused(), true)
+    assert.equal(tui.getFocusedComponent(), drawer.panel)
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 66, width: 44, height: 25 })
+    const openOutput = mt.consumeWrites()
+    assert.equal(openOutput.includes('\x1b[?1049h'), false, 'overlay never re-enters AltScreen')
+    assert.equal(openOutput.includes('\x1b[?1049l'), false, 'overlay never leaves AltScreen')
     assert.equal(openOutput.includes('\x1b[2J'), false)
-    const frames = [...openOutput.matchAll(/\x1b\[\?2026h([\s\S]*?)\x1b\[\?2026l/g)].map((m) => m[1] ?? '')
-    assert.ok(frames.length >= 4, `expected multiple synced frames, got ${frames.length}`)
     assert.equal(countOccurrences(openOutput, '\x1b[?2026h'), countOccurrences(openOutput, '\x1b[?2026l'))
-    for (const frame of frames) {
-      for (let row = 1; row <= rows; row += 1) {
-        assert.ok(frame.includes(`\x1b[${row};1H\x1b[2K`), `frame missing overwrite for row ${row}`)
-      }
-    }
+    assert.ok(stripTerminalSequences(openOutput).includes('Quotes (1)'))
 
-    if (teardown === 'esc') sidebar.handleInput('\x1b')
-    else sidebar.dispose()
-    assert.equal(sidebar.active, false)
-    assert.equal(mt.stopped, true)
-    assert.ok(mt.writes.at(-1)?.includes('\x1b[?1006l\x1b[?1002l\x1b[?1000l\x1b[?25h'), 'disables mouse and shows cursor without 1049l')
-    const allOutput = mt.writes.join('')
-    assert.equal(allOutput.includes('\x1b[?1049h'), false)
-    assert.equal(allOutput.includes('\x1b[?1049l'), false)
-    assert.equal(allOutput.includes('\x1b[2J'), false)
-    assert.equal(countOccurrences(allOutput, '\x1b[?2026h'), countOccurrences(allOutput, '\x1b[?2026l'))
+    // Shift+Left handled by the focused panel closes the drawer and returns focus.
+    mt.emitInput('\x1b[1;2D')
+    tui.renderNow()
+    assert.equal(drawer.active, false)
+    assert.deepEqual(closed, [['quotes', 'back']])
+    assert.equal(tui.getFocusedComponent(), editor)
+    const closeOutput = mt.consumeWrites()
+    assert.equal(closeOutput.includes('\x1b[?1049h'), false)
+    assert.equal(closeOutput.includes('\x1b[?1049l'), false)
+    assert.equal(closeOutput.includes('\x1b[2J'), false)
+    assert.equal(countOccurrences(closeOutput, '\x1b[?2026h'), countOccurrences(closeOutput, '\x1b[?2026l'))
 
-    const writeCount = mt.writes.length
-    sidebar.dispose()
-    assert.equal(mt.writes.length, writeCount)
+    const writesBefore = mt.writes.length
+    drawer.close()
+    drawer.dispose()
+    assert.equal(mt.writes.length, writesBefore, 'closing/disposing an inactive drawer writes nothing')
+  } finally {
+    tui.stop()
   }
 })
 
@@ -535,8 +537,9 @@ test('DshTuiApp: slash command does not consume quotes; /new /clear /mode /resum
     h.mt.consumeWrites()
     h.mt.emitInput('\x1b[1;2C')
     assert.equal(h.app.isSidebarOpen, true)
+    h.app.tui.renderNow()
     const reviewPlain = stripTerminalSequences(h.mt.writes.join(''))
-    assert.ok(reviewPlain.includes('历史回答第 1 条'), 'resumed history available to sidebar')
+    assert.ok(reviewPlain.includes('Quotes (0)') && reviewPlain.includes('Process'), 'drawer opens over the live main view')
     h.mt.emitInput('\x1b')
     assert.equal(h.app.isSidebarOpen, false)
   } finally {
@@ -562,6 +565,65 @@ test('DshTuiApp: dispose during active sidebar emits 1049l and restores mouse an
     assert.ok(exitAnsi.includes('\x1b[?25h'), 'cursor restored')
     assert.equal(h.app.isSidebarOpen, false)
     assert.equal(h.mt.stopped, true)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: drawer enables terminal color scheme notifications and repaints to the reported scheme', async () => {
+  const h = await createAppHarness({ cols: 100, rows: 24 })
+  try {
+    assert.ok(h.startupAnsi.includes('\x1b[?2031h'), 'enables CSI ?997 color scheme reports')
+    h.app.quoteStore.add('Q1')
+    h.mt.emitInput('\x1b[?997;2n')
+    h.mt.emitInput('\x1b[1;2C')
+    h.app.tui.renderNow()
+    const out = h.mt.peekWrites()
+    assert.ok(out.includes('\x1b[48;2;233;237;242m'), 'light report selects the light drawer surface token')
+    assert.ok(!out.includes('\x1b[48;2;35;39;46m'), 'dark token is not painted after a light report')
+    h.mt.emitInput('\x1b[?997;1n')
+    h.app.tui.renderNow()
+    const darkOut = h.mt.peekWrites()
+    assert.ok(darkOut.includes('\x1b[48;2;35;39;46m'), 'dark report switches the drawer surface token')
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('DshTuiApp: quote card g jumps to the source line in the main transcript; missing source flashes a notice', async () => {
+  const longTail = Array.from({ length: 30 }, (_, i) => `后续行 ${i} filler text`).join('\n')
+  const driver: MockTurnDriver = async (ctx) => {
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: `P2_SOURCE_MARKER 引用来源定位测试\n${longTail}` })
+  }
+  const h = await createAppHarness({ cols: 80, rows: 20, driver })
+  try {
+    await h.app.submitPrompt('生成很长的可引用回复')
+    await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 3000, 'turn done')
+    h.app.tui.renderNow()
+    const bottom = h.app.scrollView.scrollTop
+    assert.ok(bottom > 0, 'transcript tail scrolled into view')
+    h.app.quoteStore.add('P2_SOURCE_MARKER 引用来源定位测试')
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer open')
+    h.mt.emitInput('g')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed after jump')
+    h.app.tui.renderNow()
+    assert.ok(h.app.scrollView.scrollTop < bottom, 'main transcript jumped to the source line')
+    assert.equal(h.app.scrollView.isFollowingEnd, false)
+    const screen = h.app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(screen.includes('P2_SOURCE_MARKER'), 'source line visible after jump')
+    assert.ok(screen.includes('已跳转到引用来源'), 'flash confirms jump')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
+
+    h.app.quoteStore.add('完全不存在的引用来源XYZ')
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer reopened')
+    h.mt.emitInput('\x1b[B')
+    h.mt.emitInput('g')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed after missing jump')
+    h.app.tui.renderNow()
+    const screen2 = h.app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(screen2.includes('来源已不在当前对话'), screen2)
   } finally {
     await h.app.dispose()
   }
