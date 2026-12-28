@@ -246,7 +246,7 @@ test('LiveActivityBar maxRows setting, activeCount and clear semantics', () => {
   assert.equal(box.render(80).length, 0)
 })
 
-test('StatusBar single-line, two-row wrap, cache hit, compact priority and home-relative paths', () => {
+test('StatusBar stays two rows, hides unavailable usage, degrades by priority and respects the right inset', () => {
   const home = '/Users/tester'
   const base: StatusSnapshot = {
     ...status,
@@ -258,37 +258,72 @@ test('StatusBar single-line, two-row wrap, cache hit, compact priority and home-
     branch: 'main',
     cwd: '/Users/tester/projects/dsh-cli',
     cacheHitPercent: 86.4,
+    contextPercent: 42,
   }
   const bar = new StatusBar(base, { homeDir: home })
-  assert.equal(bar.render(120).length, 1, 'wide content fits on a single line')
-  const one = stripTerminalSequences(bar.render(120)[0] ?? '')
-  assert.ok(one.startsWith('  deepseek-chat · high · main ~/projects/dsh-cli'), one)
-  assert.ok(one.includes('auto · cache hit 86%'), one)
-  assert.ok(!one.includes('context'), 'context display removed from bottom bar')
-  assert.ok(one.endsWith('  '), 'wide line keeps right safety margin')
+  const wide = bar.render(120)
+  assert.equal(wide.length, 2, 'wide status bar stays two fixed rows')
+  for (const line of wide) assert.equal(visibleWidth(line), 120, 'status rows fill the terminal width')
+  const row1 = stripTerminalSequences(wide[0] ?? '')
+  const row2 = stripTerminalSequences(wide[1] ?? '')
+  assert.ok(row1.startsWith('  deepseek-chat · high'), row1)
+  assert.ok(row1.trimEnd().endsWith('auto'), row1)
+  assert.ok(row2.startsWith('  main ~/projects/dsh-cli'), row2)
+  assert.ok(row2.includes('ctx 42% · cache 86%'), row2)
+  assert.ok(row2.trimEnd().endsWith('cache 86%'), row2)
+  assert.ok(!row1.includes('ctx') && !row1.includes('cache'), 'usage stays on row two only')
+  assert.ok(!row1.includes('~/projects'), 'branch/path stays on row two only')
 
-  // Cache hit unavailable / unreported is explicit and never ambiguous.
-  bar.setStatus({ ...base, cacheHitPercent: undefined })
-  assert.ok(stripTerminalSequences(bar.render(120)[0] ?? '').includes('cache hit --'))
+  // Unavailable context/cache items disappear as a whole instead of showing `--` placeholders.
+  bar.setStatus({ ...base, cacheHitPercent: undefined, contextPercent: undefined })
+  const unavailable = bar.render(120).map((line) => stripTerminalSequences(line))
+  assert.equal(unavailable.length, 2)
+  assert.ok(!unavailable.join('\n').includes('cache'), unavailable.join('\n'))
+  assert.ok(!unavailable.join('\n').includes('ctx'), unavailable.join('\n'))
+  assert.ok(!unavailable.join('\n').includes('--'), unavailable.join('\n'))
   assert.equal(formatCacheHitLabel(undefined), 'cache hit --')
   assert.equal(formatCacheHitLabel({ ...base, cacheHitPercent: 86 }), 'cache hit 86%')
   assert.equal(formatCacheHitLabel({ ...base, cacheHitPercent: 99.99 }), 'cache hit 99.9%')
+  // Context falls back to tokens / window when contextPercent is absent.
+  bar.setStatus({ ...base, contextPercent: undefined, contextTokens: 420, contextWindow: 1000, cacheHitPercent: undefined })
+  const tokensRow = stripTerminalSequences(bar.render(120)[1] ?? '')
+  assert.ok(tokensRow.includes('ctx 42%'), tokensRow)
+  assert.ok(!tokensRow.includes('cache'), tokensRow)
   bar.setStatus(base)
 
-  // Narrow width moves branch + path to row two as a whole instead of truncating first.
-  const narrow = bar.render(52)
-  assert.equal(narrow.length, 2)
-  const rowOne = stripTerminalSequences(narrow[0] ?? '')
-  const rowTwo = stripTerminalSequences(narrow[1] ?? '')
-  assert.ok(rowOne.includes('deepseek-chat') && rowOne.includes('auto'), rowOne)
-  assert.equal(rowTwo, '  main ~/projects/dsh-cli', 'branch and path stay together on row two')
-  assert.ok(!rowOne.includes('~/projects'), rowOne)
+  // Narrow width drops effort first, then plan/mode badges, then truncates the model.
+  bar.setStatus({ ...base, planMode: true, mode: 'ptc' })
+  const at41 = stripTerminalSequences(bar.render(41)[0] ?? '')
+  assert.ok(at41.includes('high') && at41.includes('auto · plan · ptc'), at41)
+  const at40 = stripTerminalSequences(bar.render(40)[0] ?? '')
+  assert.ok(at40.includes('deepseek-chat') && !at40.includes('high'), at40)
+  assert.ok(at40.includes('auto · plan · ptc'), at40)
+  const at33 = stripTerminalSequences(bar.render(33)[0] ?? '')
+  assert.ok(at33.includes('deepseek-chat') && at33.includes('auto'), at33)
+  assert.ok(!at33.includes('plan') && !at33.includes('ptc'), at33)
+  assert.ok(!at33.includes('high'), at33)
+  const at18 = stripTerminalSequences(bar.render(18)[0] ?? '')
+  assert.ok(at18.includes('deepseek-chat') && !at18.includes('auto'), at18)
+  const at10 = stripTerminalSequences(bar.render(10)[0] ?? '')
+  assert.ok(at10.includes('…'), `extreme narrow truncates the model: ${at10}`)
+  bar.setStatus(base)
+
+  // Row two drops cache first, then context, then truncates the branch/path while keeping the location.
+  const row2At40 = stripTerminalSequences(bar.render(40)[1] ?? '')
+  assert.ok(row2At40.includes('ctx 42%') && !row2At40.includes('cache'), row2At40)
+  assert.ok(row2At40.startsWith('  main ~/projects/dsh-cli'), row2At40)
+  const row2At32 = stripTerminalSequences(bar.render(32)[1] ?? '')
+  assert.ok(!row2At32.includes('ctx') && !row2At32.includes('cache'), row2At32)
+  assert.ok(row2At32.includes('main ~/projects/dsh-cli'), row2At32)
+  const row2At24 = stripTerminalSequences(bar.render(24)[1] ?? '').trimEnd()
+  assert.ok(row2At24.startsWith('  main ~/'), row2At24)
+  assert.ok(row2At24.includes('…/') && row2At24.endsWith('dsh-cli'), row2At24)
 
   // Very long paths truncate from the middle preserving ~/ and the tail directory.
   bar.setStatus({ ...base, cwd: '/Users/tester/very/long/nested/deep/inside/directory/repo' })
   for (const w of [1, 2, 3, 20, 32, 40, 52, 80, 120]) {
     const lines = bar.render(w)
-    assert.ok(lines.length <= 2)
+    assert.equal(lines.length, 2)
     assertWidths(lines, w, `statusbar 2-row w=${w}`)
     const plain = lines.map(stripTerminalSequences).join('\n')
     assert.ok(!plain.includes('context'), 'no context label at any width')
@@ -301,13 +336,13 @@ test('StatusBar single-line, two-row wrap, cache hit, compact priority and home-
   assert.ok(truncatedRow.includes('…/'), truncatedRow)
   assert.ok(truncatedRow.includes('repo'), truncatedRow)
 
-  // Worktree marker is preserved ahead of the home-relative path.
+  // Worktree marker is preserved ahead of the home-relative path on row two.
   bar.setStatus({
     ...base,
     worktreePath: '/Users/tester/worktrees/dsh-cli-feature',
     cwd: '/Users/tester/worktrees/dsh-cli-feature',
   })
-  const wt = stripTerminalSequences(bar.render(120)[0] ?? '')
+  const wt = stripTerminalSequences(bar.render(120)[1] ?? '')
   assert.ok(wt.includes('wt:dsh-cli-feature ~/worktrees/dsh-cli-feature'), wt)
 
   // Permission/plan/mode badge colors remain.
@@ -319,23 +354,50 @@ test('StatusBar single-line, two-row wrap, cache hit, compact priority and home-
   assert.ok(!badgeText.includes('queued'))
   assert.equal(formatPlanLabel({ ...base, planMode: false, planPending: true }), 'plan(queued)')
 
-  // Compact one-row fallback follows model -> badges -> path priority and drops cache hit whole.
+  // Right inset shifts status content into the main column and pads the full row width.
+  let inset = 36
+  const insetBar = new StatusBar(base, { homeDir: home, getRightInset: () => inset })
+  const insetRaw = insetBar.render(120)
+  const insetPlain = insetRaw.map((line) => stripTerminalSequences(line))
+  assert.equal(insetPlain.length, 2)
+  for (const line of insetRaw) assert.equal(visibleWidth(line), 120)
+  for (const line of insetPlain) assert.equal(line.slice(84).trim(), '', `right inset stays blank: ${JSON.stringify(line)}`)
+  assert.ok(insetPlain[0]?.slice(0, 84).includes('auto'), insetPlain[0])
+  assert.ok(insetPlain[1]?.slice(0, 84).includes('cache 86%'), insetPlain[1])
+  assert.ok(insetPlain[1]?.slice(0, 84).includes('ctx 42%'), insetPlain[1])
+  inset = 0
+  const unscoped = stripTerminalSequences(insetBar.render(120)[0] ?? '')
+  assert.ok(unscoped.trimEnd().endsWith('auto'), 'inset change invalidates the cached rows')
+
+  // HintBar honours the same inset.
+  let hintInset = 30
+  const hintInsetBar = new HintBar({ getRightInset: () => hintInset })
+  hintInsetBar.setQuoteCount(2)
+  const hintRaw = hintInsetBar.render(80)[0] ?? ''
+  const hintPlain = stripTerminalSequences(hintRaw)
+  assert.equal(visibleWidth(hintRaw), 80)
+  assert.ok(hintPlain.slice(0, 50).includes('view quote (2) ⇧→'), hintPlain)
+  assert.equal(hintPlain.slice(50).trim(), '', 'hint stays inside the main column')
+  hintInset = 0
+  assert.ok(stripTerminalSequences(hintInsetBar.render(80)[0] ?? '').includes('view quote (2) ⇧→'))
+
+  // Compact one-row fallback follows model -> badges -> path priority and drops cache usage whole.
   const compact = new StatusBar({ ...base, cwd: '/Users/tester/very/long/nested/repo' }, { homeDir: home })
   compact.setMaxRows(1)
   const compactWide = stripTerminalSequences(compact.render(120)[0] ?? '')
   assert.ok(compactWide.includes('deepseek-chat'), compactWide)
   assert.ok(compactWide.includes('auto'), compactWide)
   assert.ok(compactWide.includes('~/very/long/nested/repo'), compactWide)
-  assert.ok(compactWide.includes('cache hit 86%'), compactWide)
+  assert.ok(compactWide.includes('cache 86%'), compactWide)
   assert.equal(compact.render(44).length, 1)
   const compactNarrow = stripTerminalSequences(compact.render(44)[0] ?? '')
   assert.ok(compactNarrow.includes('deepseek-chat'), compactNarrow)
   assert.ok(compactNarrow.includes('auto'), compactNarrow)
-  assert.ok(!compactNarrow.includes('cache hit'), 'narrow compact drops cache hit as a whole item')
-  assert.ok(!/cache hit \d*…/.test(compactNarrow))
+  assert.ok(!compactNarrow.includes('cache'), 'narrow compact drops cache usage as a whole item')
+  assert.ok(!/cache \d*…/.test(compactNarrow))
   const tiny = stripTerminalSequences(compact.render(18)[0] ?? '')
   assert.ok(tiny.includes('deepseek-chat'), tiny)
-  assert.ok(tiny.length <= 18)
+  assert.ok(visibleWidth(tiny) <= 18)
   compact.setMaxRows(2)
   compact.setCompact(true)
   assert.equal(compact.render(80).length, 1, 'explicit compact stays one row')

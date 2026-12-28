@@ -61,7 +61,7 @@ import {
   type ProcessTurnEndReason,
 } from './process-store.js'
 import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage, type QuoteItem } from './quote-store.js'
-import { DrawerController, isSidebarCloseKey, isSidebarOpenKey, type SidebarTab } from './sidebar.js'
+import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey, type SidebarTab } from './sidebar.js'
 import {
   computeMutableBandBudget,
   createTurnSummaryView,
@@ -282,8 +282,10 @@ export class DshTuiApp {
       this.scheduleRender()
     }, 40)
     this.toolBox = new LiveActivityBar()
-    this.hintBar = new HintBar()
+    const getRightInset = (): number => this.currentDrawerInset()
+    this.hintBar = new HintBar({ getRightInset })
     this.statusBar = new StatusBar(this.currentStatus, {
+      getRightInset,
       ...(options.homeDir === undefined ? {} : { homeDir: options.homeDir }),
     })
     this.lastBudget = computeMutableBandBudget(terminal.rows, {})
@@ -407,6 +409,11 @@ export class DshTuiApp {
 
   getBudget(): MutableBandBudget {
     return this.lastBudget
+  }
+
+  private currentDrawerInset(): number {
+    if (!this.drawerActive || this.drawer.isZoomed) return 0
+    return drawerWidthFor(this.tui.terminal.columns)
   }
 
   hasActiveCard(): boolean {

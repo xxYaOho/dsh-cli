@@ -149,19 +149,26 @@ test('DshEditor quote box renders within narrow widths (T9)', () => {
 })
 
 test('drawerWidthFor covers the three width ranges and never exceeds the terminal', () => {
-  assert.equal(drawerWidthFor(24), 24, '<40 columns degrades to full width')
-  assert.equal(drawerWidthFor(39), 39, '<40 columns degrades to full width')
-  assert.equal(drawerWidthFor(40), 36, '40+ columns uses the 36 floor')
-  assert.equal(drawerWidthFor(60), 36)
-  assert.equal(drawerWidthFor(99), 39)
-  assert.equal(drawerWidthFor(100), 40)
-  assert.equal(drawerWidthFor(130), 52)
-  assert.equal(drawerWidthFor(160), 64)
-  assert.equal(drawerWidthFor(400), 64)
-  for (const cols of [1, 2, 10, 39, 40, 41, 60, 80, 100, 160, 240]) {
+  assert.equal(drawerWidthFor(24), 24, '<72 columns degrades to full width')
+  assert.equal(drawerWidthFor(71), 71, '<72 columns degrades to full width')
+  assert.equal(drawerWidthFor(72), 30, '72+ columns uses the 30 floor')
+  assert.equal(drawerWidthFor(80), 30)
+  assert.equal(drawerWidthFor(99), 30)
+  assert.equal(drawerWidthFor(100), 30)
+  assert.equal(drawerWidthFor(120), 36, '30% ratio')
+  assert.equal(drawerWidthFor(140), 42)
+  assert.equal(drawerWidthFor(160), 48)
+  assert.equal(drawerWidthFor(200), 60)
+  assert.equal(drawerWidthFor(240), 60, '240+ columns uses the 60 cap')
+  assert.equal(drawerWidthFor(400), 60)
+  for (const cols of [1, 2, 10, 71, 72, 73, 99, 100, 120, 160, 200, 240, 400]) {
     const w = drawerWidthFor(cols)
     assert.ok(w >= 1 && w <= Math.max(1, cols), `drawer width ${w} out of range for cols=${cols}`)
-    assert.ok(w <= cols - 1 || cols < 40, `drawer leaves room for the main view at cols=${cols}`)
+    assert.ok(w <= cols - 1 || cols < 72, `drawer leaves room for the main view at cols=${cols}`)
+    if (cols >= 72 && cols <= 200) {
+      const expected = Math.max(30, Math.min(60, Math.floor(cols * 0.3)))
+      assert.equal(w, expected, `width at cols=${cols}`)
+    }
   }
   assert.equal(drawerWidthFor(0), 1)
   assert.equal(drawerWidthFor(Number.NaN), 1)
@@ -189,14 +196,14 @@ test('SidebarPanel renders exact drawer height and fits tiny terminal bounds (T9
     })
     panel.open('quotes')
     const screen = panel.render(w)
-    const expectedHeight = Math.max(1, expRows - 1)
+    const expectedHeight = Math.max(1, expRows)
     assert.equal(screen.length, expectedHeight, `drawer height @${w}x${h}`)
     assert.ok(screen.length <= expRows, `drawer lines ${screen.length} > rows ${expRows}`)
     assertLinesFit(screen, expCols, `drawer screen @${w}x${h} (bound ${expCols}x${expRows})`)
   }
 })
 
-test('DrawerController mounts a right-anchored full-height overlay leaving the status row intact and reflows on resize', () => {
+test('DrawerController mounts a right-anchored full-height overlay covering the right column to the last row and reflows on resize', () => {
   const mt = new MemoryTerminal(120, 30, false)
   const tui = new TuiAltScreen(mt, false, undefined, { mouse: true, wheelScrollLines: 'auto' })
   tui.addChild({
@@ -220,23 +227,25 @@ test('DrawerController mounts a right-anchored full-height overlay leaving the s
   try {
     drawer.open('process')
     tui.renderNow()
-    assert.deepEqual(drawer.getBounds(), { row: 0, col: 72, width: 48, height: 29 })
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 84, width: 36, height: 30 })
     const screen = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(screen.length, 30)
-    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Process'), 'row 0 keeps main text left and drawer right')
-    assert.ok(screen[29]?.startsWith('MAIN-29'), 'bottom status row is left untouched by margin.bottom=1')
-    for (const line of screen.slice(0, 29)) {
-      assert.ok(!line?.slice(0, 72).includes('Process'), 'drawer never bleeds into the main region')
+    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Quotes'), 'row 0 keeps main text left and drawer right')
+    assert.ok(screen[29]?.startsWith('MAIN-29'), 'main text stays visible left of the drawer on the last row')
+    assert.ok(screen[29]?.slice(84).includes('Esc 关闭'), 'drawer footer occupies the last row of the right column')
+    for (const line of screen) {
+      assert.ok(!line?.slice(0, 84).includes('Quotes'), 'drawer never bleeds into the main region')
     }
 
     mt.resize(100, 24)
     drawer.reflow()
     tui.renderNow()
-    assert.deepEqual(drawer.getBounds(), { row: 0, col: 60, width: 40, height: 23 })
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 70, width: 30, height: 24 })
     const resized = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(resized.length, 24)
-    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Process'))
-    assert.ok(resized[23]?.startsWith('MAIN-23'))
+    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Quotes'), '30-column compact header visible')
+    assert.ok(resized[23]?.startsWith('MAIN-23'), 'last row keeps main column left of the drawer')
+    assert.ok(resized[23]?.slice(70).includes('Esc 关闭'), '30-column drawer hint fits the last row')
 
     // full-window zoom: covers every row and follows terminal size without re-show
     mt.consumeWrites()
@@ -258,16 +267,17 @@ test('DrawerController mounts a right-anchored full-height overlay leaving the s
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 120, height: 30 }, 'zoomed width 100% follows resize')
     drawer.toggleZoom()
     tui.renderNow()
-    assert.deepEqual(drawer.getBounds(), { row: 0, col: 72, width: 48, height: 29 })
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 84, width: 36, height: 30 })
     mt.resize(100, 24)
     drawer.reflow()
     tui.renderNow()
     mt.resize(39, 12)
     drawer.reflow()
     tui.renderNow()
-    assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 39, height: 11 })
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 39, height: 12 })
     const narrow = tui.getScreenLines().map((line) => stripTerminalSequences(line))
-    assert.ok(narrow[11]?.startsWith('MAIN-11'), 'narrow full-width drawer still leaves the last row')
+    assert.ok(!narrow[11]?.startsWith('MAIN-11'), 'narrow full-width drawer covers every row')
+    assert.ok(narrow[11]?.includes('Esc 关闭'), 'narrow full-width drawer keeps its own hint on the last row')
   } finally {
     drawer.dispose()
     tui.stop()
