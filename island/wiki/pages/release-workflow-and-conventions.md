@@ -50,7 +50,7 @@ context: 2
 - **Trunk-Based 与稳定版/开发版分离**：
   - 仓库维护单一 `main` 主干分支，持续保持可构建与门禁全绿，但 `main` 上的未打标提交不自动面向外部用户放量。
   - 正式稳定版以带注释标签 `v<major>.<minor>.<patch>`（不含 prerelease 后缀）界定。
-  - `install.sh` 与 `dsc update` 默认通过 `git ls-remote --tags --refs` 解析并安装最新正式 `vX.Y.Z` tag（无正式 tag 时回退 `main`）；显式传入 `--ref main` 可切换至最新开发版。
+  - `install.sh` 与 `dsc update` 默认通过 `git ls-remote --tags --refs` 解析并安装最新正式 `vX.Y.Z` tag（无正式 tag 时回退 `main`）；显式传入 `--nightly`（`dsc update --nightly` 或 `install.sh --nightly`）可切换至最新开发版；`--ref` 用于其它指定 tag/分支，且与 `--nightly` 互斥。
 - **分发形态与平台边界**：
   - 短期内保持 `"private": true`，不发布 npm 包，统一走 `install.sh` 一键安装与 Git 手动构建。
   - 仅声明支持 macOS 与 Linux；Windows 暂不支持（依赖 POSIX 进程组与 bash 安装脚本）。

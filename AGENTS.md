@@ -25,7 +25,7 @@
 - 使用 Trunk-Based 模式，只在 `main` 上开发。
 - 使用正式 tag `vX.Y.Z` 发版。
 - `install.sh` 和 `dsc update` 默认拉取最新的正式 tag。
-- 如需使用开发版，显式指定 `--ref main`。
+- 如需使用开发版，显式指定 `--nightly`（`dsc update --nightly` 或 `install.sh --nightly`）。
 
 ### 版本升级
 

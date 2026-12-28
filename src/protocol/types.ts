@@ -856,6 +856,7 @@ export interface UpdateCommandOptions {
   yes?: boolean
   upgradeDsh?: boolean
   skipDsh?: boolean
+  nightly?: boolean
   ref?: string
   dir?: string
   binDir?: string

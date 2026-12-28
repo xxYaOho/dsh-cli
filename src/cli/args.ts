@@ -198,7 +198,8 @@ const UPDATE_OPTIONS: readonly LocalizedHelpRow[] = [
   { label: '-y, --yes', en: 'Non-interactive mode; auto-confirm installing missing dsh', zh: '非交互模式，自动确认安装缺失的 dsh' },
   { label: '--upgrade-dsh', en: 'Switch an incompatible dsh to the recommended version', zh: 'dsh 不兼容时切换到推荐版本' },
   { label: '--skip-dsh', en: 'Skip dsh presence and version checks', zh: '跳过 dsh 检查与版本校验' },
-  { label: '--ref <branch|tag>', en: 'Git tag or branch to update to (default: latest release tag; main for dev)', zh: '更新的 Git 标签或分支（默认：最新正式 tag；main 为开发版）' },
+  { label: '--nightly', en: 'Update to the latest main branch development build (cannot be combined with --ref)', zh: '更新到 main 分支最新开发版（不能与 --ref 同时使用）' },
+  { label: '--ref <branch|tag>', en: 'Git tag or branch to update to (default: latest release tag)', zh: '更新的 Git 标签或分支（默认：最新正式 tag）' },
   { label: '--dir <path>', en: 'Override install directory', zh: '指定安装目录' },
   { label: '--bin-dir <dir>', en: 'Override dsc symlink directory', zh: '指定 dsc 软链目录' },
   { label: '--repo <url>', en: 'Override Git repository URL', zh: '覆盖 Git 仓库地址' },
@@ -237,6 +238,7 @@ export function formatHelpText(locale: UiLocale = detectTerminalLocale()): strin
     '  dsc -c',
     '  dsc setting provider',
     '  dsc language chinese',
+    '  dsc update --nightly',
     '',
     pickText(locale, 'Common Commands:', '常用命令:'),
     ...localizedRows(COMMON_COMMANDS, locale),
@@ -265,7 +267,7 @@ export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()):
     pickText(locale, 'Examples:', '示例:'),
     '  dsc update',
     '  dsc update --yes --upgrade-dsh',
-    '  dsc update --ref main --force',
+    '  dsc update --nightly --force',
     '',
     pickText(locale, 'Options:', '选项:'),
     ...localizedRows(UPDATE_OPTIONS, locale),
@@ -602,6 +604,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (firstArg === 'update') {
     const updateOpts: UpdateCommandOptions = {}
     let updateHelp = false
+    let updateRefGiven = false
     for (let i = 1; i < argv.length; i += 1) {
       const arg = argv[i]!
       if (arg === '-h' || arg === '--help') {
@@ -614,8 +617,11 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         updateOpts.skipDsh = true
       } else if (arg === '--force') {
         updateOpts.force = true
+      } else if (arg === '--nightly') {
+        updateOpts.nightly = true
       } else if (arg === '--ref') {
         updateOpts.ref = takeValue(i, arg)
+        updateRefGiven = true
         i += 1
       } else if (arg === '--dir') {
         updateOpts.dir = takeValue(i, arg)
@@ -635,6 +641,12 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
       }
+    }
+    if (updateOpts.nightly && updateRefGiven) {
+      throw new CliArgError(
+        'CONFLICTING_ARGS',
+        'Cannot combine --nightly with --ref; use --nightly for main or --ref <branch|tag> for another ref',
+      )
     }
     const resolvedCwd = path.resolve(baseCwd, '.')
     const dshHome = resolveDshHome(env, home)

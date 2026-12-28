@@ -66,7 +66,11 @@ curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | b
 | `--yes`                                                      | Non-interactive install of missing `dsh`                       |
 | `--upgrade-dsh`                                              | Switch incompatible `dsh` to the recommended version           |
 | `--skip-dsh`                                                 | Skip `dsh` presence and version checks                         |
-| `--dir <path>`<br>`--bin-dir <dir>`<br>`--ref <tag\|branch>` | Defaults to the latest release tag; pass `main` for dev        |
+| `--dir <path>`<br>`--bin-dir <dir>` | Install directory and `dsc` symlink directory |
+| `--ref <tag\|branch>` | Install a specific tag or branch |
+| `--nightly` | Install the latest `main` development build; cannot be combined with `--ref` |
+
+> After installation, run `dsc update --nightly` for the latest development build.
 
 > **Directories & side effects**:
 > - Before switching global `dsh`, the installer backs up `~/.dsh/storages/workspace.json` (and `schedule.json` if present) under `.compat-backup/`. If you share `~/.dsh` with an older Desktop build, pass `--dsh-home <path>` to isolate data.

@@ -30,8 +30,14 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `dsc setting mcp` | — | 查看生效的 MCP 服务、来源层与工具数，支持回车重启 |
 | `dsc setting path` | `paths` | 纯本地体检全部配置/MCP/DSH 路径与命中状态（无需启动后台 `dsh`） |
 | `dsc language [mode]` | — | 无参数查看当前语言与来源；传 `auto`、`chinese` 或 `english` 将选择写入 `$DSH_HOME/config/dsh-cli/settings.json` 的 `language` 字段，重启后保持 |
-| `dsc update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--upgrade-dsh`、`--skip-dsh`、`--yes`） |
+| `dsc update` | — | 通过线上最新 `install.sh` 以 `git merge --ff-only` 更新托管安装并重编（支持 `--nightly`、`--upgrade-dsh`、`--skip-dsh`、`--yes`） |
 | `dsc completion` | — | 生成 `zsh` / `bash` / `fish` 的 Shell Tab 菜单补全脚本（省略参数时按 `$SHELL` 自动推断） |
+
+### 开发版更新（`--nightly`）
+
+- `dsc update` 默认安装最新正式 tag；`dsc update --nightly` 安装 `main` 分支最新开发版，等价于向 `install.sh` 传递 `main` 分支引用，并沿用相同的校验、安装与提示流程。
+- `install.sh` 同样支持 `--nightly` 安装 `main` 分支开发版。
+- `--ref <branch|tag>` 保留用于其它指定 ref；`--nightly` 与 `--ref` 同时给出会直接报错。
 
 ---
 
