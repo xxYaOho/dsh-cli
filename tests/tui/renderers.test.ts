@@ -537,7 +537,7 @@ test('ApprovalCard & QuestionCard: keys/numbers, pagination, custom input, maxRo
   tui.start()
 
   try {
-    const slot = new InlineCardSlot(tui, editor)
+    const slot = new InlineCardSlot(tui, () => editor)
     tui.addChild(slot)
 
     let approvalOutcome: string | null = null

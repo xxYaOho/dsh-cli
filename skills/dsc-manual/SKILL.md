@@ -115,4 +115,4 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
 | 凭据认证失败 / 401 | 确认 `apiKeyEnv` 名称拼写一致；运行 `dsc setting provider` 检查凭据是否已配置；若依赖 shell 环境变量，确认未忘记 `--env-credentials`。 |
 | MCP 服务未出现或连接失败 | 会话内执行 `/mcp` 查看状态与来源层；确认 JSON 格式合法且包含 `transport`（`stdio` 或 `streamable-http`）；执行 `/mcp restart <name>` 重试。 |
 | 技能未出现在 `/` 补全中 | 确认技能位于项目 `.dsh/skills` / `.agents/skills` 或全局 `~/.dsh/skills` / `~/.agents/skills`，且 `SKILL.md` 包含合法 YAML frontmatter（`name`、`description`）。 |
-| 界面闪烁、配色异常或快捷键异常 | 建议使用支持 Truecolor 与 DEC Mode 2026 的现代终端（如 Ghostty）；`Ctrl+T` 展开过程详单，`Ctrl+L` 进入底部 Quote Mode，`Ctrl+Enter` 运行中插话，`Shift+→` 打开 `Quotes`/`Process` 侧边栏，`Shift+Tab` 切换常用权限。 |
+| 界面闪烁、配色异常或快捷键异常 | 建议使用支持 Truecolor 与 DEC Mode 2026 的现代终端（如 Ghostty）；`Shift+→` 打开 `Quotes`/`Process` 抽屉（`f` 切 full-window 过程详单，`Esc` 关闭），`Ctrl+L` 进入底部 Quote Mode，`Ctrl+Enter` 运行中插话，`Shift+Tab` 切换常用权限。 |

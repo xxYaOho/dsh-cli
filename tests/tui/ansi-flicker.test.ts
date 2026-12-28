@@ -169,22 +169,15 @@ function hintBarPlain(app: DshTuiApp): string {
   return app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
 
-interface InspectorAccess {
-  getScreenLines(): readonly string[]
+function drawerScreenPlain(app: DshTuiApp): string {
+  return app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
 }
 
-function getInspector(app: DshTuiApp): InspectorAccess | null {
-  return (app as unknown as { inspector: InspectorAccess | null }).inspector
-}
-
-function inspectorScreenPlain(app: DshTuiApp): string {
-  return (getInspector(app)?.getScreenLines() ?? []).map((line) => stripTerminalSequences(line)).join('\n')
-}
-
-function collectInspectorScreens(app: DshTuiApp, mt: MemoryTerminal, key: string, pages = 12): string {
+function collectDrawerScreens(app: DshTuiApp, mt: MemoryTerminal, key: string, pages = 12): string {
   const screens: string[] = []
   for (let i = 0; i <= pages; i++) {
-    screens.push(inspectorScreenPlain(app))
+    app.tui.renderNow()
+    screens.push(drawerScreenPlain(app))
     mt.emitInput(key)
   }
   return screens.join('\n')
@@ -937,12 +930,12 @@ test('process hint lives on the collapsed summary row and transient hints use th
     await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
     await h.flush()
     const collapsed = transcriptPlain(h.app)
-    assert.ok(collapsed.includes('ctrl+t 过程'), 'completed summary row carries the ctrl+t hint')
+    assert.ok(collapsed.includes('⇧→ 过程'), 'completed summary row carries the drawer hint')
     assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
     assert.ok(statusBarPlain(h.app).includes('cache hit --'), 'bottom bar keeps cache hit')
 
     await h.app.submitPrompt('/clear')
-    await waitFor(() => !transcriptPlain(h.app).includes('ctrl+t 过程'), 2000, 'summary clears after /clear')
+    await waitFor(() => !transcriptPlain(h.app).includes('⇧→ 过程'), 2000, 'summary clears after /clear')
     await h.flush()
     assertScreenWidths(h.app, 100, 'after /clear')
     assertNoClear(h, 'process hint lifecycle')
@@ -951,7 +944,7 @@ test('process hint lives on the collapsed summary row and transient hints use th
   }
 })
 
-test('Process pipeline: one-line phase summary, high-signal edits/failures, detailed Ctrl+T and zero-clear main screen', async () => {
+test('Process pipeline: one-line phase summary, high-signal edits/failures, detailed full-window drawer and zero-clear main screen', async () => {
   const driver: MockTurnDriver = async (ctx) => {
     const turnId = ctx.turnId
     ctx.emit({ kind: 'text.delta', turnId, channel: 'thinking', text: 'SECRET_THINKING_LINE\n## 深入排查' })
@@ -1032,12 +1025,12 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
     assert.match(
       beforeInspector,
-      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ctrl\+t 过程/,
+      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ 过程/,
       beforeInspector,
     )
     assert.ok(!beforeInspector.includes('• Edited src/a.ts +1 -1'), 'live edit rows collapse into the summary')
     assert.ok(!beforeInspector.includes('const a = 2'), 'main summary keeps diff body out of the collapsed turn')
-    assert.ok(!beforeInspector.includes('permission denied reading secret'), 'failure details stay in Ctrl+T after folding')
+    assert.ok(!beforeInspector.includes('permission denied reading secret'), 'failure details stay in the full-window drawer after folding')
     assert.ok(!beforeInspector.includes('Applied edit without diff'), 'successful no-diff edits fold into the phase count')
     assert.ok(!beforeInspector.includes('ok output'), 'successful command stdout stays out of the collapsed turn')
     assert.ok(!beforeInspector.includes('RAW_SKILL_BODY'), 'raw skill content stays out of the main screen')
@@ -1048,20 +1041,23 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(mainLines[summaryLine + 1]?.trim() === '', 'collapsed process ends before the assistant breathing gap')
     assert.ok(mainLines[summaryLine + 2]?.includes('最终答复 ASSISTANT_FINAL'))
 
-    h.mt.emitInput('\x14')
-    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'process inspector open')
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer open')
+    h.mt.emitInput('f')
+    await sleep(10)
+    assert.equal(h.app.isDrawerZoomed, true, 'f switches to full-window mode')
     h.mt.emitInput('e')
-    const inspector = collectInspectorScreens(h.app, h.mt, '\x1b[5~', 12)
+    const inspector = collectDrawerScreens(h.app, h.mt, '\x1b[5~', 12)
     assert.ok(inspector.includes('SECRET_THINKING_LINE'), inspector)
     assert.ok(inspector.includes('SECOND_SECRET_THINKING'), inspector)
     assert.ok(inspector.includes('permission denied reading secret'), inspector)
     assert.ok(inspector.includes('skill · yes-wiki'), 'skill target is readable in the detailed timeline')
-    assert.ok(inspector.includes('const a = 2'), 'expanded process inspector shows the full diff body')
+    assert.ok(inspector.includes('const a = 2'), 'expanded full-window view shows the full diff body')
 
     h.mt.emitInput('\x1b')
-    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'process inspector closed')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed')
     await h.flush()
-    assertNoClear(h, 'full process pipeline and Ctrl+T round trip')
+    assertNoClear(h, 'full process pipeline and full-window drawer round trip')
   } finally {
     await h.close()
   }
@@ -1141,7 +1137,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
     h.mt.emitInput('x')
     await h.flush()
     const main = transcriptPlain(h.app, 140)
-    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ctrl+t 过程'), main)
+    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ 过程'), main)
     assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded summary')
     assert.ok(!main.includes('• Edited src/a.ts +1 -1'), 'completed history rows stay folded')
     assert.ok(!main.includes('RESUME_SECRET_THINKING'))
@@ -1155,7 +1151,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
   }
 })
 
-test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown without duplication or clearing', async () => {
+test('Reference-definition regression: 80x12 about overlay defers late Markdown without duplication or clearing', async () => {
   const continuation = deferredSignal()
   const finish = deferredSignal()
   const driver: MockTurnDriver = async (ctx) => {
@@ -1182,8 +1178,8 @@ test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown 
     await h.app.submitPrompt('80x12 引用定义回归')
     await waitFor(() => transcriptPlain(h.app, 100).includes('PREFIX_REFERENCE'), 2000, 'frozen prefix visible')
     h.app.editor.setText('保留草稿 M4')
-    h.mt.emitInput('\x14')
-    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open before background delta')
+    h.app.openAboutScreen()
+    await waitFor(() => h.app.isAboutOpen, 1000, 'about open before background delta')
 
     continuation.resolve()
     await waitFor(
@@ -1191,11 +1187,6 @@ test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown 
       2000,
       'background continuation reaches session history',
     )
-    h.mt.emitInput(' ')
-    const inspector = collectInspectorScreens(h.app, h.mt, '\x1b[6~', 6)
-    assert.ok(inspector.includes('PREFIX_REFERENCE'), inspector)
-    assert.ok(inspector.includes('[id]: https://example.com'), inspector)
-    assert.ok(inspector.includes('续文半句Z'), inspector)
     const assistant = sessionHistoryMessages(h.app).findLast((message) => message.role === 'assistant')
     assert.equal(
       assistant?.text,
@@ -1203,8 +1194,8 @@ test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown 
       'session history keeps the unsplit continuous assistant turn text',
     )
 
-    h.mt.emitInput('\x1b')
-    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after reference delta')
+    h.mt.emitInput('q')
+    await waitFor(() => !h.app.isAboutOpen, 1000, 'about closed after reference delta')
     finish.resolve()
     await waitFor(() => !h.app.isRunning, 2000, 'reference regression turn finished')
     await h.flush()
@@ -1213,7 +1204,7 @@ test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown 
     assert.equal(countOccurrences(main, 'PREFIX_REFERENCE'), 1, 'frozen prefix appears exactly once')
     assert.equal(countOccurrences(main, '续文半句Z'), 1, 'deferred continuation appears exactly once')
     assert.ok(main.includes('[id]: https://example.com'), 'late reference definition is replayed on main screen')
-    assertNoClear(h, '80x12 reference definition during Ctrl+T')
+    assertNoClear(h, '80x12 reference definition during about overlay')
   } finally {
     continuation.resolve()
     finish.resolve()
@@ -1221,7 +1212,7 @@ test('Reference-definition regression: 80x12 Ctrl+T freeze defers late Markdown 
   }
 })
 
-test('Process inspector isolation: no main render bytes, mouse/focus/draft restore, Ctrl+L exclusion and live resize', async () => {
+test('Full-window drawer (f): frame sequence, live main turn, focus/draft restore, Ctrl+L exclusion and live resize', async () => {
   const background = deferredSignal()
   const finish = deferredSignal()
   const driver: MockTurnDriver = async (ctx) => {
@@ -1234,26 +1225,18 @@ test('Process inspector isolation: no main render bytes, mouse/focus/draft resto
 
   const h = await createHarness({ cols: 80, rows: 12, driver })
   try {
-    await h.app.submitPrompt('副屏隔离回归')
-    await waitFor(() => h.app.isRunning && h.app.toolBox.activeCount > 0, 2000, 'isolated turn active')
+    await h.app.submitPrompt('全屏抽屉回归')
+    await waitFor(() => h.app.isRunning && h.app.toolBox.activeCount > 0, 2000, 'turn active')
     h.app.editor.setText('无损草稿 M4')
     h.app.tui.setFocus(h.app.editor)
-    h.mt.emitInput('\x14')
-    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open for isolation')
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer open')
+    h.mt.emitInput('f')
+    await sleep(10)
+    assert.equal(h.app.isDrawerZoomed, true, 'f enters full-window mode')
+    h.app.tui.renderNow()
+    assert.ok(drawerScreenPlain(h.app).includes('Process Inspector'), 'zoomed process header visible')
     await h.flush()
-
-    let mainRequestRenders = 0
-    let mainRenderNows = 0
-    const originalRequestRender = h.app.tui.requestRender.bind(h.app.tui)
-    const originalRenderNow = h.app.tui.renderNow.bind(h.app.tui)
-    h.app.tui.requestRender = (force?: boolean) => {
-      mainRequestRenders += 1
-      originalRequestRender(force)
-    }
-    h.app.tui.renderNow = (force?: boolean) => {
-      mainRenderNows += 1
-      originalRenderNow(force)
-    }
 
     background.resolve()
     await waitFor(
@@ -1261,44 +1244,43 @@ test('Process inspector isolation: no main render bytes, mouse/focus/draft resto
       2000,
       'background event updates memory state',
     )
-    const backgroundWrites = await h.flush()
-    assert.equal(mainRequestRenders, 0, 'inspector-active scheduleRender is muted')
-    assert.equal(mainRenderNows, 0, 'inspector-active background events do not render the main TUI')
-    assert.ok(
-      !backgroundWrites.includes('ctrl+t 过程') && !backgroundWrites.includes('cache hit'),
-      'no main status-bar bytes leak into the alternate screen',
-    )
+    await h.flush()
+    h.app.tui.renderNow()
+    assert.ok(transcriptPlain(h.app, 100).includes('隔离背景续文'), 'main transcript keeps updating while the drawer is open')
+    assert.equal(countOccurrences(transcriptPlain(h.app, 100), '隔离背景续文'), 1)
 
     h.mt.emitInput('\x0c')
     await sleep(20)
-    assert.equal(h.app.isProcessInspectorOpen, true, 'Ctrl+L cannot stack quote review on inspector')
-    assert.equal(h.app.isQuoteReviewOpen, false)
+    assert.equal(h.app.isDrawerZoomed, true, 'Ctrl+L cannot stack quote mode on the drawer')
+    assert.equal(h.app.isQuoteReviewOpen, true, 'drawer remains open')
+    assert.equal(h.app.isQuoteModeActive, false)
 
     h.mt.resize(100, 14)
     await sleep(20)
-    assert.equal(h.app.isProcessInspectorOpen, true, 'inspector survives dynamic resize')
-    for (const line of getInspector(h.app)?.getScreenLines() ?? []) {
-      assert.ok(visibleWidth(line) <= 100, `resized inspector line exceeds 100 columns: ${visibleWidth(line)}`)
+    h.app.tui.renderNow()
+    assert.equal(h.app.isDrawerZoomed, true, 'zoom survives dynamic resize')
+    for (const line of h.app.tui.getScreenLines()) {
+      assert.ok(visibleWidth(line) <= 100, `resized zoom line exceeds 100 columns: ${visibleWidth(line)}`)
     }
+    assertScreenWidths(h.app, 100, 'resized full-window drawer')
 
     h.clearRuntimeAnsi()
     const beforeClose = h.ansiAll().length
     h.mt.emitInput('\x1b')
-    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after resize')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed after resize')
     finish.resolve()
-    await waitFor(() => !h.app.isRunning, 2000, 'isolated turn finished')
+    await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
     await h.flush()
     h.app.tui.renderNow()
     await h.flush()
     const closeWrites = h.ansiAll().slice(beforeClose)
-    assert.equal(countOccurrences(closeWrites, '\x1b[?1049l'), 0, 'shared AltScreen inspector close never exits AltScreen')
-    assert.equal(countOccurrences(closeWrites, '\x1b[?1049h'), 0, 'shared AltScreen inspector close never re-enters AltScreen')
-    assert.equal(countOccurrences(closeWrites, '\x1b[2J'), 0, 'shared AltScreen inspector close never clears 2J')
-    assert.equal(h.mt.stopped, false, 'main TUI terminal restarted after inspector close')
-    assert.equal(h.app.editor.getText(), '无损草稿 M4', 'editor draft survives inspector round trip')
-    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor, 'editor focus is restored after inspector')
-    assert.equal(countOccurrences(transcriptPlain(h.app, 100), '隔离背景续文'), 1)
-    assertScreenWidths(h.app, 100, 'resumed main screen after inspector resize')
+    assert.equal(countOccurrences(closeWrites, '\x1b[?1049l'), 0, 'drawer close never exits AltScreen')
+    assert.equal(countOccurrences(closeWrites, '\x1b[?1049h'), 0, 'drawer close never re-enters AltScreen')
+    assert.equal(countOccurrences(closeWrites, '\x1b[2J'), 0, 'drawer close never clears 2J')
+    assert.equal(h.mt.stopped, false, 'main TUI terminal never stops')
+    assert.equal(h.app.editor.getText(), '无损草稿 M4', 'editor draft survives drawer round trip')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor, 'editor focus is restored after drawer close')
+    assertScreenWidths(h.app, 100, 'resumed main screen after drawer resize')
   } finally {
     background.resolve()
     finish.resolve()
@@ -1344,14 +1326,17 @@ test('Session lifecycle: /resume replaces the process store and /new, /clear, /m
     assert.equal(h.app.sessionId, 'session-b')
     assert.equal(processTurnCount(h.app), 1, 'resume history replaces rather than appends')
 
-    h.mt.emitInput('\x14')
-    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector open after resume')
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer open after resume')
+    h.mt.emitInput('f')
+    await sleep(10)
     h.mt.emitInput('e')
-    const inspector = inspectorScreenPlain(h.app)
+    h.app.tui.renderNow()
+    const inspector = drawerScreenPlain(h.app)
     assert.ok(inspector.includes('B_SECRET_THINKING'), inspector)
     assert.ok(!inspector.includes('A_SECRET_THINKING'), 'session A process nodes must be gone after switching to B')
     h.mt.emitInput('\x1b')
-    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed after resume check')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed after resume check')
 
     await h.app.submitPrompt('/new')
     assert.equal(processTurnCount(h.app), 0, '/new clears the process store')
@@ -1370,7 +1355,7 @@ test('Session lifecycle: /resume replaces the process store and /new, /clear, /m
   }
 })
 
-test('Kitty key release events do not trigger accidental exit on single Ctrl+C or instant close on Ctrl+T', async () => {
+test('Kitty key release events do not trigger accidental exit, double zoom toggle, or instant drawer close', async () => {
   let exitRequests = 0
   const h = await createHarness({
     cols: 80,
@@ -1385,16 +1370,26 @@ test('Kitty key release events do not trigger accidental exit on single Ctrl+C o
     assert.equal(exitRequests, 0, 'single Ctrl+C press+release must not exit')
     assert.ok(hintBarPlain(h.app).includes('再按一次'))
 
-    // Ctrl+T press + Kitty key release must keep Process Inspector open
+    // Ctrl+T is unbound: press + release must not open anything or crash
     h.mt.emitInput('\x1b[116;5u')
     h.mt.emitInput('\x1b[116;5:3u')
-    await sleep(30)
-    assert.equal(h.app.isProcessInspectorOpen, true, 'Ctrl+T release must not instantly close inspector')
+    await sleep(20)
+    assert.equal(h.app.isSidebarOpen, false, 'Ctrl+T no longer opens a full-screen inspector')
 
-    // Esc press closes inspector cleanly
+    // Drawer open via Shift+Right, then f press + release toggles zoom exactly once
+    h.mt.emitInput('\x1b[1;2C')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer open')
+    h.mt.emitInput('f')
+    h.mt.emitInput('\x1b[102;1:3u')
+    await sleep(30)
+    h.app.tui.renderNow()
+    assert.equal(h.app.isDrawerZoomed, true, 'f release must not toggle zoom back')
+    assert.equal(h.app.isSidebarOpen, true)
+
+    // Esc closes the drawer cleanly
     h.mt.emitInput('\x1b')
     await sleep(30)
-    assert.equal(h.app.isProcessInspectorOpen, false)
+    assert.equal(h.app.isSidebarOpen, false)
   } finally {
     await h.close()
   }
@@ -1717,7 +1712,7 @@ test('AltScreen over-screen scrollBy(-10) pins bottom dock and background stream
   }
 })
 
-test('AltScreen main <-> Sidebar / ProcessInspector shared handoff has zero 1049h/1049l/2J and dispose() exits cleanly without dumping', async () => {
+test('AltScreen main <-> drawer / full-window zoom round trip has zero 1049h/1049l/2J and dispose() exits cleanly without dumping', async () => {
   const h = await createHarness({ cols: 100, rows: 24 })
   try {
     h.app.transcript.appendStaticLines(['DISPOSE_NO_DUMP_UNIQUE_MARKER'])
@@ -1726,17 +1721,13 @@ test('AltScreen main <-> Sidebar / ProcessInspector shared handoff has zero 1049
     h.clearRuntimeAnsi()
 
     h.mt.emitInput('\x1b[1;2C')
-    await waitFor(() => h.app.isSidebarOpen, 1000, 'sidebar opened')
+    await waitFor(() => h.app.isSidebarOpen, 1000, 'drawer opened')
     await sleep(25)
+    h.mt.emitInput('f')
+    await sleep(25)
+    assert.equal(h.app.isDrawerZoomed, true, 'zoom toggled')
     h.mt.emitInput('\x1b[1;2D')
-    await waitFor(() => !h.app.isSidebarOpen, 1000, 'sidebar closed')
-    await sleep(25)
-
-    h.mt.emitInput('\x14')
-    await waitFor(() => h.app.isProcessInspectorOpen, 1000, 'inspector opened')
-    await sleep(25)
-    h.mt.emitInput('\x1b')
-    await waitFor(() => !h.app.isProcessInspectorOpen, 1000, 'inspector closed')
+    await waitFor(() => !h.app.isSidebarOpen, 1000, 'drawer closed from zoom')
     await sleep(25)
     h.app.tui.renderNow()
     await h.flush()

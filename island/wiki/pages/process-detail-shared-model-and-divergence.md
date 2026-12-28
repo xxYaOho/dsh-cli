@@ -1,44 +1,46 @@
 ---
-title: 过程详单双屏共享纯模型与 UX 分化保留决策
+title: 过程详单并入抽屉双模式决策
 type: decision
 created: 2026-12-25
-updated: 2026-12-25
+updated: 2026-12-28
 sources: [raw/2026-12-25-process-detail-shared-model-decision.md]
 topic: TUI 架构
-tags: [tui, process-inspector, sidebar, process-tree, shared-model, refactor, divergence]
+tags: [tui, process-inspector, sidebar, process-tree, shared-model, drawer, zoom, overlay]
 status: current
 context: 2
 ---
 
-# 过程详单双屏共享纯模型与 UX 分化保留决策
+# 过程详单并入抽屉双模式决策
 
-溯源：[过程详单双屏共享纯模型与保留 UX 分化决策记录](../raw/2026-12-25-process-detail-shared-model-decision.md)；完整评审计划见仓库 `docs/island/plans/2026-12-25-process-tree-view-consolidation.md`（施工合入提交 `1732226`）。相关阅读：[Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md)、[pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑](pi-tui-truncate-and-process-test-pitfalls.md)。
+溯源：[过程详单双屏共享纯模型与保留 UX 分化决策记录](../raw/2026-12-25-process-detail-shared-model-decision.md)。原页记录的「两屏 7 组 UX 分化禁止统一」由 2026-12-28 Sidebar 抽屉化设计（草案 revision 7）撤销：`Ctrl+T` 与 `ProcessInspectorController` 已删除，过程详单并入 `SidebarPanel` 的 drawer / zoom 两个尺寸模式；`raw/` 原始材料保持原样。相关阅读：[Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md)、[主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md)。
 
 ## 共享边界：只有无样式纯模型进 `process-tree-model.ts`
 
-- `src/tui/process-tree-model.ts` 是两屏过程详单「节点投影与文本规范化」的唯一事实源，导出严格限于 6 个符号：类型 `ProcessTreeNode`，以及 `buildProcessTreeNodes`、`processTreeNodeTitle`、`sanitizeProcessText`、`inlineProcessText`、`computeProcessViewportScroll`。`firstLine`/`formatDuration` 模块私有，不导出其他 helper。
+- `src/tui/process-tree-model.ts` 仍是过程详单「节点投影与文本规范化」的唯一事实源，导出严格限于 6 个符号：类型 `ProcessTreeNode`，以及 `buildProcessTreeNodes`、`processTreeNodeTitle`、`sanitizeProcessText`、`inlineProcessText`、`computeProcessViewportScroll`。`firstLine`/`formatDuration` 模块私有，不导出其他 helper。
 - 模块不拼 ANSI、无实例状态、不 mutate 入参；只依赖 pi-tui 清洗函数、`activity-wave.ts` 的标题/工具活动提取与 type-only 类型。
-- 明确不放进 `process-store.ts`（数据层不混入标题文案与视口滚动数学），也不抽带布尔开关矩阵的共享渲染函数（浅封装且破坏 ANSI 字节等价）。
+- 明确不放进 `process-store.ts`（数据层不混入标题文案与视口滚动数学），也不抽带布尔开关矩阵的共享渲染函数。
 - `computeProcessViewportScroll` 只返回 `{ scroll, maxScroll }`，不替调用方清 `revealFocus`：调用方写回 `scroll`/`maxScroll` 后自行设 `revealFocus = false`，且保持在焦点校正之后、截取渲染行之前调用。
 
-## 关键时序与外层契约（改动时最易破坏的点）
+## 同一 Panel 的 drawer / zoom 两个尺寸模式
 
-- inspector `appendNode` 标题保留外层 `sanitizeProcessText(processTreeNodeTitle(node))` 再 `truncateToWidth(..., Math.max(1, cols - 8), '')`。
-- sidebar `buildProcessLines` 顺序不可调换：先 `this.processNodes = nodes` 并做 `processFocusId` 末尾兜底校正，再生成 `lines`/`ranges`；外层 `render()` 随后按校正后的 `processFocusId` 从 `built.ranges` 取范围计算 reveal。把焦点校正挪到渲染之后会让 reveal 用错范围。
-- `ProcessInspectorOptions`/`SidebarOptions` 形状与类公开方法/getter 不变，`src/tui/app.ts` 接线不变；内部重构不写 `CHANGELOG.md`（见 [发版流程、版本管理与 CHANGELOG 规范](release-workflow-and-conventions.md)）。
+- `src/tui/sidebar.ts` 提供 `SidebarPanel`（纯 Component：`render(width)` / `handleInput` / `handleMouse` / `invalidate`，外层 `Box` 铺主题底色，脏标记缓存）与持久的 `DrawerController`（`showOverlay` 管理、开合、焦点接线、zoom 切换与 resize reflow）。`DshTuiApp` 构造时创建一次，开合不重建实例。
+- 抽屉挂载：`tui.showOverlay(panel, { anchor: 'right-center', width, margin: { bottom: 1 }, nonCapturing: true })`，显式 `handle.focus()` 管理焦点。宽度公式：`cols < 40 → cols`；否则 `max(36, min(64, floor(cols × 0.4)))`。抽屉高度 `rows - 1`（底部让开状态栏）；`f` 切 full-window：`top-left` + `width: '100%'` + `margin: 0`，铺满 `rows` 行并覆盖状态栏。因 pi-tui `OverlayHandle` 无选项更新接口，zoom 切换经 hide + 重新 `showOverlay` 完成，单帧内完成且保持焦点；resize 仅在抽屉模式下按新列宽 reflow，zoom 宽度 `100%` 自动跟随。
+- 两种模式共享同一状态：`processFocusId`（失效时统一回退到末尾节点）、`processExpanded`（随抽屉跨开合保留，zoom/抽屉共用）、`processScroll`/`processRevealFocus`、`processNodes`。`Enter`/`Space`/`e`/`c` 均置 `revealFocus = true`；`PgUp`/`PgDn` 按 `max(1, bodyHeight - 1)` 步进；鼠标滚轮 ±3 行并清 `revealFocus`；`↑↓`/`jk` 移焦点并 re-reveal；Quotes 点击命中卡片行选中。
+- 渲染差异收敛为同一 Panel 的尺寸模式：
+  - drawer Process：紧凑速览（只对有节点的 turn 出带 `…` 截断的 Turn 头、节点无状态图标/字段标签、空 thinking/assistant 显示 `(empty)`、diff 截断），保留 `e`/`c` 全展/收。
+  - zoom Process：沿用原全屏详单预算（`Process Inspector` 头与提示行、遍历全部 turns 含空 `steps` 的 `(no process nodes)`、字段标签 `status:`/`argumentsJson:`/`summary:`/`error:`/`diff:`、`(未记录)`/`(empty)` 占位、完整 Diff 不截断、子代理输出与工具状态）。
+  - 键位统一：`f` 切换 zoom；`Esc`/`Shift+←` 关闭整个抽屉；`[`/`]`/`1`/`2` 切 Tab；`q` 与 `Ctrl+T` 均不再绑定；`Ctrl+C` 交回主屏语义（运行中取消本轮、空闲双击退出），不关闭抽屉。
+- 输入路由：`DshTuiApp.handleKeyPriority`（`addInputListener`）先处理 `Shift+→`/`Shift+←`/Esc/Ctrl+C 等全局键，再交给聚焦组件。`Shift+→`：抽屉关闭则打开；已打开未聚焦则聚焦（先关闭选择器浮层）；已聚焦无操作。初始 Tab：有未发送引用 → Quotes，否则 `Process`，会话内记住上次 Tab。Esc 链：Quote Mode → 选择器浮层（`activeOverlay`）→ 聚焦抽屉 → 其它浮层 → 补全/问卷编辑 → 审批/问卷卡 → 运行中取消。审批卡到达时照常抢焦点；卡关闭后 `InlineCardSlot` 动态焦点目标把焦点还给打开中的抽屉，否则还编辑器。
+- 性能硬约束：pi-tui 每帧对可见 overlay 调 `render(width)`。Panel 用脏标记缓存（键：宽度、高度、zoomed、focused；数据/滚动/焦点变化才重建），未变化时返回缓存行数组；流式期间由 app 末尾 `drawer.markDirty()` 显式失效。
 
-## 7 组 UX 分化属有意产品决策，禁止当重复代码统一（D2）
+## 视觉、主题与来源跳转（P2）
 
-Sidebar Process Tab 是侧栏速览，`Ctrl+T` `ProcessInspectorController` 是全屏详单。后续熵减、ER 或重构**不得**顺手合并以下差异：
-
-1. 分组与空态：inspector 遍历 `turns`（空 `steps` turn 也出含 `turnId`/`status`/不截断 `userText` 的头加 `'  (no process nodes)'`，全空单行提示）；sidebar 遍历 `nodes`（只出有节点的 turn、带 `…` 截断的头，全空两行提示）。
-2. 行样式与状态图标：inspector 用 `semantic.*`、marker `›`、工具三态 `✓/✗/◌`；sidebar 用局部 `theme` 裸 ANSI、focused 行 `▸ ` 加 caret 双符号、无工具状态图标、不同截断预算。
-3. 详情字段与空占位：inspector 有字段标签行，空 thinking/assistant 正文输出精确 `'    '` 行，`argumentsJson` 空显示 `(未记录)`，diff 经 `singleLineText` 不做省略号截断；sidebar 无标签行，空 thinking（muted）/assistant（裸色）输出 `'    (empty)'`，仅非空 summary/error/diff 且 diff 带省略号截断；折行下限 sidebar 8 vs inspector 1。
-4. 焦点失效恢复：inspector 按 `previousFocusIndex` 夹紧；sidebar 跳到末尾节点。
-5. toggle 联动：sidebar toggle 置 `revealFocus = true`；inspector `toggleFocused` 不改 `revealFocus`。
-6. 展开集合生命周期：sidebar `open()` 保留 `processExpanded`；inspector `open()` 清空 `expanded`。
-7. 键位与滚轮：sidebar 左键切回 `Quotes`、右键忽略，滚轮分侧栏/分栏左栏 ±3；inspector 有 `PageUp`/`PageDown`、`q`/`Esc`/`Ctrl+T` 关闭、`Ctrl+C` 分运行/空闲、滚轮走 `scrollBy` ±3 并清 `revealFocus`；内边距与 `bodyHeight` 换算公式也各自保留。
+- 抽屉整体铺底色：Panel 内容包一层 pi-tui `Box`，`setBgFn` 调用 `paintDrawerBackground`，在内部每个 `\x1b[0m` 后重新注入背景码并补齐到宽度，保证行内 reset 不打断底色。主题 token 位于 `src/tui/theme.ts`：`drawerBg = { dark: '#23272e', light: '#e9edf2' }`。
+- 主 TUI 启动时启用 `setTerminalColorSchemeNotifications(true)`（写入 `CSI ?2031h`），监听 `onTerminalColorSchemeChange`，并用 `queryTerminalColors({ timeoutMs: 200, onLateReply })` 按 OSC 11 背景亮度推导明暗（`inferAppearanceFromBackground`）；切换时更新 Panel 底色并 `tui.invalidate()`。初始回退 `COLORFGBG`，默认 dark。
+- 保留 1 列左边框与贴右收口，不做暗化遮罩；开合动画默认不做（pi-tui 无帧调度，需自建 timer 逐帧 requestRender），如需动画另立项。
+- 引用来源补偿（P2）：Quotes 聚焦卡片按 `g` 关闭抽屉并回到主视图来源行（键位表保留 `Enter` 编辑评论不变）。`TranscriptContainer.findQuoteLine(quoteText, width)` 渲染 transcript 一次后以去空白/去 Markdown 装饰的规范化文本匹配来源行，`ScrollView.scrollTo(index - floor(viewport/3), { disableFollow: true })` 定位并 `tui.flash('已跳转到引用来源')`；匹配不到时 `tui.flash('来源已不在当前对话')`。
+- 断连时抽屉保持打开，断连 notice 在主视图下方照常渲染；`deferredMainOps` 与 `freezeActiveAssistantForOverlay` 仅保留给 `/about` 全屏副屏。
 
 ## 表征测试基线与冻结约束
 
-`tests/tui/sidebar-process.test.ts`、`tests/tui/process-inspector-characterization.test.ts`、`tests/tui/process-tree-model.test.ts` 是本决策的行为锁。后续若需修改这三个文件，须先证明是有意的契约/产品变更并回到对应计划评审，不得为让重构变绿而改期望；机械核验用提交前 `git status --porcelain` 空断言与 `git log -- <file>` 计数。原始 ANSI 字节断言注意事项见 [pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑](pi-tui-truncate-and-process-test-pitfalls.md)。
+`tests/tui/sidebar-process.test.ts`（Panel 抽屉输出与脏缓存）、`tests/tui/process-inspector-characterization.test.ts`（Panel zoom 输出）、`tests/tui/process-tree-model.test.ts` 是行为锁；`tests/tui/sidebar-zoom.test.ts` 覆盖 zoom 交互 / 完整 Diff / 滚轮分页 / 键位释放，`tests/tui/overlay-bounds.test.ts` 覆盖宽度三区间、抽屉与 zoom 边框/reflow，`tests/tui/quote.test.ts`、`tests/tui/stream-attempt-reset.test.ts`、`tests/tui/ansi-flicker.test.ts` 覆盖抽屉开合帧序列、焦点/Esc 链、来源跳转、明暗探测与流式存活。后续若需修改这些期望，须先证明是有意的契约/产品变更并回流对应 Milestone，不得为让重构变绿而改期望。原始 ANSI 字节断言注意事项见 [pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑](pi-tui-truncate-and-process-test-pitfalls.md)。

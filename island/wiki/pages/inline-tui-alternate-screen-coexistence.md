@@ -2,7 +2,7 @@
 title: 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 type: decision
 created: 2026-12-23
-updated: 2026-12-25
+updated: 2026-12-28
 sources: [raw/2026-12-23-tui-quote-review-plan.md]
 topic: TUI 架构
 tags: [tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer]
@@ -38,23 +38,24 @@ context: 3
 
 - 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
 - 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
-- Quote 列表查看与批量发送经 `Shift+→` 打开通用 `SidebarController`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`）；触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts` 与 `QuoteReviewController` 已删除）。
+- Quote 列表查看与批量发送经 `Shift+→` 打开贴右抽屉 overlay：`DrawerController` + `SidebarPanel`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', margin: { bottom: 1 }, nonCapturing: true })` 合成在主视图之上，不 suspend 主屏、不挤压 layout root；`f` 切 full-window（`top-left` + `100%` + margin 0），`g` 跳回引用来源行并 `tui.flash` 提示。触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
 
-### 4. 主屏与副屏共享同一 Alternate Screen
+### 4. 抽屉为 overlay，仅 `/about` 副屏共享同一 Alternate Screen
 
-- `SidebarController` 与 `ProcessInspectorController` 均支持 `manageAltScreen?: boolean`（默认 `true` 保持独立运行兼容）；由 `DshTuiApp` 打开时传 `manageAltScreen: false`，副屏 `open()` 不发 `\x1b[?1049h` 与 `\x1b[2J`，而是靠自身 DEC 2026 同步帧逐行 `\x1b[r;1H\x1b[2K` 覆写；`close()` 不发 `\x1b[?1049l`。
+- Sidebar 抽屉已不再自持终端或 suspend 主屏：`DrawerController` 通过 pi-tui overlay 合成（`nonCapturing: true` + 显式 `handle.focus()`），不写 `1049h`/`1049l`/`2J`，打开期间主视图继续流式渲染；审批/问卷卡与选择器浮层按 overlay 栈叠在抽屉之上，关闭后焦点经动态目标回到抽屉或编辑器。
+- `/about` 关于屏仍由 `AboutScreenController`（`manageAltScreen: false`）经 `DshAltScreenTui.suspendForSubscreen()` / `resumeFromSubscreen()` 交接同一 Alternate Screen，期间冻结活跃 `Markdown` 并把主屏新增块写入 `deferredMainOps`（`freezeActiveAssistantForOverlay` 仅服务该路径）。
 - 主屏交接由 `DshAltScreenTui` 收口：
   - `suspendForSubscreen()`：在 `terminal.write` 临时过滤器下执行父类 `stop({ preserveScreen: true })`（剥离 `1049l`/`1049h` 但保留父类内部状态机完整执行），随后注册同步 `process.on('exit', subscreenExitHandler)`。
   - `resumeFromSubscreen()`：先摘除 `exit` 兜底，再在过滤器下执行 `super.start()` + `renderNow()`（连同恢复首帧的 `\x1b[2J` 一并剥离，因为 `TuiAltScreen.doRender()` 已在 DEC 2026 帧内逐行覆写全部 `height` 行）。
   - `process.on('exit')` 兜底与 `forceExitAltScreen()`：触发时优先调用 `terminal.restoreOnExit(before, after)`（内部经 `fs.writeSync` 同步落盘），无该方法时回退写完整重置序列，覆盖 `2026l`、鼠标追踪 `1000/1002/1003/1006l`、`1004l`、`7h`、`25h`、`2004l`、Kitty `<u`、modifyOtherKeys `>4;0m` 与 `1049l`。防止副屏打开期间 `process.exit()` 或异常退出残留终端模式。
-- 副屏期间后台流式仍沿用「冻结活跃 `Markdown` 块 + `deferredMainOps` 延迟重放」机制；退出副屏先重放队列、应用预算并恢复焦点，再 `resumeFromSubscreen()`。
+- `/about` 副屏期间后台流式沿用「冻结活跃 `Markdown` 块 + `deferredMainOps` 延迟重放」机制；退出副屏先重放队列、应用预算并恢复焦点，再 `resumeFromSubscreen()`。抽屉打开时不做冻结/延迟，事件直接走现有渲染管线。
 
 ## 机械门禁不变量（由 `tests/tui/ansi-flicker.test.ts` 等锁定）
 
 - 启动期（含首次进入 AltScreen 与首帧建立，采用 EL2 逐行擦写）与运行期全程 `clear2J = 0`、`clear3J = 0`。
 - 所有渲染帧 `\x1b[?2026h` / `\x1b[?2026l` 严格成对闭合；无新信息或仅浪花 80ms 跳帧时上方 `ScrollView` 可见行零重写。
 - 长文上滚后 `bottomDock` 仍在视口末行，后台流式输出不改变用户 `scrollTop`。
-- 主屏 <-> Sidebar / Process Inspector 往返输出 `1049h = 0`、`1049l = 0`、`2J = 0`；副屏打开中直接 `dispose()` 退出也包含 `1049l` 且不向主屏倾倒对话。
+- 主屏 <-> 抽屉 / full-window zoom 往返（含 reflow 与 zoom 的 hide+reshow）输出 `1049h = 0`、`1049l = 0`、`2J = 0` 且 DEC 2026 成对、zoom 切换单帧；`/about` 副屏共享 AltScreen 往返同样零 `1049h/1049l/2J`；打开中直接 `dispose()` 退出包含 `1049l` 且不向主屏倾倒对话。
 - 边界门禁 `scripts/check-boundaries.mjs` 不变：`src/tui/` 严禁引用 `@deepseek-ai/*`。
 - `dsc setting`（`src/tui/setting-app.ts`）与首次启动引导（`src/tui/onboarding.ts`）仍是 `TuiMainScreen` Inline，适用各自的轻量配置页约束。
 

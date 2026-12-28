@@ -50,18 +50,18 @@ import {
   parseImageMapBlock,
 } from '../protocol/image-refs.js'
 import { scanImagePathSpans, type ImagePathRewriteResult } from './image-input.js'
-import { ProcessInspectorController } from './process-inspector.js'
 import {
   AboutScreenController,
   createAboutAuthAdapter,
+  detectAppearanceFromEnv,
   mapAccountStatusToAboutPhase,
 } from './about-screen.js'
 import {
   TurnProcessStore,
   type ProcessTurnEndReason,
 } from './process-store.js'
-import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage } from './quote-store.js'
-import { isSidebarOpenKey, SidebarController, type SidebarTab } from './sidebar.js'
+import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage, type QuoteItem } from './quote-store.js'
+import { DrawerController, isSidebarCloseKey, isSidebarOpenKey, type SidebarTab } from './sidebar.js'
 import {
   computeMutableBandBudget,
   createTurnSummaryView,
@@ -87,7 +87,7 @@ import {
   showWorktreeSelector,
   type SelectOverlayController,
 } from './overlays.js'
-import { editorTheme } from './theme.js'
+import { editorTheme, inferAppearanceFromBackground, type AppAppearance } from './theme.js'
 
 export interface SavePrefsPayload {
   provider?: string
@@ -208,17 +208,17 @@ export class DshTuiApp {
   private nextImageNumber = 1
   private imagePathsExpanded = false
   private activeHistoryAssistant: QuoteHistoryMessage | null = null
-  private sidebar: SidebarController | null = null
-  private splitActive = false
-  private lastSidebarTab: SidebarTab = 'quotes'
+  private readonly drawer: DrawerController
+  private drawerActive = false
+  private lastSidebarTab: SidebarTab = 'process'
+  private appearance: AppAppearance = 'dark'
+  private readonly unsubscribeColorScheme: () => void
   private quoteModeActive = false
   private savedDraftBeforeQuote = ''
   private lastQuotedClipboard: string | null = null
   private quoteSnippets: string[] = []
   private quoteSnippetIdx = -1
   private suppressNormalSubmitUntil = 0
-  private inspector: ProcessInspectorController | null = null
-  private inspectorActive = false
   private aboutView: AboutScreenController | null = null
   private aboutActive = false
   private readonly deferredMainOps: DeferredMainOp[] = []
@@ -246,7 +246,7 @@ export class DshTuiApp {
       wheelScrollLines: 'auto',
       copyOnSelect: true,
       scrollToEndIndicator: renderScrollToEndIndicator,
-      onBeforeRender: () => this.streamCoalescer.flushNow(),
+      onBeforeRender: () => this.handleBeforeRender(),
       copySelection: async (text) => {
         let nativeOk = false
         try {
@@ -259,6 +259,21 @@ export class DshTuiApp {
         }
         return true
       },
+    })
+    this.unsubscribeColorScheme = this.tui.onTerminalColorSchemeChange((scheme) => {
+      this.applyTerminalAppearance(scheme)
+    })
+    this.appearance = detectAppearanceFromEnv() ?? 'dark'
+    this.drawer = new DrawerController(this.tui, this.quoteStore, {
+      getTurns: () => this.processStore.turns,
+      isRunning: () => this.runningState,
+      getRows: () => this.tui.terminal.rows,
+      getCols: () => this.tui.terminal.columns,
+      requestRender: () => this.tui.requestRender(),
+      appearance: this.appearance,
+      onSendQuotes: (items) => this.handleDrawerSendQuotes(items),
+      onClosed: (tab, reason) => this.handleDrawerClosed(tab, reason),
+      onJumpToQuote: (item) => this.jumpToQuoteSource(item),
     })
     this.transcript = new TranscriptContainer()
     this.streamCoalescer = new StreamCoalescer((chunk) => {
@@ -293,9 +308,10 @@ export class DshTuiApp {
     })
     this.quoteStore.onChange = () => {
       this.syncQuoteBadge()
-      if (!this.splitActive && !this.disposed) this.scheduleRender()
+      this.drawer.markDirty()
+      if (!this.disposed) this.scheduleRender()
     }
-    this.cardSlot = new InlineCardSlot(this.tui, this.editor)
+    this.cardSlot = new InlineCardSlot(this.tui, () => this.focusRestoreTarget())
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
       skills: this.skillsCatalog,
@@ -366,19 +382,23 @@ export class DshTuiApp {
   }
 
   get isQuoteReviewOpen(): boolean {
-    return this.splitActive
+    return this.drawerActive
   }
 
   get isSidebarOpen(): boolean {
-    return this.splitActive
+    return this.drawerActive
+  }
+
+  get isDrawerFocused(): boolean {
+    return this.drawerActive && this.drawer.isFocused()
+  }
+
+  get isDrawerZoomed(): boolean {
+    return this.drawerActive && this.drawer.isZoomed
   }
 
   get isQuoteModeActive(): boolean {
     return this.quoteModeActive
-  }
-
-  get isProcessInspectorOpen(): boolean {
-    return this.inspectorActive
   }
 
   get isAboutOpen(): boolean {
@@ -414,9 +434,11 @@ export class DshTuiApp {
     this.started = true
     this.applyBudget()
     this.tui.startWithoutClear()
+    this.tui.setTerminalColorSchemeNotifications(true)
+    this.probeTerminalAppearance()
     this.tui.setFocus(this.editor)
     this.spinnerTimer = setInterval(() => {
-      if (!this.runningState || this.splitActive || this.inspectorActive || this.aboutActive) return
+      if (!this.runningState || this.aboutActive) return
       this.toolBox.advanceTick()
       this.tui.requestRender()
     }, 80)
@@ -434,25 +456,14 @@ export class DshTuiApp {
     this.unsubscribeInput()
     this.unsubscribeEvent()
     this.unsubscribeDisconnect()
+    this.unsubscribeColorScheme()
     this.activeOverlay?.close()
-    const hadSubscreen =
-      this.splitActive ||
-      this.inspectorActive ||
-      this.aboutActive ||
-      this.sidebar !== null ||
-      this.inspector !== null ||
-      this.aboutView !== null
-    const inspector = this.inspector
-    const sidebar = this.sidebar
+    const hadSubscreen = this.aboutActive || this.aboutView !== null
     const aboutView = this.aboutView
-    this.inspector = null
-    this.sidebar = null
     this.aboutView = null
-    this.inspectorActive = false
-    this.splitActive = false
     this.aboutActive = false
-    inspector?.dispose()
-    sidebar?.dispose()
+    this.drawerActive = false
+    this.drawer.dispose()
     aboutView?.dispose()
     if (hadSubscreen) {
       this.tui.forceExitAltScreen()
@@ -796,8 +807,7 @@ export class DshTuiApp {
         break
       }
     }
-    this.inspector?.refresh()
-    this.sidebar?.refresh()
+    this.drawer.markDirty()
   }
 
   private handleDisconnect(info: DisconnectInfo): void {
@@ -816,16 +826,19 @@ export class DshTuiApp {
     this.toolBox.clear()
     this.closeCardAndRestoreFocus()
     this.dropDeferredCardOps()
-    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
     this.hintBar.setHint('后端已断开')
     const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
     this.dispatchMainOp({ kind: 'error', text: `后端连接已断开: ${info.reason}${codePart}` })
     if (info.logPath) {
       this.dispatchMainOp({ kind: 'notice', text: `日志: ${info.logPath}` })
     }
+    this.drawer.markDirty()
     this.scheduleRender()
-    this.inspector?.refresh()
-    this.sidebar?.refresh()
   }
 
   private appendRpcFailure(err: unknown): void {
@@ -848,11 +861,6 @@ export class DshTuiApp {
     const insertShortcut = this.handleInsertShortcut(data)
     if (insertShortcut !== undefined) return insertShortcut
 
-    if (matchesKey(data, 'ctrl+t') || data === '\x14') {
-      this.openProcessInspector()
-      return { consume: true }
-    }
-
     if (matchesKey(data, 'ctrl+o') || data === '\x0f') {
       this.toggleImagePaths()
       return { consume: true }
@@ -867,6 +875,14 @@ export class DshTuiApp {
       if (this.quoteModeActive) this.exitQuoteMode(null)
       this.openSidebar()
       return { consume: true }
+    }
+
+    if (isSidebarCloseKey(data)) {
+      if (this.drawerActive && !this.activeOverlay) {
+        this.drawer.close('back')
+        return { consume: true }
+      }
+      return undefined
     }
 
     if (this.quoteModeActive) {
@@ -897,7 +913,11 @@ export class DshTuiApp {
         this.scheduleRender()
         return { consume: true }
       }
-      if (this.tui.hasOverlay()) {
+      if (this.drawerActive && this.drawer.isFocused()) {
+        this.drawer.close('back')
+        return { consume: true }
+      }
+      if (!this.drawerActive && this.tui.hasOverlay()) {
         this.tui.hideOverlay()
         this.scheduleRender()
         return { consume: true }
@@ -956,8 +976,7 @@ export class DshTuiApp {
     return (
       !this.disposed &&
       !this.quoteModeActive &&
-      !this.splitActive &&
-      !this.inspectorActive &&
+      !this.drawerActive &&
       !this.aboutActive &&
       this.activeOverlay === null &&
       !this.tui.hasOverlay() &&
@@ -1013,12 +1032,10 @@ export class DshTuiApp {
         this.hintBar.setHint(null)
         this.scheduleRender()
         this.flushNextQueuedTurn()
-        this.inspector?.refresh()
       }
     } catch (err) {
       this.cancellingState = false
       this.appendRpcFailure(err)
-      this.inspector?.refresh()
     }
   }
 
@@ -1036,7 +1053,7 @@ export class DshTuiApp {
   }
 
   enterOrRefreshQuoteMode(): void {
-    if (this.disposed || this.splitActive || this.inspectorActive) return
+    if (this.disposed || this.drawerActive) return
     if (this.hasActiveCard()) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
@@ -1120,123 +1137,92 @@ export class DshTuiApp {
   }
 
   openSidebar(tab?: SidebarTab): void {
-    if (this.disposed || this.splitActive || this.inspectorActive || this.aboutActive) return
+    if (this.disposed || this.aboutActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
       overlay.close()
     }
-    if (this.tui.hasOverlay()) this.tui.hideOverlay()
+    if (this.drawerActive) {
+      if (this.quoteModeActive) this.exitQuoteMode(null)
+      if (tab !== undefined) {
+        this.drawer.open(tab)
+      } else if (!this.drawer.isFocused()) {
+        this.editor.closeAutocomplete()
+        this.drawer.focus()
+      }
+      return
+    }
     this.editor.closeAutocomplete()
     this.flushPendingAssistantStream()
-    this.freezeActiveAssistantForOverlay()
     const targetTab: SidebarTab =
       tab ?? (this.quoteStore.size > 0 ? 'quotes' : this.lastSidebarTab)
-    const sidebar = new SidebarController(this.tui.terminal, this.quoteStore, {
-      initialTab: targetTab,
-      manageAltScreen: false,
-      history: this.sessionHistory.map((m) => ({ ...m })),
-      getTurns: () => this.processStore.turns,
-      isRunning: () => this.runningState,
-      onCancelTurn: () => {
-        void this.requestCancelTurn()
-      },
-      onBack: () => {
-        this.lastSidebarTab = sidebar.activeTab
-        this.resumeFromSidebar(true)
-      },
-      onSendQuotes: (items) => {
-        this.lastSidebarTab = sidebar.activeTab
-        const rawDraft = this.editor.getText()
-        let extraText = ''
-        let extraFiles: string[] = []
-        let extraImages: ImageReference[] = []
-        if (rawDraft.trim()) {
-          const knownSkills = this.skillsCatalog.map((s) => s.name)
-          const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
-          if (parsed.kind !== 'command') {
-            if (this.imagesBlockedForCurrentModel(parsed.text)) {
-              this.editor.setText(rawDraft)
-              this.resumeFromSidebar(false)
-              return
-            }
-            const rewritten = this.rewriteDraftImagePaths(parsed.text)
-            extraText = rewritten.text
-            extraFiles = parsed.files
-            extraImages = rewritten.images
-            this.editor.setText('')
-          }
+    this.drawerActive = true
+    this.drawer.open(targetTab)
+  }
+
+  private handleDrawerClosed(tab: SidebarTab, reason: 'back' | 'send' | 'jump'): void {
+    this.lastSidebarTab = tab
+    this.drawerActive = false
+    this.syncQuoteBadge()
+    this.applyBudget()
+    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
+    if (reason === 'back') {
+      const remaining = this.quoteStore.size
+      this.hintBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用 · ⇧→ 查看` : null)
+    } else {
+      this.hintBar.setHint(null)
+    }
+    this.scheduleRender()
+    this.tui.requestRender()
+  }
+
+  private jumpToQuoteSource(item: QuoteItem): void {
+    const width = Math.max(1, Math.floor(this.scrollView.getContentWidth(this.tui.terminal.columns)) || 1)
+    const index = this.transcript.findQuoteLine(item.quoteText, width)
+    if (index < 0) {
+      this.tui.flash('来源已不在当前对话')
+    } else {
+      const viewportHeight = Math.max(1, this.scrollView.viewportHeight || Math.max(1, this.tui.terminal.rows - 1))
+      const target = Math.max(0, index - Math.floor(viewportHeight / 3))
+      this.scrollView.scrollTo(target, { disableFollow: true })
+      this.tui.flash('已跳转到引用来源')
+    }
+    this.scheduleRender()
+    this.tui.requestRender()
+  }
+
+  private handleDrawerSendQuotes(items: QuoteItem[]): void {
+    const rawDraft = this.editor.getText()
+    let extraText = ''
+    let extraFiles: string[] = []
+    let extraImages: ImageReference[] = []
+    if (rawDraft.trim()) {
+      const knownSkills = this.skillsCatalog.map((s) => s.name)
+      const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
+      if (parsed.kind !== 'command') {
+        if (this.imagesBlockedForCurrentModel(parsed.text)) {
+          this.editor.setText(rawDraft)
+          this.scheduleRender()
+          return
         }
-        this.resumeFromSidebar(false)
-        const markdown = assembleQuotesMarkdown(items, extraText)
-        if (markdown) void this.enqueueOrDispatchTurn(this.buildFollowUpItem(markdown, extraFiles, extraImages))
-      },
-    })
-    this.sidebar = sidebar
-    this.splitActive = true
-    this.tui.suspendForSubscreen()
-    sidebar.open(targetTab)
+        const rewritten = this.rewriteDraftImagePaths(parsed.text)
+        extraText = rewritten.text
+        extraFiles = parsed.files
+        extraImages = rewritten.images
+        this.editor.setText('')
+      }
+    }
+    const markdown = assembleQuotesMarkdown(items, extraText)
+    if (markdown) void this.enqueueOrDispatchTurn(this.buildFollowUpItem(markdown, extraFiles, extraImages))
   }
 
   openQuoteReview(): void {
     this.openSidebar('quotes')
   }
 
-  openProcessInspector(): void {
-    if (this.disposed || this.inspectorActive || this.splitActive || this.aboutActive) return
-    if (this.activeOverlay) {
-      const overlay = this.activeOverlay
-      this.activeOverlay = null
-      overlay.close()
-    }
-    if (this.tui.hasOverlay()) this.tui.hideOverlay()
-    this.editor.closeAutocomplete()
-    this.flushPendingAssistantStream()
-    this.freezeActiveAssistantForOverlay()
-    this.inspectorActive = true
-    this.tui.suspendForSubscreen()
-    const inspector = new ProcessInspectorController(this.tui.terminal, {
-      manageAltScreen: false,
-      getTurns: () => this.processStore.turns,
-      isRunning: () => this.runningState,
-      onCancelTurn: () => {
-        void this.requestCancelTurn()
-      },
-      onClose: () => {
-        this.resumeFromProcessInspector()
-      },
-    })
-    this.inspector = inspector
-    inspector.open()
-  }
-
-  private resumeFromSidebar(showStashHint: boolean): void {
-    this.sidebar = null
-    this.splitActive = false
-    this.syncQuoteBadge()
-    this.replayDeferredMainOps()
-    this.applyBudget()
-    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
-    if (showStashHint) {
-      const remaining = this.quoteStore.size
-      this.hintBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用 · ⇧→ 查看` : null)
-    } else {
-      this.hintBar.setHint(null)
-    }
-    this.tui.resumeFromSubscreen()
-  }
-
-  private resumeFromProcessInspector(): void {
-    this.inspector = null
-    this.inspectorActive = false
-    this.replayDeferredMainOps()
-    this.applyBudget()
-    this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
-    this.tui.resumeFromSubscreen()
-  }
-
   openAboutScreen(): void {
-    if (this.disposed || this.inspectorActive || this.splitActive || this.aboutActive) return
+    if (this.disposed || this.drawerActive || this.aboutActive) return
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1553,7 +1539,6 @@ export class DshTuiApp {
       this.settleLocalTurn('error')
       this.appendRpcFailure(err)
       this.flushNextQueuedTurn()
-      this.inspector?.refresh()
     }
   }
 
@@ -2156,11 +2141,17 @@ export class DshTuiApp {
     }
   }
 
+  private focusRestoreTarget(): Component {
+    if (this.cardSlot.activeCard) return this.cardSlot.activeCard
+    if (this.drawerActive) return this.drawer.panel
+    return this.editor
+  }
+
   private closeCardAndRestoreFocus(): void {
     this.cardSlot.dismiss()
     this.editor.disableSubmit = false
     this.editor.closeAutocomplete()
-    this.tui.setFocus(this.editor)
+    this.tui.setFocus(this.focusRestoreTarget())
   }
 
   private estimateEditorOccupiedRows(b: MutableBandBudget, width: number): number {
@@ -2294,7 +2285,7 @@ export class DshTuiApp {
 
   private dispatchMainOp(op: DeferredMainOp): void {
     if (op.kind === 'assistant-delta') {
-      if (this.splitActive || this.inspectorActive || this.aboutActive) {
+      if (this.aboutActive) {
         this.deferredMainOps.push(op)
         return
       }
@@ -2302,7 +2293,7 @@ export class DshTuiApp {
       return
     }
     this.flushPendingAssistantStream()
-    if (this.splitActive || this.inspectorActive || this.aboutActive) {
+    if (this.aboutActive) {
       this.deferredMainOps.push(op)
       return
     }
@@ -2369,8 +2360,32 @@ export class DshTuiApp {
     }
   }
 
+  private handleBeforeRender(): void {
+    this.streamCoalescer.flushNow()
+    this.drawer.reflow()
+  }
+
+  private applyTerminalAppearance(appearance: AppAppearance): void {
+    if (this.appearance === appearance) return
+    this.appearance = appearance
+    this.drawer.setAppearance(appearance)
+    this.tui.invalidate()
+    this.tui.requestRender()
+  }
+
+  private probeTerminalAppearance(): void {
+    const apply = (colors: { background?: { r: number; g: number; b: number } }): void => {
+      const appearance = inferAppearanceFromBackground(colors.background)
+      if (appearance) this.applyTerminalAppearance(appearance)
+    }
+    void this.tui
+      .queryTerminalColors({ timeoutMs: 200, onLateReply: apply })
+      .then(apply)
+      .catch(() => undefined)
+  }
+
   private scheduleRender(): void {
-    if (this.disposed || this.splitActive || this.inspectorActive || this.aboutActive) return
+    if (this.disposed || this.aboutActive) return
     this.applyBudget()
     this.tui.requestRender()
   }

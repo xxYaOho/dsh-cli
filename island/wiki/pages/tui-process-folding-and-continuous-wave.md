@@ -2,7 +2,7 @@
 title: Codex 风格过程折叠、历史保真与连续相位浪花架构
 type: decision
 created: 2026-12-23
-updated: 2026-12-23
+updated: 2026-12-28
 sources: [raw/2026-12-23-tui-codex-fold-and-wave-motion.md]
 topic: TUI 架构
 tags: [tui, codex, folding, wave-motion, process-inspector, history, status-bar]
@@ -12,7 +12,7 @@ context: 2
 
 # Codex 风格过程折叠、历史保真与连续相位浪花架构
 
-在严格守护 `@earendil-works/pi-tui` 零清屏红线（`clear2J=0, clear3J=0`）的前提下，`dsh-cli` 采用「主屏 1 行阶段汇总 + `Ctrl+T` 共享 Alternate Screen 过程详单 + 连续相位拍岸浪花 + 2 行自适应底栏」解决长对话过程刷屏与阅读噪音问题，与 [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) 保持一致的协同架构（2026-12-24 起主屏已由 Inline Normal Buffer 升级为 `TuiAltScreen` 独立滚动区）。
+在严格守护 `@earendil-works/pi-tui` 零清屏红线（`clear2J=0, clear3J=0`）的前提下，`dsh-cli` 采用「主屏 1 行阶段汇总 + `Shift+→` 贴右抽屉 Process Tab / `f` full-window 过程详单 + 连续相位拍岸浪花 + 2 行自适应底栏」解决长对话过程刷屏与阅读噪音问题，与 [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) 保持一致的协同架构（2026-12-24 起主屏已由 Inline Normal Buffer 升级为 `TuiAltScreen` 独立滚动区；2026-12-28 起 `Ctrl+T` 与独立 `ProcessInspectorController` 已并入抽屉双模式，见 [过程详单并入抽屉双模式决策](process-detail-shared-model-and-divergence.md)）。
 
 **来源：[Codex 对齐的 Inline 过程折叠、历史保真与连续相位拍岸浪花设计记录](../raw/2026-12-23-tui-codex-fold-and-wave-motion.md)**
 
@@ -28,7 +28,7 @@ Inline 历史流严格 append-only，不允许回头改写或折叠已滚出视�
 
 ## 历史保真（实时与 `/resume` 同构）
 
-为保证实时会话与 `/resume` 恢复历史在 `Ctrl+T` 过程详单中体验一致（不丢失工具入参与交替时序）：
+为保证实时会话与 `/resume` 恢复历史在抽屉 Process / full-window 过程详单中体验一致（不丢失工具入参与交替时序）：
 
 - `HistoryToolEntry` 扩展可选 `argumentsJson?: string` 与 `finished?: boolean`，`HistoryTurn` 扩展可选 `steps?: HistoryStep[]`（保留旧字段向后兼容）。
 - `session-adapter.ts` 的 `foldHistory()` 在 `tool/call` 到达时即按调用序插入 step（初始 `finished: false`），`tool/result` 到达时按 `callId` 原地回填；孤儿 `tool/result` 补建 `name: 'unknown', finished: true` step。由此精确区分未完成挂起调用与成功空输出，并保真并行乱序完成与多段交替时序。
@@ -37,8 +37,8 @@ Inline 历史流严格 append-only，不允许回头改写或折叠已滚出视�
 
 实证发现：副屏打开期间若仅静音绘制但仍对已挂载的活动 `Markdown` 调用 `setText()`，后台延迟到达 Markdown 引用定义（`[id]: url`）会回头重算视口上方段落，导致返回主屏时触发 `2J/3J` 清屏。
 
-- **双缓冲分离**：`assistantTurnText` 保存完整连续正文供 `sessionHistory` 与 `Ctrl+T` 使用（永不因冻结清零）；`activeAssistantSegmentText` 仅服务于当前主屏活跃 `Markdown` 块。
-- **冻结与延迟重放**：进入 `Ctrl+T` 或 `Ctrl+L` 前冻结 `activeAssistantMd = null` 并清空 `activeAssistantSegmentText`；副屏期间后台事件正常更新内存态并刷新副屏，主屏新增块写入 `deferredMainOps`；退出副屏恢复终端后纯尾部 append-only 重放队列。
+- **双缓冲分离**：`assistantTurnText` 保存完整连续正文供 `sessionHistory` 与过程详单使用（永不因冻结清零）；`activeAssistantSegmentText` 仅服务于当前主屏活跃 `Markdown` 块。
+- **冻结与延迟重放**：仅在进入 `/about` 全屏副屏（以及 Quote Mode 退出路径的既有处理）前冻结 `activeAssistantMd = null` 并清空 `activeAssistantSegmentText`；副屏期间后台事件正常更新内存态并刷新副屏，主屏新增块写入 `deferredMainOps`；退出副屏恢复终端后纯尾部 append-only 重放队列。`Shift+→` 抽屉是 overlay，打开期间不冻结主屏活跃 Markdown，流式增量与 `turn.stream-reset` 直接走实时渲染管线。
 
 ## 连续相位拍岸浪花与 3 秒滞回缓冲
 
@@ -49,4 +49,4 @@ Inline 历史流严格 append-only，不允许回头改写或折叠已滚出视�
 ## 2 行自适应底栏与动态提示
 
 - 常规高度（`rows >= 10` 且非 `card`/`tiny`）分配 `statusBarRows = 2`，极矮或卡片态自动降级为 1 行，严格守住 `totalMutableRows <= Math.max(1, rows - 1)`。
-- 第 2 行左侧遵循「此刻没用的，就不出现」：优先级 `hint > hasProcessDetails ? "ctrl+t 展开过程" : ""`（空白会话留空）；右侧独立展示 `context`/`ctx` 自适应标签 + 10 格 `▮`/`▯`（`U+25AE`/`U+25AF`）分档进度条。
+- 底栏遵循「此刻没用的，就不出现」：`HintBar` 仅在存在临时提示或未发送引用时显示一行，否则留空；完成回合的折叠摘要行尾部保留 `⇧→ 过程` 入口提示（不再显示 `ctrl+t 过程`）。`StatusBar` 右侧独立展示 `context`/`ctx` 自适应标签 + 10 格 `▮`/`▯`（`U+25AE`/`U+25AF`）分档进度条。

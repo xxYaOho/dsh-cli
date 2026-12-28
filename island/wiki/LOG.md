@@ -7,6 +7,10 @@
 > - <ingest|lint|code> | <主题或页面> | <一句话说明>
 > ~~~
 
+## 2026-12-28
+- code | code/INDEX.md | 同步 Sidebar 抽屉化改造：`SidebarPanel`/`DrawerController` overlay 与 `f` full-window、删除 `ProcessInspectorController`/`Ctrl+T`、底色 token 与 `g` 来源跳转、测试清单更新
+- ingest | 过程详单并入抽屉双模式决策 / inline-tui-alternate-screen-coexistence / tui-process-folding-and-continuous-wave / pi-tui-kitty-release-and-approval-crash-pitfalls | 回写抽屉双模式决策撤销原 7 组分化、`/about` 独占冻结延迟与抽屉 overlay 实时渲染、Kitty Release 当前入口
+
 ## 2026-12-25
 - code | code/INDEX.md | v0.1.4 发版后同步验证快照 revision 至 399b9bc
 - code | code/INDEX.md | 清理 tui-alt-screen-app-and-chrome 覆盖路径中重复的 tests/tui/overlay-bounds.test.ts
