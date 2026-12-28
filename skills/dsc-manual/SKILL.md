@@ -97,7 +97,7 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
 
 ### 3.4 更新与卸载
 
-- **日常更新**：运行 `dsc update`（自动拉取线上最新 `install.sh`，执行 `git merge --ff-only` 与构建；若当前运行在开发者自定义仓库目录会触发保护提示）。
+- **日常更新**：运行 `dsc update`（自动拉取线上最新 `install.sh`，执行 `git merge --ff-only` 与构建；若当前运行在开发者自定义仓库目录会触发保护提示）。开发版使用 `dsc update --nightly`；`--ref <branch|tag>` 用于其它指定 ref，且不能与 `--nightly` 同时使用。
 - **一键重装/更新**：
   `curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash`
 - **仅卸载 `dsh-cli`**：

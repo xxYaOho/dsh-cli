@@ -24,7 +24,7 @@ export function resolveInstallScriptUrl(
   if (options.scriptUrl) return options.scriptUrl
   const envUrl = env.DSC_INSTALL_SCRIPT_URL?.trim() || env.DST_INSTALL_SCRIPT_URL?.trim()
   if (envUrl) return envUrl
-  const ref = options.ref ?? (env.DSC_REF?.trim() || env.DST_REF?.trim()) ?? 'main'
+  const ref = options.nightly ? 'main' : options.ref ?? (env.DSC_REF?.trim() || env.DST_REF?.trim()) ?? 'main'
   return `${DEFAULT_INSTALL_REPO_RAW_BASE}/${encodeURIComponent(ref)}/install.sh`
 }
 
@@ -45,7 +45,9 @@ export function buildInstallScriptArgs(options: UpdateCommandOptions): string[] 
   if (options.yes) args.push('--yes')
   if (options.upgradeDsh) args.push('--upgrade-dsh')
   if (options.skipDsh) args.push('--skip-dsh')
-  if (options.ref) args.push('--ref', options.ref)
+  // --nightly is an alias for the main branch; install.sh receives the same ref as before.
+  if (options.nightly) args.push('--ref', 'main')
+  else if (options.ref) args.push('--ref', options.ref)
   if (options.dir) args.push('--dir', options.dir)
   if (options.binDir) args.push('--bin-dir', options.binDir)
   if (options.repo) args.push('--repo', options.repo)

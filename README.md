@@ -66,7 +66,11 @@ curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | b
 | `--yes`                                                      | 非交互自动安装缺失的 `dsh`          |
 | `--upgrade-dsh`                                              | 将不兼容的 `dsh` 切换至推荐版本       |
 | `--skip-dsh`                                                 | 跳过 `dsh` 检查               |
-| `--dir <path>`<br>`--bin-dir <dir>`<br>`--ref <tag\|branch>` | 默认最新正式 tag，传 `main` 切至开发版 |
+| `--dir <path>`<br>`--bin-dir <dir>` | 安装目录与 `dsc` 软链目录 |
+| `--ref <tag\|branch>` | 安装指定 tag 或分支 |
+| `--nightly` | 安装 `main` 分支最新开发版，不能与 `--ref` 同时使用 |
+
+> 已安装后可使用 `dsc update --nightly` 获取最新开发版。
 
 > **目录与副作用说明**：
 > - 切换全局 `dsh` 前，脚本会自动备份 `~/.dsh/storages/workspace.json`（及存在的 `schedule.json`）至 `.compat-backup/`；若与旧版 Desktop 共享 `~/.dsh`，启动主对话时可通过 `--dsh-home <path>` 隔离数据目录。

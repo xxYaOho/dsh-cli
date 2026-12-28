@@ -4,6 +4,7 @@
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash
 #   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --yes
+#   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --nightly
 #   curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | bash -s -- --uninstall
 
 set -euo pipefail
@@ -38,6 +39,8 @@ AUTO_YES=0
 UPGRADE_DSH=0
 SKIP_DSH=0
 UNINSTALL=0
+NIGHTLY=0
+REF_EXPLICIT=0
 
 read_checkout_recommended_version() {
   local pkg="$DSC_INSTALL_DIR/package.json"
@@ -78,6 +81,7 @@ Options:
       --skip-dsh      Skip dsh presence and version checks
       --dir <path>    Install/checkout directory (default: $DSC_INSTALL_DIR)
       --bin-dir <dir> Symlink directory for 'dsc' (default: $DSC_BIN_DIR)
+      --nightly       Install the latest main branch development build
       --ref <ref>     Git tag or branch to install/update (default: latest release tag, fallback: main)
       --repo <url>    Git repository URL (default: $DSC_REPO_URL)
       --uninstall     Uninstall dsh-cli only (keeps dsh and ~/.dsh untouched)
@@ -114,9 +118,23 @@ while [ $# -gt 0 ]; do
       DSC_BIN_DIR="$2"
       shift 2
       ;;
+    --nightly)
+      if [ "$REF_EXPLICIT" -eq 1 ]; then
+        printf 'error: --nightly cannot be combined with --ref\n' >&2
+        exit 1
+      fi
+      NIGHTLY=1
+      DSC_REF="main"
+      shift
+      ;;
     --ref)
+      if [ "$NIGHTLY" -eq 1 ]; then
+        printf 'error: --nightly cannot be combined with --ref\n' >&2
+        exit 1
+      fi
       [ $# -ge 2 ] || { printf 'error: --ref requires a value\n' >&2; exit 1; }
       DSC_REF="$2"
+      REF_EXPLICIT=1
       shift 2
       ;;
     --repo)
@@ -655,7 +673,7 @@ resolve_target_ref() {
 
   if [ -n "$latest_tag" ]; then
     RESOLVED_REF="$latest_tag"
-    info "Resolved latest stable release tag: $RESOLVED_REF (use --ref main for dev)"
+    info "Resolved latest stable release tag: $RESOLVED_REF (use --nightly for dev)"
   else
     RESOLVED_REF="main"
     info "No stable release tag found in remote; falling back to branch: main"

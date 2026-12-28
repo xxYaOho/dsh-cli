@@ -81,9 +81,24 @@ test('parseCliArgs parses dsc update flags, help text, and rejects unknown optio
   })
   assert.equal(cfg.showHelp, false)
 
+  const nightlyCfg = parseCliArgs(['update', '--nightly', '--yes'])
+  assert.deepEqual(nightlyCfg.updateCommand, { nightly: true, yes: true })
+  assert.equal(nightlyCfg.showHelp, false)
+
   const helpCfg = parseCliArgs(['update', '--help'])
   assert.equal(helpCfg.showHelp, true)
   assert.ok(helpCfg.updateCommand)
+  for (const locale of ['zh', 'en'] as const) {
+    const help = formatUpdateHelpText(locale)
+    assert.match(help, /--nightly/)
+    assert.match(help, /dsc update --nightly --force/)
+    assert.match(help, /--ref <branch\|tag>/)
+    assert.doesNotMatch(help, /--ref main/)
+  }
+  assert.match(formatUpdateHelpText('zh'), /不能与 --ref 同时使用/)
+  assert.match(formatUpdateHelpText('en'), /cannot be combined with --ref/)
+  assert.match(formatHelpText('zh'), /dsc update --nightly/)
+  assert.match(formatHelpText('en'), /dsc update --nightly/)
   assert.match(formatHelpText('zh'), /dsc update \[options\]/)
   assert.match(formatHelpText('en'), /dsc update \[options\]/)
   assert.match(formatUpdateHelpText('zh'), /--upgrade-dsh/)
@@ -93,9 +108,23 @@ test('parseCliArgs parses dsc update flags, help text, and rejects unknown optio
     () => parseCliArgs(['update', '--bogus']),
     (err: unknown) => err instanceof CliArgError && err.code === 'UNKNOWN_ARG',
   )
+  for (const argv of [
+    ['update', '--nightly', '--ref', 'v0.2.0'],
+    ['update', '--ref', 'v0.2.0', '--nightly'],
+  ]) {
+    assert.throws(
+      () => parseCliArgs(argv),
+      (err: unknown) =>
+        err instanceof CliArgError &&
+        err.code === 'CONFLICTING_ARGS' &&
+        /--nightly/.test(err.message) &&
+        /--ref/.test(err.message),
+      `expected ${argv.join(' ')} to conflict`,
+    )
+  }
 })
 
-test('resolveInstallScriptUrl and buildInstallScriptArgs honor ref and explicit overrides', () => {
+test('resolveInstallScriptUrl and buildInstallScriptArgs honor nightly, ref and explicit overrides', () => {
   assert.equal(
     resolveInstallScriptUrl({}, {}),
     'https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh',
@@ -105,12 +134,26 @@ test('resolveInstallScriptUrl and buildInstallScriptArgs honor ref and explicit 
     'https://raw.githubusercontent.com/xxYaOho/dsh-cli/v0.2.0/install.sh',
   )
   assert.equal(
+    resolveInstallScriptUrl({ nightly: true }, { DSC_REF: 'v9.9.9' }),
+    'https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh',
+    '--nightly overrides DSC_REF and selects main',
+  )
+  assert.equal(
     resolveInstallScriptUrl({ ref: 'v0.2.0', scriptUrl: 'https://example.com/custom.sh' }, {}),
     'https://example.com/custom.sh',
   )
+  assert.equal(
+    resolveInstallScriptUrl({ nightly: true, scriptUrl: 'https://example.com/custom.sh' }, {}),
+    'https://example.com/custom.sh',
+  )
   assert.deepEqual(
-    buildInstallScriptArgs({ yes: true, upgradeDsh: true, ref: 'main', binDir: '/tmp/bin' }),
-    ['--yes', '--upgrade-dsh', '--ref', 'main', '--bin-dir', '/tmp/bin'],
+    buildInstallScriptArgs({ yes: true, upgradeDsh: true, ref: 'v0.2.0', binDir: '/tmp/bin' }),
+    ['--yes', '--upgrade-dsh', '--ref', 'v0.2.0', '--bin-dir', '/tmp/bin'],
+  )
+  assert.deepEqual(
+    buildInstallScriptArgs({ yes: true, nightly: true, binDir: '/tmp/bin' }),
+    ['--yes', '--ref', 'main', '--bin-dir', '/tmp/bin'],
+    '--nightly forwards the main ref to install.sh',
   )
 })
 
@@ -202,6 +245,40 @@ test('runUpdateCommand guards custom dev checkouts and executes downloaded scrip
     assert.equal(scriptExistedDuringSpawn, true)
     assert.deepEqual(capturedArgs.slice(1), ['--yes', '--ref', 'v0.3.0'])
     assert.equal(fs.existsSync(tempScriptPath), false, 'temporary install.sh must be cleaned up')
+
+    // 4. --nightly fetches main/install.sh and forwards --ref main to install.sh
+    let nightlyUrl = ''
+    let nightlyArgs: readonly string[] = []
+    const nightlyCfg = parseCliArgs(['update', '--nightly', '--yes', '--force'])
+    const nightlyCode = await runUpdateCommand(nightlyCfg.updateCommand!, {
+      homedir: path.join(tmp, 'home'),
+      env: {},
+      locale: 'en',
+      currentPackageRoot: devRoot,
+      stdout: () => {},
+      stderr: () => {},
+      fetchImpl: async (input) => {
+        nightlyUrl = String(input)
+        return new Response('#!/usr/bin/env bash\necho ok\n', { status: 200 })
+      },
+      spawnImpl: (_cmd, args) => {
+        nightlyArgs = args
+        return {
+          pid: 1,
+          output: [],
+          stdout: Buffer.alloc(0),
+          stderr: Buffer.alloc(0),
+          status: 0,
+          signal: null,
+        }
+      },
+    })
+    assert.equal(nightlyCode, 0)
+    assert.equal(
+      nightlyUrl,
+      'https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh',
+    )
+    assert.deepEqual(nightlyArgs.slice(1), ['--yes', '--ref', 'main'])
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }
@@ -566,6 +643,7 @@ test('install.sh --help exits 0 before clone and prefers env override over check
     const fresh = runHelp(freshInstallDir)
     assert.equal(fresh.status, 0, `--help before clone failed:\n${fresh.stderr}`)
     assert.match(fresh.stdout, /--upgrade-dsh\s+Switch incompatible dsh to the recommended version$/m)
+    assert.match(fresh.stdout, /--nightly\s+Install the latest main branch development build$/m)
     assert.doesNotMatch(`${fresh.stdout}\n${fresh.stderr}`, /unbound variable|parameter not set/)
     assert.doesNotMatch(fresh.stdout, /0\.3\.0-rc\.4/)
     assert.equal(fs.existsSync(freshInstallDir), false, '--help must not clone or create the install directory')
@@ -726,7 +804,7 @@ test('dshCompat single source stays in sync across package.json, CLI constants, 
   }
 })
 
-test('install.sh defaults to latest stable release tag and supports explicit --ref main for dev', () => {
+test('install.sh defaults to latest stable release tag and supports explicit --nightly for dev', () => {
   const tmp = makeTempDir('dsh-install-tags-')
   const fakeHome = path.join(tmp, 'home')
   const dshHome = path.join(fakeHome, '.dsh')
@@ -795,6 +873,8 @@ test('install.sh defaults to latest stable release tag and supports explicit --r
     const first = runInstaller([])
     assert.equal(first.status, 0, `${first.stdout}\n${first.stderr}`)
     assert.match(first.stdout, /Resolved latest stable release tag: v0\.1\.0/)
+    assert.match(first.stdout, /use --nightly for dev/)
+    assert.doesNotMatch(first.stdout, /--ref main/)
     assert.match(first.stdout, /Installed dsh-cli v0\.1\.0/)
 
     // 2. Tag v0.1.2 on upstream and verify default update upgrades to v0.1.2
@@ -816,7 +896,7 @@ test('install.sh defaults to latest stable release tag and supports explicit --r
     assert.match(upgraded.stdout, /Resolved latest stable release tag: v0\.1\.2/)
     assert.match(upgraded.stdout, /Updated dsh-cli: v0\.1\.0 .* -> v0\.1\.2/)
 
-    // 3. Explicit --ref main switches to dev branch with further untagged commit
+    // 3. Explicit --nightly switches to dev branch with further untagged commit
     fs.writeFileSync(
       path.join(workDir, 'package.json'),
       JSON.stringify(
@@ -829,7 +909,16 @@ test('install.sh defaults to latest stable release tag and supports explicit --r
     assert.equal(spawnSync('git', ['commit', '-m', 'next dev'], { cwd: workDir, env: gitEnv }).status, 0)
     assert.equal(spawnSync('git', ['push', 'origin', 'main'], { cwd: workDir, env: gitEnv }).status, 0)
 
-    const devSwitch = runInstaller(['--ref', 'main'])
+    for (const conflictArgs of [
+      ['--nightly', '--ref', 'v0.1.2'],
+      ['--ref', 'v0.1.2', '--nightly'],
+    ]) {
+      const conflict = runInstaller(conflictArgs)
+      assert.notEqual(conflict.status, 0)
+      assert.match(conflict.stderr, /--nightly cannot be combined with --ref/)
+    }
+
+    const devSwitch = runInstaller(['--nightly'])
     assert.equal(devSwitch.status, 0, `${devSwitch.stdout}\n${devSwitch.stderr}`)
     assert.match(devSwitch.stdout, /Updated dsh-cli: v0\.1\.2 .* -> v0\.1\.3-dev/)
   } finally {
