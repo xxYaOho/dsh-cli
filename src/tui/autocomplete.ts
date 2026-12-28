@@ -15,6 +15,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { QuoteCaptureSource } from './clipboard.js'
+import type { ImagePathRewriteResult } from './image-input.js'
 import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
 import { BRAND_PRIMARY_HEX, paint, paintTruecolor } from './theme.js'
 
@@ -60,10 +61,19 @@ function inferItemKind(item: SelectableItemLike): 'file' | 'cmd' | 'skill' {
   return BUILTIN_SET.has(cmdName) ? 'cmd' : 'skill'
 }
 
+interface EditorSegmentLike {
+  segment: string
+  index: number
+  isWordLike?: boolean
+}
+
 interface EditorInternals {
   state: { lines: string[]; cursorLine: number; cursorCol: number }
   autocompleteList?: { getSelectedItem(): SelectableItemLike | null }
   renderedAutocompleteHeight: number
+  preferredVisualCol: number | null
+  snappedFromCursorCol: number | null
+  segment(text: string, mode?: 'grapheme' | 'word'): Iterable<EditorSegmentLike>
   applySelectedCompletion(): boolean
   cancelAutocomplete(): void
 }
@@ -284,13 +294,67 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
   }
 }
 
-export type DshEditorOptions = EditorOptions
+export interface DshEditorOptions extends EditorOptions {
+  /** Map raw image paths in editor text to placeholders while preserving cursor position and undo state. */
+  rewriteImagePaths?: (text: string) => ImagePathRewriteResult
+}
 
 export interface QuoteEditorMode {
   quoteText: string
   source: QuoteCaptureSource
   nextId: number
   reusedLastClipboard?: boolean
+}
+
+const IMAGE_PLACEHOLDER_TOKEN_RE = /\[image-[1-9]\d*\]/g
+
+function mergeImagePlaceholderSegments(
+  text: string,
+  segments: Iterable<EditorSegmentLike>,
+): Iterable<EditorSegmentLike> {
+  if (!text.includes('[image-')) return segments
+  const markers: Array<{ start: number; end: number; text: string }> = []
+  for (const match of text.matchAll(IMAGE_PLACEHOLDER_TOKEN_RE)) {
+    const start = match.index
+    if (start === undefined) continue
+    markers.push({ start, end: start + match[0].length, text: match[0] })
+  }
+  if (markers.length === 0) return segments
+  const merged: EditorSegmentLike[] = []
+  let markerIndex = 0
+  for (const segment of segments) {
+    while (markerIndex < markers.length && (markers[markerIndex]?.end ?? 0) <= segment.index) {
+      markerIndex += 1
+    }
+    const marker = markers[markerIndex]
+    if (marker !== undefined && segment.index >= marker.start && segment.index < marker.end) {
+      if (segment.index === marker.start) {
+        // Atomic like a paste marker, while word navigation treats it as one punctuation-run unit.
+        merged.push({ segment: marker.text, index: marker.start, isWordLike: false })
+      }
+      continue
+    }
+    merged.push(segment)
+  }
+  return merged
+}
+
+function mapCursorOffsetThroughImageEdits(
+  cursorOffset: number,
+  edits: ImagePathRewriteResult['edits'],
+): number {
+  let mapped = cursorOffset
+  let shift = 0
+  for (const edit of edits) {
+    const delta = edit.replacement.length - (edit.end - edit.start)
+    if (cursorOffset >= edit.end) {
+      mapped += delta
+    } else if (cursorOffset > edit.start) {
+      mapped = edit.start + shift + edit.replacement.length
+    }
+    shift += delta
+  }
+  return mapped
 }
 
 // 使用 DSH CLI 品牌主色调 (#3377ff) + 终端默认背景 + 反色，浅色/深色终端一致清晰
@@ -308,13 +372,64 @@ export class DshEditor extends Editor {
   private maxAutocompleteRows: number
   private maxTotalRows: number
   private quoteMode: QuoteEditorMode | null = null
+  private readonly rewriteImagePaths?: (text: string) => ImagePathRewriteResult
   onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
+    this.rewriteImagePaths = options?.rewriteImagePaths
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
     this.maxTotalRows = 13
+    const internals = this as unknown as EditorInternals
+    const baseSegment = internals.segment.bind(this)
+    internals.segment = (text, mode) => mergeImagePlaceholderSegments(text, baseSegment(text, mode))
+  }
+
+  override handleInput(data: string): void {
+    const before = this.getText()
+    super.handleInput(data)
+    if (this.getText() !== before) this.rewriteImagePlaceholdersInState()
+  }
+
+  override setText(text: string): void {
+    super.setText(text)
+    this.rewriteImagePlaceholdersInState()
+  }
+
+  override insertTextAtCursor(text: string): void {
+    super.insertTextAtCursor(text)
+    this.rewriteImagePlaceholdersInState()
+  }
+
+  private rewriteImagePlaceholdersInState(): void {
+    if (this.rewriteImagePaths === undefined || this.quoteMode !== null) return
+    const before = this.getText()
+    if (before.length === 0) return
+    const result = this.rewriteImagePaths(before)
+    if (result.edits.length === 0 || result.text === before) return
+    const internals = this as unknown as EditorInternals
+    const state = internals.state
+    let cursorOffset = state.cursorCol
+    for (let line = 0; line < state.cursorLine; line += 1) {
+      cursorOffset += (state.lines[line] ?? '').length + 1
+    }
+    cursorOffset = mapCursorOffsetThroughImageEdits(cursorOffset, result.edits)
+    const lines = result.text.split('\n')
+    let cursorLine = 0
+    let cursorCol = Math.max(0, cursorOffset)
+    while (cursorLine < lines.length - 1 && cursorCol > (lines[cursorLine] ?? '').length) {
+      cursorCol -= (lines[cursorLine] ?? '').length + 1
+      cursorLine += 1
+    }
+    state.lines = lines
+    state.cursorLine = cursorLine
+    state.cursorCol = Math.min(cursorCol, (lines[cursorLine] ?? '').length)
+    internals.preferredVisualCol = null
+    internals.snappedFromCursorCol = null
+    if (this.isShowingAutocomplete()) this.closeAutocomplete()
+    this.onChange?.(this.getText())
+    this.tui.requestRender()
   }
 
   setQuoteMode(mode: QuoteEditorMode | null): void {

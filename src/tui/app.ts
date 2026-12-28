@@ -49,7 +49,7 @@ import {
   imagePlaceholder,
   parseImageMapBlock,
 } from '../protocol/image-refs.js'
-import { scanImagePathSpans } from './image-input.js'
+import { scanImagePathSpans, type ImagePathRewriteResult } from './image-input.js'
 import { ProcessInspectorController } from './process-inspector.js'
 import {
   AboutScreenController,
@@ -204,6 +204,7 @@ export class DshTuiApp {
   private activeOverlay: SelectOverlayController | null = null
   private readonly sessionHistory: QuoteHistoryMessage[] = []
   private readonly imageCatalog = new Map<number, string>()
+  private readonly draftImageIndexes = new Set<number>()
   private nextImageNumber = 1
   private imagePathsExpanded = false
   private activeHistoryAssistant: QuoteHistoryMessage | null = null
@@ -286,7 +287,10 @@ export class DshTuiApp {
       this.appendResumeHistory(initialSession.history)
     }
 
-    this.editor = new DshEditor(this.tui, editorTheme, { paddingX: 1 })
+    this.editor = new DshEditor(this.tui, editorTheme, {
+      paddingX: 1,
+      rewriteImagePaths: (text) => this.rewriteLiveImagePaths(text),
+    })
     this.quoteStore.onChange = () => {
       this.syncQuoteBadge()
       if (!this.splitActive && !this.disposed) this.scheduleRender()
@@ -1232,6 +1236,7 @@ export class DshTuiApp {
 
   private resetImageCatalog(): void {
     this.imageCatalog.clear()
+    this.draftImageIndexes.clear()
     this.nextImageNumber = 1
     this.imagePathsExpanded = false
     this.transcript.setImagePathsExpanded(false)
@@ -1272,58 +1277,83 @@ export class DshTuiApp {
     this.scheduleRender()
   }
 
-  private imagesBlockedForCurrentModel(text: string, hint = '当前模型不支持图片输入 · 已保留草稿'): boolean {
-    if (this.currentModelAcceptsImages()) return false
-    const spans = scanImagePathSpans(text, {
+  private imageScanOptions(): { cwd: string; homeDir?: string } {
+    return {
       cwd: this.currentStatus.cwd,
       ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
-    })
-    if (spans.length === 0) return false
+    }
+  }
+
+  private allocateImageReference(imagePath: string): ImageReference {
+    const index = this.nextImageNumber
+    this.nextImageNumber += 1
+    this.imageCatalog.set(index, imagePath)
+    this.draftImageIndexes.add(index)
+    return { index, path: imagePath }
+  }
+
+  private hasDraftImageReference(text: string): boolean {
+    return extractImageReferenceIndexes(text).some((index) => this.draftImageIndexes.has(index))
+  }
+
+  private imagesBlockedForCurrentModel(text: string, hint = '当前模型不支持图片输入 · 已保留草稿'): boolean {
+    if (this.currentModelAcceptsImages()) return false
+    if (!this.hasDraftImageReference(text) && scanImagePathSpans(text, this.imageScanOptions()).length === 0) {
+      return false
+    }
     this.notifyImagesBlocked(hint)
     return true
   }
 
-  private rewriteDraftImagePaths(text: string): { text: string; images: ImageReference[] } {
-    const spans = scanImagePathSpans(text, {
-      cwd: this.currentStatus.cwd,
-      ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
-    })
-    if (spans.length === 0) return { text, images: [] }
+  private rewriteLiveImagePaths(text: string): ImagePathRewriteResult & { images: ImageReference[] } {
+    if (text.length === 0) return { text, edits: [], images: [] }
+    const spans = scanImagePathSpans(text, this.imageScanOptions())
+    if (spans.length === 0) return { text, edits: [], images: [] }
+    const edits: ImagePathRewriteResult['edits'] = []
     const images: ImageReference[] = []
     let out = ''
     let cursor = 0
     for (const span of spans) {
-      const index = this.nextImageNumber
-      this.nextImageNumber += 1
-      this.imageCatalog.set(index, span.path)
-      images.push({ index, path: span.path })
-      out += text.slice(cursor, span.start) + imagePlaceholder(index)
+      const image = this.allocateImageReference(span.path)
+      const replacement = imagePlaceholder(image.index)
+      images.push(image)
+      edits.push({ start: span.start, end: span.end, replacement })
+      out += text.slice(cursor, span.start) + replacement
       cursor = span.end
     }
     out += text.slice(cursor)
-    return { text: out, images }
+    return { text: out, edits, images }
+  }
+
+  private rewriteDraftImagePaths(text: string): { text: string; images: ImageReference[] } {
+    const rewritten = this.rewriteLiveImagePaths(text)
+    return { text: rewritten.text, images: rewritten.images }
   }
 
   private buildFollowUpItem(text: string, files: string[], newImages: readonly ImageReference[]): FollowUpItem {
-    const attached = new Set(newImages.map((image) => image.index))
     const entries: ImageMapEntry[] = []
+    const attachedImages: ImageReference[] = []
     const seen = new Set<number>()
     for (const index of extractImageReferenceIndexes(text)) {
       const imagePath = this.imageCatalog.get(index)
       if (imagePath === undefined || seen.has(index)) continue
       seen.add(index)
-      entries.push({ index, path: imagePath, attached: attached.has(index) })
+      const attached = this.draftImageIndexes.delete(index)
+      entries.push({ index, path: imagePath, attached })
+      if (attached) attachedImages.push({ index, path: imagePath })
     }
     for (const image of newImages) {
       if (seen.has(image.index)) continue
       seen.add(image.index)
+      this.draftImageIndexes.delete(image.index)
       entries.push({ index: image.index, path: image.path, attached: true })
+      attachedImages.push({ index: image.index, path: image.path })
     }
     return {
       text,
       modelText: appendImageMapBlock(text, entries),
       files,
-      images: [...newImages],
+      images: attachedImages,
       displayImages: entries.map((entry) => ({ index: entry.index, path: entry.path })),
     }
   }
@@ -1336,6 +1366,16 @@ export class DshTuiApp {
     }
     this.imagePathsExpanded = !this.imagePathsExpanded
     this.transcript.setImagePathsExpanded(this.imagePathsExpanded)
+    if (this.imagePathsExpanded) {
+      const editorDrafts = extractImageReferenceIndexes(this.editor.getText())
+        .filter((index) => this.draftImageIndexes.has(index) && this.imageCatalog.has(index))
+      if (editorDrafts.length > 0) {
+        const draftList = editorDrafts
+          .map((index) => `${imagePlaceholder(index)} ${this.imageCatalog.get(index) ?? ''}`)
+          .join(' · ')
+        this.transcript.appendNotice(`草稿图片原始路径: ${draftList}`)
+      }
+    }
     this.hintBar.setHint(
       this.imagePathsExpanded ? '已展开图片原始路径 · Ctrl+O 收起' : '已收起图片原始路径 · Ctrl+O 展开',
     )
