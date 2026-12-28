@@ -23,6 +23,22 @@ export interface ScanImagePathOptions {
   homeDir?: string
 }
 
+export interface ImagePathEdit {
+  /** Start offset in the original text. */
+  start: number
+  /** End offset in the original text (exclusive). */
+  end: number
+  /** Placeholder text replacing the path span. */
+  replacement: string
+}
+
+export interface ImagePathRewriteResult {
+  /** Text after image paths are replaced with placeholders. */
+  text: string
+  /** Applied replacements in ascending offset order; empty when nothing changed. */
+  edits: ImagePathEdit[]
+}
+
 interface LineToken {
   start: number
   end: number
