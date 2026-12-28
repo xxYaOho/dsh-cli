@@ -11,6 +11,8 @@ import {
   type OverlayOptions,
   type SelectItem,
   type TUI,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type {
@@ -526,6 +528,71 @@ interface ModelRowEntry {
   providerId: string
   providerLabel: string
   model: ProviderModelEntry
+  searchText: string
+}
+
+interface TabHitSpan {
+  start: number
+  end: number
+  tabIndex?: number
+  action?: 'prev' | 'next'
+}
+
+interface TabRowEntry {
+  index: number
+  label: string
+}
+
+function composeTabRowLayout(
+  entries: readonly TabRowEntry[],
+  activeIndex: number,
+  showPrev: boolean,
+  showNext: boolean,
+): { line: string; spans: TabHitSpan[]; width: number } {
+  let line = ''
+  let cursor = 0
+  const spans: TabHitSpan[] = []
+  const append = (plain: string, styled: string, span?: Omit<TabHitSpan, 'start' | 'end'>): void => {
+    const width = visibleWidth(plain)
+    if (span) spans.push({ ...span, start: cursor, end: cursor + width })
+    line += styled
+    cursor += width
+  }
+  append(' ', ' ')
+  if (showPrev) {
+    append('‹', semantic.muted('‹'), { action: 'prev' })
+    append(' ', ' ')
+  }
+  for (let i = 0; i < entries.length; i += 1) {
+    const entry = entries[i]!
+    if (i > 0) append(' ', ' ')
+    const plain = ` ${entry.label} `
+    const styled = entry.index === activeIndex
+      ? paintTruecolor(plain, { color: '#ffffff', bg: BRAND_BLUE, bold: true })
+      : semantic.muted(plain)
+    append(plain, styled, { tabIndex: entry.index })
+  }
+  if (showNext) {
+    append('›', semantic.muted('›'), { action: 'next' })
+  }
+  return { line, spans, width: cursor }
+}
+
+function tailTruncateVisible(text: string, maxWidth: number): string {
+  if (maxWidth <= 0) return ''
+  if (visibleWidth(text) <= maxWidth) return text
+  if (maxWidth === 1) return '…'
+  const chars = Array.from(text)
+  let tail = ''
+  let width = 0
+  for (let i = chars.length - 1; i >= 0; i -= 1) {
+    const ch = chars[i]!
+    const chWidth = visibleWidth(ch)
+    if (width + chWidth > maxWidth - 1) break
+    tail = ch + tail
+    width += chWidth
+  }
+  return `…${tail}`
 }
 
 class ModelSelectorComponent implements SelectListLike {
@@ -535,7 +602,10 @@ class ModelSelectorComponent implements SelectListLike {
   private readonly providerTabs: Array<{ id: string | null; label: string }> = []
   private activeTabIndex = 0
   private selectedRowIndex = 0
+  private query = ''
   private effortByModelKey = new Map<string, number>()
+  private tabHitSpans: TabHitSpan[] = []
+  private tabRowLineIndex = -1
 
   constructor(
     init: RuntimeInitResult,
@@ -555,10 +625,12 @@ class ModelSelectorComponent implements SelectListLike {
     }
     for (const p of this.allProviders) {
       for (const m of p.models) {
+        const providerLabel = p.displayName ?? p.id
         this.allRows.push({
           providerId: p.id,
-          providerLabel: p.displayName ?? p.id,
+          providerLabel,
           model: m,
+          searchText: [p.id, providerLabel, m.id, m.name].join(' ').toLowerCase(),
         })
         const efforts = m.reasoning?.efforts ?? []
         if (efforts.length > 0) {
@@ -575,10 +647,22 @@ class ModelSelectorComponent implements SelectListLike {
     if (curIdx >= 0) this.selectedRowIndex = curIdx
   }
 
+  private matchesQuery(row: ModelRowEntry): boolean {
+    const tokens = this.query.toLowerCase().split(/\s+/).filter((token) => token.length > 0)
+    if (tokens.length === 0) return true
+    return tokens.every((token) => row.searchText.includes(token))
+  }
+
   private visibleRows(): ModelRowEntry[] {
     const tab = this.providerTabs[this.activeTabIndex]
-    if (!tab || tab.id === null) return this.allRows
-    return this.allRows.filter((r) => r.providerId === tab.id)
+    return this.allRows.filter((row) => {
+      if (tab && tab.id !== null && row.providerId !== tab.id) return false
+      return this.matchesQuery(row)
+    })
+  }
+
+  private rowKey(row: ModelRowEntry): string {
+    return `${row.providerId}\u0000${row.model.id}`
   }
 
   private currentRow(): ModelRowEntry | undefined {
@@ -586,6 +670,43 @@ class ModelSelectorComponent implements SelectListLike {
     if (rows.length === 0) return undefined
     const safeIdx = Math.max(0, Math.min(rows.length - 1, this.selectedRowIndex))
     return rows[safeIdx]
+  }
+
+  private reseatSelection(preferKey: string | null): void {
+    const rows = this.visibleRows()
+    if (rows.length === 0) {
+      this.selectedRowIndex = 0
+      return
+    }
+    if (preferKey) {
+      const idx = rows.findIndex((row) => this.rowKey(row) === preferKey)
+      if (idx >= 0) {
+        this.selectedRowIndex = idx
+        return
+      }
+    }
+    this.selectedRowIndex = 0
+  }
+
+  private setQuery(next: string): void {
+    if (next === this.query) return
+    const active = this.currentRow()
+    this.query = next
+    this.reseatSelection(active ? this.rowKey(active) : null)
+  }
+
+  private setActiveTab(index: number): void {
+    if (this.providerTabs.length <= 1) return
+    const len = this.providerTabs.length
+    const next = ((index % len) + len) % len
+    if (next === this.activeTabIndex) return
+    const active = this.currentRow()
+    this.activeTabIndex = next
+    this.reseatSelection(active ? this.rowKey(active) : null)
+  }
+
+  private cycleTab(delta: number): void {
+    this.setActiveTab(this.activeTabIndex + delta)
   }
 
   getSelectedItem(): SelectItem | null {
@@ -609,94 +730,296 @@ class ModelSelectorComponent implements SelectListLike {
       this.callbacks.onCancel()
       return
     }
-    if (matchesKey(data, 'tab') && this.providerTabs.length > 1) {
-      this.activeTabIndex = (this.activeTabIndex + 1) % this.providerTabs.length
-      this.selectedRowIndex = 0
+    if (matchesKey(data, 'tab')) {
+      this.cycleTab(1)
       return
     }
     const rows = this.visibleRows()
-    if (matchesKey(data, 'up') || data === 'k') {
+    if (matchesKey(data, 'up')) {
       if (rows.length > 0) {
         this.selectedRowIndex = (this.selectedRowIndex - 1 + rows.length) % rows.length
       }
       return
     }
-    if (matchesKey(data, 'down') || data === 'j') {
+    if (matchesKey(data, 'down')) {
       if (rows.length > 0) {
         this.selectedRowIndex = (this.selectedRowIndex + 1) % rows.length
       }
       return
     }
     const active = this.currentRow()
-    if (active && (matchesKey(data, 'left') || matchesKey(data, 'right'))) {
-      const efforts = active.model.reasoning?.efforts ?? []
-      if (efforts.length > 0) {
-        const key = `${active.providerId}/${active.model.id}`
-        const cur = this.effortByModelKey.get(key) ?? 0
-        const next = matchesKey(data, 'left')
-          ? Math.max(0, cur - 1)
-          : Math.min(efforts.length - 1, cur + 1)
-        this.effortByModelKey.set(key, next)
+    if (matchesKey(data, 'left') || matchesKey(data, 'right')) {
+      if (active) {
+        const efforts = active.model.reasoning?.efforts ?? []
+        if (efforts.length > 0) {
+          const key = `${active.providerId}/${active.model.id}`
+          const cur = this.effortByModelKey.get(key) ?? 0
+          const next = matchesKey(data, 'left')
+            ? Math.max(0, cur - 1)
+            : Math.min(efforts.length - 1, cur + 1)
+          this.effortByModelKey.set(key, next)
+        }
       }
       return
     }
-    if (matchesKey(data, 'enter') && active) {
-      const efforts = active.model.reasoning?.efforts ?? []
-      const key = `${active.providerId}/${active.model.id}`
-      const effortIdx = this.effortByModelKey.get(key)
-      const chosenEffort = effortIdx !== undefined ? efforts[effortIdx]?.id : undefined
-      this.callbacks.onSelect({
-        provider: active.providerId,
-        model: active.model.id,
-        ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
-      })
+    if (matchesKey(data, 'enter')) {
+      if (active) {
+        const efforts = active.model.reasoning?.efforts ?? []
+        const key = `${active.providerId}/${active.model.id}`
+        const effortIdx = this.effortByModelKey.get(key)
+        const chosenEffort = effortIdx !== undefined ? efforts[effortIdx]?.id : undefined
+        this.callbacks.onSelect({
+          provider: active.providerId,
+          model: active.model.id,
+          ...(chosenEffort !== undefined ? { effort: chosenEffort } : {}),
+        })
+      }
+      return
     }
+    if (matchesKey(data, 'backspace') || data === '\x7f' || data === '\b') {
+      if (this.query.length > 0) {
+        this.setQuery(Array.from(this.query).slice(0, -1).join(''))
+      }
+      return
+    }
+    const decoded = decodePrintableKey(data) ?? plainPrintableText(data)
+    const printable = decoded?.replace(/[\x00-\x1f\x7f]/g, '') ?? ''
+    if (printable.length > 0) {
+      this.setQuery(this.query + printable)
+    }
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (event.button !== 'left') return undefined
+    if (event.type !== 'press' && event.type !== 'click') return undefined
+    if (this.tabRowLineIndex < 0 || event.y !== this.tabRowLineIndex) return undefined
+    const span = this.tabHitSpans.find((candidate) => event.x >= candidate.start && event.x < candidate.end)
+    if (!span) return undefined
+    if (event.type === 'press') return { handled: true, render: false }
+    if (span.action === 'prev') {
+      this.cycleTab(-1)
+      return { handled: true, render: true }
+    }
+    if (span.action === 'next') {
+      this.cycleTab(1)
+      return { handled: true, render: true }
+    }
+    if (span.tabIndex !== undefined) {
+      this.setActiveTab(span.tabIndex)
+      return { handled: true, render: true }
+    }
+    return undefined
   }
 
   invalidate(): void {}
 
+  private buildTabRow(lineBudget: number): { line: string; spans: TabHitSpan[] } {
+    const tabs = this.providerTabs
+    const entries: TabRowEntry[] = tabs.map((tab, index) => ({ index, label: tab.label }))
+    const full = composeTabRowLayout(entries, this.activeTabIndex, false, false)
+    if (full.width <= lineBudget) return full
+    for (const cap of [16, 12, 10, 8, 6]) {
+      const capped: TabRowEntry[] = tabs.map((tab, index) => ({
+        index,
+        label: truncateToWidth(tab.label, cap, '…'),
+      }))
+      const layout = composeTabRowLayout(capped, this.activeTabIndex, false, false)
+      if (layout.width <= lineBudget) return layout
+    }
+    const last = tabs.length - 1
+    let lo = this.activeTabIndex
+    let hi = this.activeTabIndex
+    const make = (l: number, h: number, cap: number): { line: string; spans: TabHitSpan[]; width: number } => {
+      const windowEntries: TabRowEntry[] = []
+      for (let i = l; i <= h; i += 1) {
+        windowEntries.push({
+          index: i,
+          label: truncateToWidth(tabs[i]!.label, Math.max(1, cap), '…'),
+        })
+      }
+      return composeTabRowLayout(windowEntries, this.activeTabIndex, l > 0, h < last)
+    }
+    let cap = 12
+    while (cap > 1 && make(lo, hi, cap).width > lineBudget) cap -= 1
+    let layout = make(lo, hi, cap)
+    if (layout.width > lineBudget) {
+      const maxLabelWidth = Math.max(0, lineBudget - 2)
+      if (maxLabelWidth < 1) return { line: '', spans: [] }
+      const label = truncateToWidth(tabs[this.activeTabIndex]!.label, maxLabelWidth, '…')
+      const plain = ` ${label} `
+      const styled = paintTruecolor(plain, { color: '#ffffff', bg: BRAND_BLUE, bold: true })
+      return {
+        line: styled,
+        spans: [{ start: 1, end: 1 + visibleWidth(label), tabIndex: this.activeTabIndex }],
+      }
+    }
+    let expanded = true
+    while (expanded) {
+      expanded = false
+      if (hi < last) {
+        const candidate = make(lo, hi + 1, cap)
+        if (candidate.width <= lineBudget) {
+          hi += 1
+          layout = candidate
+          expanded = true
+        }
+      }
+      if (lo > 0) {
+        const candidate = make(lo - 1, hi, cap)
+        if (candidate.width <= lineBudget) {
+          lo -= 1
+          layout = candidate
+          expanded = true
+        }
+      }
+    }
+    return layout
+  }
+
+  private renderQueryTail(avail: number): string {
+    const cursor = paintTruecolor('▌', { color: BRAND_BLUE })
+    if (avail <= 0) return ''
+    if (this.query.length === 0) return cursor
+    if (avail === 1) return tailTruncateVisible(this.query, 1)
+    const room = avail - 1
+    const shown = visibleWidth(this.query) <= room ? this.query : tailTruncateVisible(this.query, room)
+    return `${shown}${cursor}`
+  }
+
+  private renderSearchRow(lineBudget: number): string {
+    const zh = this.locale === 'zh'
+    const label = zh ? '检索:' : 'Search:'
+    const placeholder = zh ? '输入关键词筛选' : 'Type to filter'
+    const fullPrefixPlain = ` ${label} `
+    const useFull = lineBudget >= 24 && lineBudget > visibleWidth(fullPrefixPlain)
+    const prefixPlain = useFull ? fullPrefixPlain : ' > '
+    const prefixStyled = useFull
+      ? ` ${paintTruecolor(label, { color: BRAND_BLUE, bold: true })} `
+      : ` ${paintTruecolor('>', { color: BRAND_BLUE, bold: true })} `
+    const avail = Math.max(0, lineBudget - visibleWidth(prefixPlain))
+    if (avail <= 0) return truncateToWidth(prefixStyled, lineBudget, '')
+    if (this.query.length === 0) {
+      if (!useFull) return `${prefixStyled}${paintTruecolor('▌', { color: BRAND_BLUE })}`
+      const text = truncateToWidth(placeholder, Math.max(1, avail - 1), '…')
+      return `${prefixStyled}${paintTruecolor('▌', { color: BRAND_BLUE })}${semantic.muted(text)}`
+    }
+    return prefixStyled + this.renderQueryTail(avail)
+  }
+
+  private buildHint(hasEfforts: boolean, lineBudget: number): string {
+    const zh = this.locale === 'zh'
+    const parts: Array<{ key: string; text: string }> = []
+    if (this.providerTabs.length > 1) {
+      parts.push({ key: 'tab', text: zh ? 'Tab 切换提供商' : 'Tab switch provider' })
+    }
+    parts.push({ key: 'nav', text: zh ? '↑↓ 选择' : '↑↓ navigate' })
+    parts.push({ key: 'search', text: zh ? '输入关键词筛选' : 'type to filter' })
+    if (this.query.length > 0) {
+      parts.push({ key: 'backspace', text: zh ? '退格清空' : 'Backspace clear' })
+    }
+    if (hasEfforts) parts.push({ key: 'effort', text: zh ? '←→ 调整推理强度' : '←→ effort' })
+    parts.push({ key: 'enter', text: zh ? 'Enter 确认' : 'Enter select' })
+    parts.push({ key: 'esc', text: zh ? 'Esc 取消' : 'Esc cancel' })
+    const dropOrder = ['search', 'backspace', 'effort', 'nav', 'tab']
+    const textWidth = (list: readonly { text: string }[]): number =>
+      visibleWidth(list.map((part) => part.text).join(' · '))
+    let shown = parts
+    for (const key of dropOrder) {
+      if (textWidth(shown) <= lineBudget) break
+      if (shown.length <= 2) break
+      const next = shown.filter((part) => part.key !== key)
+      if (next.length !== shown.length && next.length >= 2) shown = next
+    }
+    return shown.map((part) => part.text).join(' · ')
+  }
+
   render(width: number): string[] {
-    const w = Math.max(20, Math.floor(width))
+    const floorWidth = Number.isFinite(width) ? Math.max(1, Math.floor(width)) : 1
+    const w = Math.max(20, floorWidth)
+    const viewWidth = Math.min(w, floorWidth)
+    const lineBudget = Math.max(1, viewWidth - 1)
     const rows = this.visibleRows()
     const safeIdx = rows.length > 0 ? Math.max(0, Math.min(rows.length - 1, this.selectedRowIndex)) : 0
     const body: string[] = []
 
     if (this.providerTabs.length > 1) {
-      const tabParts = this.providerTabs.map((tab, i) => {
-        if (i === this.activeTabIndex) {
-          return paintTruecolor(` ${tab.label} `, { color: '#ffffff', bg: BRAND_BLUE, bold: true })
+      const tabLayout = this.buildTabRow(lineBudget)
+      this.tabRowLineIndex = 4 + body.length
+      this.tabHitSpans = tabLayout.spans
+      body.push(tabLayout.line)
+    } else {
+      this.tabRowLineIndex = -1
+      this.tabHitSpans = []
+    }
+    body.push(this.renderSearchRow(lineBudget))
+    body.push('')
+
+    if (rows.length === 0) {
+      const zh = this.locale === 'zh'
+      const noMatchTitle = zh ? '没有匹配的模型' : 'No matching models'
+      const noMatchHint = this.query.length > 0
+        ? (zh ? '按退格键修改检索词' : 'Backspace to edit the search')
+        : (zh ? '当前没有可选模型' : 'No models available')
+      body.push(`  ${semantic.warning(noMatchTitle)}`)
+      body.push(`  ${semantic.muted(noMatchHint)}`)
+    } else {
+      const maxVisible = 8
+      const start = Math.max(0, Math.min(rows.length - maxVisible, safeIdx - Math.floor(maxVisible / 2)))
+      const slice = rows.slice(start, start + maxVisible)
+      const contentBudget = Math.max(1, lineBudget - 3)
+      const maxNameWidth = slice.reduce((m, r) => Math.max(m, visibleWidth(r.model.id)), 6)
+      const compactRows = lineBudget < 48
+      const nameCol = compactRows
+        ? Math.max(4, Math.min(maxNameWidth, Math.floor(contentBudget * 0.55)))
+        : Math.min(Math.max(18, Math.floor(w * 0.45)), Math.max(14, maxNameWidth))
+
+      for (let i = 0; i < slice.length; i++) {
+        const row = slice[i]!
+        const absIdx = start + i
+        const isSel = absIdx === safeIdx
+        const isCur = row.providerId === this.current.provider && row.model.id === this.current.model
+        const prefix = isSel ? paintTruecolor(' ❯ ', { color: BRAND_BLUE, bold: true }) : '   '
+        const styledName = (text: string): string =>
+          isSel ? paintTruecolor(text, { color: BRAND_BLUE, bold: true }) : text
+        const badgePlain = isCur ? ' ← current' : ''
+        if (compactRows) {
+          if (isCur) {
+            const badgeWidth = visibleWidth(badgePlain)
+            if (contentBudget >= badgeWidth + 4) {
+              const nameBudget = contentBudget - badgeWidth
+              const nameText = truncateToWidth(row.model.id, nameBudget, '…')
+              const pad = ' '.repeat(Math.max(0, nameBudget - visibleWidth(nameText)))
+              body.push(`${prefix}${styledName(nameText)}${pad}${semantic.success(badgePlain)}`)
+              continue
+            }
+            body.push(`${prefix}${styledName(truncateToWidth(row.model.id, contentBudget, '…'))}`)
+            continue
+          }
+          const providerBudget = contentBudget - nameCol - 2
+          if (providerBudget < 4) {
+            body.push(`${prefix}${styledName(truncateToWidth(row.model.id, contentBudget, '…'))}`)
+            continue
+          }
+          const nameText = truncateToWidth(row.model.id, nameCol, '…')
+          const pad = ' '.repeat(Math.max(0, nameCol - visibleWidth(nameText) + 2))
+          const providerText = semantic.muted(truncateToWidth(row.providerLabel, providerBudget, '…'))
+          body.push(`${prefix}${styledName(nameText)}${pad}${providerText}`)
+          continue
         }
-        return semantic.muted(` ${tab.label} `)
-      })
-      body.push(` ${tabParts.join(' ')}`)
-      body.push('')
-    }
+        const nameText = truncateToWidth(row.model.id, nameCol, '…')
+        const pad = ' '.repeat(Math.max(2, nameCol - visibleWidth(nameText) + 4))
+        const used = 3 + visibleWidth(nameText) + visibleWidth(pad)
+        const remaining = Math.max(0, lineBudget - used)
+        const badgeWidth = visibleWidth(badgePlain)
+        const reserveBadge = isCur && remaining >= badgeWidth
+        const providerBudget = reserveBadge ? remaining - badgeWidth : remaining
+        const providerText = providerBudget >= 1
+          ? semantic.muted(truncateToWidth(row.providerLabel, providerBudget, '…'))
+          : ''
+        const badge = reserveBadge ? semantic.success(badgePlain) : ''
+        body.push(`${prefix}${styledName(nameText)}${pad}${providerText}${badge}`)
+      }
 
-    const maxVisible = 8
-    const start = Math.max(0, Math.min(rows.length - maxVisible, safeIdx - Math.floor(maxVisible / 2)))
-    const slice = rows.slice(start, start + maxVisible)
-    const maxModelCol = Math.min(
-      Math.max(18, Math.floor(w * 0.45)),
-      slice.reduce((m, r) => Math.max(m, visibleWidth(r.model.id)), 14),
-    )
-
-    for (let i = 0; i < slice.length; i++) {
-      const row = slice[i]!
-      const absIdx = start + i
-      const isSel = absIdx === safeIdx
-      const isCur = row.providerId === this.current.provider && row.model.id === this.current.model
-      const prefix = isSel ? paintTruecolor(' ❯ ', { color: BRAND_BLUE, bold: true }) : '   '
-      const nameText = truncateToWidth(row.model.id, maxModelCol, '…')
-      const pad = ' '.repeat(Math.max(2, maxModelCol - visibleWidth(nameText) + 4))
-      const styledName = isSel
-        ? paintTruecolor(nameText, { color: BRAND_BLUE, bold: true })
-        : nameText
-      const providerText = semantic.muted(row.providerLabel)
-      const currentBadge = isCur ? ` ${semantic.success('← current')}` : ''
-      body.push(`${prefix}${styledName}${pad}${providerText}${currentBadge}`)
-    }
-
-    if (rows.length > maxVisible) {
       body.push(`   ${semantic.muted(`(${safeIdx + 1}/${rows.length})`)}`)
     }
 
@@ -712,17 +1035,11 @@ class ModelSelectorComponent implements SelectListLike {
     }
 
     const title = this.locale === 'zh' ? '选择模型' : 'Select a model'
-    const hintParts = [
-      ...(this.providerTabs.length > 1 ? [this.locale === 'zh' ? 'Tab 切换提供商' : 'Tab switch provider'] : []),
-      this.locale === 'zh' ? '↑↓ 选择' : '↑↓ navigate',
-      ...(efforts.length > 0 ? [this.locale === 'zh' ? '←→ 调整推理强度' : '←→ effort'] : []),
-      this.locale === 'zh' ? 'Enter 确认' : 'Enter select',
-      this.locale === 'zh' ? 'Esc 取消' : 'Esc cancel',
-    ]
+    const hint = this.buildHint(efforts.length > 0, Math.max(1, viewWidth - 2))
 
     return fitLinesToWidth(wrapPanel(w, {
       title,
-      hint: hintParts.join(' · '),
+      hint,
       body,
     }), width)
   }
@@ -801,7 +1118,7 @@ export function showModelSelector(
       onCancel?.()
     },
   })
-  ctrl = mountOverlay(tui, view, 22)
+  ctrl = mountOverlay(tui, view, 24)
   return ctrl
 }
 
