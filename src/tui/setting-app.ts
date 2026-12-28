@@ -19,7 +19,12 @@ import {
   type Terminal,
 } from '@earendil-works/pi-tui'
 import { openUrlInBrowser } from '../cli/browser-open.js'
+import {
+  formatAccountPhaseLabel,
+  formatAccountStatusLabel,
+} from '../cli/i18n.js'
 import { deriveProviderApiKeyEnv } from '../cli/settings-store.js'
+import type { UiLocale } from '../protocol/locale.js'
 import {
   PI_AI_PROTOCOL_OPTIONS,
   type AccountAttemptSnapshot,
@@ -39,7 +44,10 @@ import {
   type SettingsModelEntry,
   type SettingsProviderConfig,
 } from '../protocol/types.js'
+import { createSettingCopy, type SettingCopy } from './setting-copy.js'
 import { selectListTheme, semantic } from './theme.js'
+
+export { formatAccountPhaseLabel, formatAccountStatusLabel }
 
 export interface SettingPathEntry {
   group: string
@@ -52,6 +60,7 @@ export interface SettingPathEntry {
 export interface SettingAppContext {
   version: string
   initialSection: SettingSection
+  locale?: UiLocale
   settingsPath: string
   homeDir?: string
   settings: DshCliSettings
@@ -108,25 +117,36 @@ const DEFAULT_KEY_ENV_BY_PROVIDER: Record<string, string> = {
   groq: 'GROQ_API_KEY',
 }
 
-const DEFAULT_MODES = [
-  { id: 'standard', label: 'standard', description: '默认完整编码套件（文件、终端、技能、Plan）' },
-  { id: 'ptc', label: 'ptc', description: '标准能力 + 批量工具代码编排' },
-  { id: 'chat', label: 'chat', description: '纯对话与联网搜索，不读写本地文件' },
-  { id: 'minimal', label: 'minimal', description: '持久终端与读图基础套件' },
-]
+function defaultModes(copy: SettingCopy) {
+  return [
+    { id: 'standard', label: 'standard', description: copy('mode.standardDesc') },
+    { id: 'ptc', label: 'ptc', description: copy('mode.ptcDesc') },
+    { id: 'chat', label: 'chat', description: copy('mode.chatDesc') },
+    { id: 'minimal', label: 'minimal', description: copy('mode.minimalDesc') },
+  ]
+}
 
-const DEFAULT_PERMISSIONS = [
-  { value: 'read-only', label: 'read-only', description: '只读模式（写操作与命令需审批）' },
-  { value: 'workspace-write', label: 'workspace-write', description: '工作区可写（越界与危险命令需审批）' },
-  { value: 'auto', label: 'auto', description: '自动审校（由 auto-review 自动判断）' },
-  { value: 'danger-full-access', label: 'danger-full-access', description: '完全权限（跳过审批，谨慎使用）' },
-]
+function defaultPermissions(copy: SettingCopy) {
+  return [
+    { value: 'read-only', label: 'read-only', description: copy('permission.readOnlyDesc') },
+    { value: 'workspace-write', label: 'workspace-write', description: copy('permission.workspaceWriteDesc') },
+    { value: 'auto', label: 'auto', description: copy('permission.autoDesc') },
+    { value: 'danger-full-access', label: 'danger-full-access', description: copy('permission.dangerDesc') },
+  ]
+}
 
-const REASONING_PRESETS: Array<{ value: string; label: string; description: string; efforts: PiAiThinkingLevel[] | false }> = [
-  { value: 'standard', label: 'low, medium, high', description: '常规推理模型默认档位', efforts: ['low', 'medium', 'high'] },
-  { value: 'extended', label: 'off, low, medium, high, max', description: '含关闭与最高档位', efforts: ['off', 'low', 'medium', 'high', 'max'] },
-  { value: 'none', label: '禁用推理 (false)', description: '非推理模型，不展示 effort 选项', efforts: false },
-]
+function reasoningPresets(copy: SettingCopy): Array<{
+  value: string
+  label: string
+  description: string
+  efforts: PiAiThinkingLevel[] | false
+}> {
+  return [
+    { value: 'standard', label: 'low, medium, high', description: copy('reasoning.standardDesc'), efforts: ['low', 'medium', 'high'] },
+    { value: 'extended', label: 'off, low, medium, high, max', description: copy('reasoning.extendedDesc'), efforts: ['off', 'low', 'medium', 'high', 'max'] },
+    { value: 'none', label: copy('reasoning.noneLabel'), description: copy('reasoning.noneDesc'), efforts: false },
+  ]
+}
 
 const PROVIDER_ID_RE = /^[a-z][a-z0-9-]*$/
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
@@ -148,63 +168,6 @@ function abbreviateHome(fullPath: string, homeDir?: string): string {
 
 function defaultEnvForProvider(providerId: string): string {
   return DEFAULT_KEY_ENV_BY_PROVIDER[providerId] ?? deriveProviderApiKeyEnv(providerId)
-}
-
-export function formatAccountStatusLabel(state: AccountStateResult | null | undefined): string {
-  if (!state) return '状态未知'
-  if (state.status !== 'credential-stored') return '未登录'
-  const name = state.profile?.name ?? ''
-  const contact = state.profile?.contact ?? ''
-  const detail = [name, contact].filter(Boolean).join(' · ')
-  return detail ? `已登录（${detail}）` : '已登录'
-}
-
-export function formatAccountPhaseLabel(
-  phase: AccountAttemptSnapshot['phase'] | undefined,
-  locale: 'zh' | 'en' = 'zh',
-): string {
-  if (locale === 'en') {
-    switch (phase) {
-      case 'initializing':
-        return 'Initializing authorization'
-      case 'waiting-browser':
-        return 'Waiting for browser authorization'
-      case 'exchanging':
-        return 'Exchanging tokens'
-      case 'committing':
-        return 'Saving credentials'
-      case 'succeeded':
-        return 'Signed in'
-      case 'cancelled':
-        return 'Cancelled'
-      case 'expired':
-        return 'Authorization expired'
-      case 'failed':
-        return 'Sign-in failed'
-      default:
-        return 'Preparing'
-    }
-  }
-  switch (phase) {
-    case 'initializing':
-      return '初始化授权流程'
-    case 'waiting-browser':
-      return '等待浏览器授权'
-    case 'exchanging':
-      return '正在交换令牌'
-    case 'committing':
-      return '正在写入凭据'
-    case 'succeeded':
-      return '登录成功'
-    case 'cancelled':
-      return '已取消'
-    case 'expired':
-      return '登录已过期'
-    case 'failed':
-      return '登录失败'
-    default:
-      return '准备中'
-  }
 }
 
 function isTerminalAccountPhase(phase: AccountAttemptSnapshot['phase']): boolean {
@@ -346,14 +309,20 @@ export function startAccountSignInFlow(
   }
 }
 
-function formatCredentialBadge(info: CredentialDescribeItem | undefined, apiKeyEnv: string | undefined): string {
-  if (!apiKeyEnv) return 'key: ambient'
-  if (!info) return `key: ${apiKeyEnv}`
-  if (!info.configured) return `key: missing (${apiKeyEnv})`
+function formatCredentialBadge(
+  info: CredentialDescribeItem | undefined,
+  apiKeyEnv: string | undefined,
+  copy: SettingCopy,
+): string {
+  if (!apiKeyEnv) return copy('credential.badgeAmbient')
+  if (!info) return copy('credential.badgeRef', { ref: apiKeyEnv })
+  if (!info.configured) return copy('credential.badgeMissing', { ref: apiKeyEnv })
   if (info.source === 'file') {
-    return info.masked ? `key: stored (${info.masked})` : `key: stored (${apiKeyEnv})`
+    return info.masked
+      ? copy('credential.badgeStoredMasked', { masked: info.masked })
+      : copy('credential.badgeStoredRef', { ref: apiKeyEnv })
   }
-  return `key: ${info.source ?? 'env'} (${apiKeyEnv})`
+  return copy('credential.badgeSource', { source: info.source ?? 'env', ref: apiKeyEnv })
 }
 
 function formatLayerLabel(layer: McpConfigLayer | undefined): string {
@@ -390,15 +359,21 @@ type ScreenView =
 
 export class SettingScreenView implements Component, Focusable {
   focused = false
+  private readonly copy: SettingCopy
   private list: SelectList | null = null
   private staticLines: string[] = []
   private headerTitle = 'dsc setting'
   private headerSubtitle = ''
-  private footerHint = '↑↓ 选择 · Enter 确认 · Esc 返回 · q 退出'
+  private footerHint: string
   private notice: { kind: NoticeKind; text: string } | null = null
   private textPrompt: TextInputPromptState | null = null
   private onBackAction: (() => void) | null = null
   private onQuitAction: (() => void) | null = null
+
+  constructor(copy: SettingCopy = createSettingCopy('zh')) {
+    this.copy = copy
+    this.footerHint = copy('hint.menuNav')
+  }
 
   setHandlers(handlers: { onBack: () => void; onQuit: () => void }): void {
     this.onBackAction = handlers.onBack
@@ -426,7 +401,7 @@ export class SettingScreenView implements Component, Focusable {
     this.staticLines = []
     this.headerTitle = opts.title
     this.headerSubtitle = opts.subtitle ?? ''
-    this.footerHint = opts.footerHint ?? '↑↓ 选择 · Enter 确认 · Esc 返回 · q 退出'
+    this.footerHint = opts.footerHint ?? this.copy('hint.menuNav')
     const list = new SelectList(opts.items, opts.maxVisible ?? 10, selectListTheme)
     if (opts.preselectValue !== undefined) {
       const idx = opts.items.findIndex((item) => item.value === opts.preselectValue)
@@ -448,7 +423,7 @@ export class SettingScreenView implements Component, Focusable {
     this.headerTitle = opts.title
     this.headerSubtitle = opts.subtitle ?? ''
     this.staticLines = opts.lines
-    this.footerHint = opts.footerHint ?? 'Esc 返回 · q 退出'
+    this.footerHint = opts.footerHint ?? this.copy('hint.staticBack')
   }
 
   showTextPrompt(prompt: TextInputPromptState): void {
@@ -458,8 +433,8 @@ export class SettingScreenView implements Component, Focusable {
     this.headerSubtitle = prompt.subtitle ?? ''
     this.textPrompt = { ...prompt }
     this.footerHint = prompt.allowEmpty
-      ? 'Enter 提交（留空跳过） · Backspace 删除 · Esc 取消'
-      : 'Enter 提交 · Backspace 删除 · Esc 取消'
+      ? this.copy('hint.textPromptOptional')
+      : this.copy('hint.textPrompt')
   }
 
   handleInput(data: string): void {
@@ -478,7 +453,7 @@ export class SettingScreenView implements Component, Focusable {
       if (matchesKey(data, 'enter')) {
         const trimmed = prompt.value.trim()
         if (!trimmed && !prompt.allowEmpty) {
-          this.setNotice('error', `${prompt.label} 不能为空`)
+          this.setNotice('error', this.copy('prompt.required', { label: prompt.label }))
           return
         }
         void Promise.resolve(prompt.onSubmit(trimmed))
@@ -618,6 +593,7 @@ type WizardStep =
 
 export interface CustomProviderWizardHooks {
   engine?: ClientEngine
+  locale?: UiLocale
   titlePrefix?: string
   view: WizardViewPort
   render: () => void
@@ -629,9 +605,8 @@ export interface CustomProviderWizardHooks {
   ) => Promise<DshCliSettings | void> | DshCliSettings | void
 }
 
-const WIZARD_FOOTER_MENU = '↑↓ 选择 · Enter 确认 · Esc 返回上一步 · Ctrl+C 退出'
-
 export class CustomProviderWizard {
+  private readonly copy: SettingCopy
   private draft: CustomProviderWizardDraft
   private step: WizardStep = 'id'
   private generation = 0
@@ -642,6 +617,7 @@ export class CustomProviderWizard {
   private selectedIds = new Set<string>()
 
   constructor(private readonly hooks: CustomProviderWizardHooks, draft?: CustomProviderWizardDraft) {
+    this.copy = createSettingCopy(hooks.locale ?? 'zh')
     this.draft = draft ?? {
       editing: false,
       id: '',
@@ -718,21 +694,24 @@ export class CustomProviderWizard {
     }
   }
 
-  private title(suffix: string): string {
-    return `${this.hooks.titlePrefix ?? 'dsc setting'} · Custom Provider (${this.draft.id || 'new'}) · ${suffix}`
+  private title(suffixKey: 'wizard.suffixProtocol' | 'wizard.suffixBaseUrl' | 'wizard.suffixApiKey' | 'wizard.suffixModels' | 'wizard.suffixReasoning'): string {
+    const id = this.draft.id || this.copy('wizard.newId')
+    const title = this.copy('screen.wizardTitle', { id, suffix: this.copy(suffixKey) })
+    return this.hooks.titlePrefix ? `${this.hooks.titlePrefix}${title.replace(/^dsc setting/, '')}` : title
   }
 
   private promptId(): void {
     this.step = 'id'
+    const title = this.copy('screen.wizardAdd')
     this.hooks.view.showTextPrompt({
-      title: `${this.hooks.titlePrefix ?? 'dsc setting'} · Add Custom API`,
-      subtitle: '步骤 1/6：输入小写 Provider ID（小写字母/数字/连字符，如 my-gw）',
+      title: this.hooks.titlePrefix ? `${this.hooks.titlePrefix}${title.replace(/^dsc setting/, '')}` : title,
+      subtitle: this.copy('wizard.stepIdSubtitle'),
       label: 'Provider ID',
       value: this.draft.id,
       placeholder: 'my-gw',
       onSubmit: (id) => {
         if (!PROVIDER_ID_RE.test(id)) {
-          this.hooks.view.setNotice('error', 'Provider ID 须以小写字母开头，仅含小写字母、数字和连字符')
+          this.hooks.view.setNotice('error', this.copy('wizard.idInvalid'))
           this.hooks.render()
           return
         }
@@ -749,15 +728,15 @@ export class CustomProviderWizard {
   private showProtocol(): void {
     this.step = 'protocol'
     this.hooks.view.showMenu({
-      title: this.title('Protocol'),
-      subtitle: `步骤 2/6：选择消息类型（Provider: ${this.draft.id}）`,
+      title: this.title('wizard.suffixProtocol'),
+      subtitle: this.copy('wizard.stepProtocolSubtitle', { provider: this.draft.id }),
       items: PI_AI_PROTOCOL_OPTIONS.map((o) => ({
         value: o.id,
         label: o.label,
         description: o.id,
       })),
       preselectValue: this.draft.api,
-      footerHint: WIZARD_FOOTER_MENU,
+      footerHint: this.copy('hint.wizardMenu'),
       onSelect: (item) => {
         this.draft.api = item.value
         this.hooks.view.clearNotice()
@@ -770,14 +749,14 @@ export class CustomProviderWizard {
   private promptBaseUrl(): void {
     this.step = 'baseUrl'
     this.hooks.view.showTextPrompt({
-      title: this.title('Base URL'),
-      subtitle: `步骤 3/6：输入网关地址（协议: ${this.draft.api}）`,
+      title: this.title('wizard.suffixBaseUrl'),
+      subtitle: this.copy('wizard.stepBaseUrlSubtitle', { api: this.draft.api }),
       label: 'Base URL',
       value: this.draft.baseURL,
       placeholder: 'https://api.example.com/v1',
       onSubmit: (url) => {
         if (!/^https?:\/\/\S+$/i.test(url)) {
-          this.hooks.view.setNotice('error', 'Base URL 须以 http:// 或 https:// 开头')
+          this.hooks.view.setNotice('error', this.copy('wizard.baseUrlInvalid'))
           this.hooks.render()
           return
         }
@@ -794,11 +773,11 @@ export class CustomProviderWizard {
     this.step = 'apiKey'
     this.draft.apiKeyEnv = deriveProviderApiKeyEnv(this.draft.id)
     this.hooks.view.showTextPrompt({
-      title: this.title('API Key'),
-      subtitle: `步骤 4/6：输入 API Key（引用名 ${this.draft.apiKeyEnv}，仅存内存草稿，完成向导才写入凭据文件，可留空跳过）`,
+      title: this.title('wizard.suffixApiKey'),
+      subtitle: this.copy('wizard.stepApiKeySubtitle', { ref: this.draft.apiKeyEnv }),
       label: `${this.draft.apiKeyEnv} value`,
       value: this.draft.apiKey,
-      placeholder: '留空跳过，直接 Enter',
+      placeholder: this.copy('wizard.apiKeyPlaceholder'),
       masked: true,
       allowEmpty: true,
       onSubmit: (secret) => {
@@ -815,17 +794,20 @@ export class CustomProviderWizard {
     this.step = 'discovering'
     const token = ++this.generation
     this.hooks.view.showStatic({
-      title: this.title('Models'),
-      subtitle: `步骤 5/6：正在自动发现模型（${this.draft.baseURL}）…`,
-      lines: [semantic.muted('正在拉取模型列表，请稍候…'), semantic.muted('Esc 返回上一步 · Ctrl+C 退出')],
-      footerHint: WIZARD_FOOTER_MENU,
+      title: this.title('wizard.suffixModels'),
+      subtitle: this.copy('wizard.stepDiscoveringSubtitle', { baseURL: this.draft.baseURL }),
+      lines: [
+        semantic.muted(this.copy('wizard.discoveringLine')),
+        semantic.muted(this.copy('hint.discovering')),
+      ],
+      footerHint: this.copy('hint.wizardMenu'),
     })
     this.hooks.render()
 
     let failure: string | null = null
     let models: DiscoveredModelEntry[] = []
     if (!this.hooks.engine) {
-      failure = '未连接模型服务'
+      failure = this.copy('wizard.noModelService')
     } else {
       try {
         const res = await this.hooks.engine.discoverModels({
@@ -845,7 +827,9 @@ export class CustomProviderWizard {
     if (failure !== null || models.length === 0) {
       this.hooks.view.setNotice(
         'warning',
-        failure ? `模型自动发现失败：${failure}，请手动输入模型列表` : '网关未返回可用模型，请手动输入模型列表',
+        failure
+          ? this.copy('wizard.discoveryFailed', { failure })
+          : this.copy('wizard.noModelsReturned'),
       )
       this.promptManualModels(false)
       return
@@ -859,8 +843,14 @@ export class CustomProviderWizard {
     const items: SelectItem[] = [
       {
         value: '__confirm__',
-        label: `使用已选模型（已选 ${this.selectedIds.size}/${this.discovered.length} 个）`,
-        description: this.selectedIds.size === this.discovered.length ? '一键采用全部发现的模型' : '采用当前勾选的模型',
+        label: this.copy('wizard.confirmModelsLabel', {
+          selected: this.selectedIds.size,
+          total: this.discovered.length,
+        }),
+        description:
+          this.selectedIds.size === this.discovered.length
+            ? this.copy('wizard.confirmAllDesc')
+            : this.copy('wizard.confirmSelectedDesc'),
       },
       ...this.discovered.map((m) => {
         const descParts = [
@@ -870,26 +860,26 @@ export class CustomProviderWizard {
         return {
           value: `model:${m.id}`,
           label: `${this.selectedIds.has(m.id) ? '[x]' : '[ ]'} ${m.id}`,
-          description: descParts.join(' · ') || '点击切换勾选',
+          description: descParts.join(' · ') || this.copy('wizard.modelToggleDesc'),
         }
       }),
       {
         value: '__manual__',
-        label: '手动输入模型列表',
-        description: '使用逗号分隔自定义模型 ID',
+        label: this.copy('wizard.manualModelsLabel'),
+        description: this.copy('wizard.manualModelsDesc'),
       },
     ]
     this.hooks.view.showMenu({
-      title: this.title('Models'),
-      subtitle: `步骤 5/6：已发现 ${this.discovered.length} 个模型，可全选/勾选或手动输入`,
+      title: this.title('wizard.suffixModels'),
+      subtitle: this.copy('wizard.stepDiscoveredSubtitle', { count: this.discovered.length }),
       items,
       preselectValue,
       maxVisible: 12,
-      footerHint: WIZARD_FOOTER_MENU,
+      footerHint: this.copy('hint.wizardMenu'),
       onSelect: (item) => {
         if (item.value === '__confirm__') {
           if (this.selectedIds.size === 0) {
-            this.hooks.view.setNotice('error', '请至少勾选 1 个模型，或使用手动输入')
+            this.hooks.view.setNotice('error', this.copy('wizard.selectAtLeastOne'))
             this.hooks.render()
             return
           }
@@ -930,8 +920,8 @@ export class CustomProviderWizard {
     this.step = 'models-manual'
     const prefill = this.draft.modelsCsv || this.draft.models.map((m) => m.id).join(', ') || [...this.selectedIds].join(', ')
     this.hooks.view.showTextPrompt({
-      title: this.title('Models'),
-      subtitle: '步骤 5/6：输入模型 ID（多个用逗号分隔）',
+      title: this.title('wizard.suffixModels'),
+      subtitle: this.copy('wizard.stepManualSubtitle'),
       label: 'Models',
       value: prefill,
       placeholder: 'gpt-4o, deepseek-chat',
@@ -939,7 +929,7 @@ export class CustomProviderWizard {
       onSubmit: (csv) => {
         const ids = csv.split(',').map((s) => s.trim()).filter(Boolean)
         if (ids.length === 0) {
-          this.hooks.view.setNotice('error', '至少需要填写 1 个模型 ID')
+          this.hooks.view.setNotice('error', this.copy('wizard.atLeastOneModel'))
           this.hooks.render()
           return
         }
@@ -965,17 +955,18 @@ export class CustomProviderWizard {
 
   private showReasoning(): void {
     this.step = 'reasoning'
+    const presets = reasoningPresets(this.copy)
     this.hooks.view.showMenu({
-      title: this.title('Reasoning'),
-      subtitle: '步骤 6/6：选择模型推理强度配置（确认后保存服务商与凭据）',
-      items: REASONING_PRESETS.map((p) => ({
+      title: this.title('wizard.suffixReasoning'),
+      subtitle: this.copy('wizard.stepReasoningSubtitle'),
+      items: presets.map((p) => ({
         value: p.value,
         label: p.label,
         description: p.description,
       })),
-      footerHint: WIZARD_FOOTER_MENU,
+      footerHint: this.copy('hint.wizardMenu'),
       onSelect: (item) => {
-        const preset = REASONING_PRESETS.find((p) => p.value === item.value)
+        const preset = presets.find((p) => p.value === item.value)
         this.draft.reasoningEfforts = preset ? preset.efforts : ['low', 'medium', 'high']
         void this.commit()
       },
@@ -994,7 +985,10 @@ export class CustomProviderWizard {
         await this.hooks.engine.setCredential({ ref: apiKeyEnv, value: this.draft.apiKey })
       } catch (err) {
         this.committing = false
-        this.hooks.view.setNotice('error', `保存凭据失败: ${(err as Error).message}`)
+        this.hooks.view.setNotice(
+          'error',
+          this.copy('wizard.saveCredentialFailed', { message: (err as Error).message }),
+        )
         this.hooks.render()
         return
       }
@@ -1030,7 +1024,10 @@ export class CustomProviderWizard {
       await this.hooks.persistProvider(this.draft.id, providerConfig)
     } catch (err) {
       this.committing = false
-      this.hooks.view.setNotice('error', `保存服务商失败: ${(err as Error).message}`)
+      this.hooks.view.setNotice(
+        'error',
+        this.copy('wizard.saveProviderFailed', { message: (err as Error).message }),
+      )
       this.hooks.render()
       return
     }
@@ -1045,6 +1042,8 @@ export class DshSettingApp {
   readonly tui: TuiMainScreen
   private readonly view: SettingScreenView
   private readonly ctx: SettingAppContext
+  private readonly locale: UiLocale
+  private readonly copy: SettingCopy
   private readonly openUrl: (url: string) => Promise<boolean>
   private settings: DshCliSettings
   private providers: ProviderCatalogEntry[]
@@ -1061,6 +1060,8 @@ export class DshSettingApp {
 
   constructor(ctx: SettingAppContext) {
     this.ctx = ctx
+    this.locale = ctx.locale ?? 'zh'
+    this.copy = createSettingCopy(this.locale)
     this.openUrl = ctx.openUrl ?? openUrlInBrowser
     this.settings = structuredClone(ctx.settings)
     this.providers = (ctx.initResult?.providers ?? []).map((p) => structuredClone(p))
@@ -1068,7 +1069,7 @@ export class DshSettingApp {
 
     const terminal = ctx.terminal ?? new ProcessTerminal()
     this.tui = new TuiMainScreen(terminal)
-    this.view = new SettingScreenView()
+    this.view = new SettingScreenView(this.copy)
     this.view.setHandlers({
       onBack: () => this.goBack(),
       onQuit: () => {
@@ -1211,7 +1212,7 @@ export class DshSettingApp {
   private async refreshAccountState(): Promise<void> {
     if (!this.ctx.engine) return
     try {
-      this.accountState = await this.ctx.engine.accountState({ includeDetails: true })
+      this.accountState = await this.ctx.engine.accountState({ includeDetails: true, locale: this.locale })
     } catch {
       // Non-fatal: keep last known account status
     }
@@ -1243,45 +1244,48 @@ export class DshSettingApp {
 
     switch (top.kind) {
       case 'home': {
-        const providers = this.collectProviders()
         const defs = this.settings.defaults ?? {}
         const defSummary = [
-          defs.provider && defs.model ? `${defs.provider}/${defs.model}` : defs.model ?? 'DSH default',
+          defs.provider && defs.model
+            ? `${defs.provider}/${defs.model}`
+            : defs.model ?? this.copy('default.dshDefault'),
           defs.permission ?? 'workspace-write',
           defs.mode ?? 'standard',
         ].join(' · ')
         const items: SelectItem[] = [
           {
             value: 'provider',
-            label: 'Providers',
-            description: `DeepSeek 账号（${formatAccountStatusLabel(this.accountState)}）或自定义服务商`,
+            label: this.copy('home.providersLabel'),
+            description: this.copy('home.providersDesc', {
+              status: formatAccountStatusLabel(this.accountState, this.locale),
+            }),
           },
           {
             value: 'default',
-            label: 'Defaults',
+            label: this.copy('home.defaultsLabel'),
             description: defSummary,
           },
           {
             value: 'mcp',
             label: 'MCP',
-            description: `${this.mcpServers.length} 台服务 · 查看来源层状态与重启`,
+            description: this.copy('home.mcpDesc', { count: this.mcpServers.length }),
           },
           {
             value: 'path',
-            label: 'Paths',
-            description: '查看 DSH / .agents / 项目配置路径与命中状态',
+            label: this.copy('home.pathsLabel'),
+            description: this.copy('home.pathsDesc'),
           },
           {
             value: 'exit',
-            label: 'Exit',
-            description: '退出设置',
+            label: this.copy('action.exit'),
+            description: this.copy('home.exitDesc'),
           },
         ]
         this.view.showMenu({
-          title: `dsc setting (v${this.ctx.version})`,
-          subtitle: `配置文件: ${settingsDisplay}`,
+          title: this.copy('screen.homeTitle', { version: this.ctx.version }),
+          subtitle: this.copy('home.configPathSubtitle', { path: settingsDisplay }),
           items,
-          footerHint: '↑↓ 选择 · Enter 进入 · Esc / q 退出',
+          footerHint: this.copy('hint.homeMenu'),
           onSelect: (item) => {
             this.view.clearNotice()
             if (item.value === 'exit') {
@@ -1302,22 +1306,24 @@ export class DshSettingApp {
         const items: SelectItem[] = [
           {
             value: '__deepseek_account__',
-            label: 'DeepSeek 账号',
-            description: formatAccountStatusLabel(this.accountState),
+            label: this.copy('account.deepseek'),
+            description: formatAccountStatusLabel(this.accountState, this.locale),
           },
           {
             value: '__add_custom__',
-            label: '+ Add custom API',
-            description: '添加自定义服务商（4 种显式协议 · 自动发现模型）',
+            label: this.copy('provider.addCustomLabel'),
+            description: this.copy('provider.addCustomDesc'),
           },
           ...providers.map((p): SelectItem => {
             const cred = p.apiKeyEnv ? this.credentialInfos.get(p.apiKeyEnv) : undefined
             const parts = [
               `[${p.source}]`,
-              formatCredentialBadge(cred, p.apiKeyEnv),
-              p.modelCount > 0 ? `${p.modelCount} models` : 'catalog',
+              formatCredentialBadge(cred, p.apiKeyEnv, this.copy),
+              p.modelCount > 0
+                ? this.copy('provider.modelCount', { count: p.modelCount })
+                : this.copy('provider.catalog'),
             ]
-            if (p.error) parts.push(`err: ${p.error}`)
+            if (p.error) parts.push(this.copy('provider.errorSuffix', { error: p.error }))
             return {
               value: p.id,
               label: p.displayName !== p.id ? `${p.id} (${p.displayName})` : p.id,
@@ -1326,8 +1332,8 @@ export class DshSettingApp {
           }),
         ]
         this.view.showMenu({
-          title: 'dsc setting · Providers',
-          subtitle: `配置写入 ${settingsDisplay} · 密钥写入 ~/.dsh/.credentials.yaml`,
+          title: this.copy('screen.providers'),
+          subtitle: this.copy('provider.configSubtitle', { path: settingsDisplay }),
           items,
           onSelect: (item) => {
             this.view.clearNotice()
@@ -1347,30 +1353,30 @@ export class DshSettingApp {
 
       case 'provider-account': {
         const signedIn = this.accountState?.status === 'credential-stored'
-        const statusLabel = formatAccountStatusLabel(this.accountState)
+        const statusLabel = formatAccountStatusLabel(this.accountState, this.locale)
         const items: SelectItem[] = signedIn
           ? [
               {
                 value: 'account-logout',
-                label: '登出 DeepSeek 账号',
-                description: '清除本地账号凭据并返回未登录状态',
+                label: this.copy('provider.accountLogoutLabel'),
+                description: this.copy('provider.accountLogoutDesc'),
               },
             ]
           : [
               {
                 value: 'account-login',
-                label: '登录 DeepSeek 账号',
-                description: '通过浏览器 OAuth 授权登录，成功后自动刷新模型目录',
+                label: this.copy('provider.accountLoginLabel'),
+                description: this.copy('provider.accountLoginDesc'),
               },
             ]
         items.push({
           value: 'back',
-          label: 'Back',
-          description: '返回提供商列表',
+          label: this.copy('action.back'),
+          description: this.copy('provider.backDesc'),
         })
         this.view.showMenu({
-          title: 'dsc setting · Providers · DeepSeek 账号',
-          subtitle: `当前状态：${statusLabel}`,
+          title: this.copy('screen.providerAccount'),
+          subtitle: this.copy('provider.accountStatusSubtitle', { status: statusLabel }),
           items,
           onSelect: (item) => {
             this.view.clearNotice()
@@ -1410,39 +1416,39 @@ export class DshSettingApp {
         const items: SelectItem[] = [
           {
             value: 'set-key',
-            label: 'Set / replace API key',
-            description: `写入 ~/.dsh/.credentials.yaml (${keyRef})`,
+            label: this.copy('provider.detailSetKeyLabel'),
+            description: this.copy('provider.detailSetKeyDesc', { ref: keyRef }),
           },
         ]
         if (cred?.configured && cred.source === 'file') {
           items.push({
             value: 'clear-key',
-            label: 'Clear stored API key',
-            description: `移除 ~/.dsh/.credentials.yaml 中的 ${keyRef}，回退环境变量`,
+            label: this.copy('provider.detailClearKeyLabel'),
+            description: this.copy('provider.detailClearKeyDesc', { ref: keyRef }),
           })
         }
         if (target.source === 'settings') {
           if (target.config?.baseURL || target.config?.api) {
             items.push({
               value: 'edit',
-              label: 'Edit custom provider',
+              label: this.copy('provider.detailEditLabel'),
               description: `${target.config.api ?? 'openai-completions'} · ${target.config.baseURL ?? ''}`,
             })
           }
           items.push({
             value: 'remove',
-            label: 'Remove provider',
-            description: '从 settings.json 移除（不删除已存凭据）',
+            label: this.copy('provider.detailRemoveLabel'),
+            description: this.copy('provider.detailRemoveDesc'),
           })
         }
         items.push({
           value: 'back',
-          label: 'Back',
-          description: '返回提供商列表',
+          label: this.copy('action.back'),
+          description: this.copy('provider.backDesc'),
         })
         this.view.showMenu({
-          title: `dsc setting · Providers · ${target.id}`,
-          subtitle: `[${target.source}] · ${formatCredentialBadge(cred, keyRef)}`,
+          title: this.copy('screen.providerDetail', { id: target.id }),
+          subtitle: `[${target.source}] · ${formatCredentialBadge(cred, keyRef, this.copy)}`,
           items,
           onSelect: (item) => {
             this.view.clearNotice()
@@ -1464,7 +1470,10 @@ export class DshSettingApp {
             }
             if (item.value === 'remove') {
               this.settings = this.ctx.onRemoveProvider(target.id)
-              this.view.setNotice('success', `已移除 provider "${target.id}"，下次启动 dsc 生效`)
+              this.view.setNotice(
+                'success',
+                this.copy('provider.removedNotice', { id: target.id }),
+              )
               this.stack.pop()
               this.renderCurrentScreen()
             }
@@ -1478,26 +1487,34 @@ export class DshSettingApp {
         const modelDisplay =
           defs.provider && defs.model
             ? `${defs.provider}/${defs.model}`
-            : defs.model ?? 'DSH default'
+            : defs.model ?? this.copy('default.dshDefault')
         const auxModel = this.settings.auxiliary?.model
         const auxDescription =
           auxModel === 'auto'
-            ? 'Auto (DSH default)'
+            ? this.copy('default.auxAuto')
             : auxModel && typeof auxModel === 'object'
               ? `${auxModel.provider}/${auxModel.model}`
               : typeof auxModel === 'string' && auxModel.trim() && auxModel !== 'primary'
                 ? auxModel
-                : 'Follow main model (primary)'
+                : this.copy('default.auxPrimary')
         const items: SelectItem[] = [
-          { value: 'model', label: 'Model', description: modelDisplay },
-          { value: 'effort', label: 'Reasoning Effort', description: defs.effort ?? 'model default' },
-          { value: 'permission', label: 'Permission', description: defs.permission ?? 'workspace-write (DSH default)' },
-          { value: 'mode', label: 'Agent Mode', description: defs.mode ?? 'standard (DSH default)' },
-          { value: 'auxiliary', label: 'Auxiliary Model', description: auxDescription },
+          { value: 'model', label: this.copy('default.modelLabel'), description: modelDisplay },
+          { value: 'effort', label: this.copy('default.effortLabel'), description: defs.effort ?? this.copy('default.modelDefault') },
+          {
+            value: 'permission',
+            label: this.copy('default.permissionLabel'),
+            description: defs.permission ?? this.copy('default.permissionDefault'),
+          },
+          {
+            value: 'mode',
+            label: this.copy('default.modeLabel'),
+            description: defs.mode ?? this.copy('default.modeDefault'),
+          },
+          { value: 'auxiliary', label: this.copy('default.auxiliaryLabel'), description: auxDescription },
         ]
         this.view.showMenu({
-          title: 'dsc setting · Defaults',
-          subtitle: `保存至 ${settingsDisplay}`,
+          title: this.copy('screen.defaults'),
+          subtitle: this.copy('default.savedSubtitle', { path: settingsDisplay }),
           items,
           onSelect: (item) => {
             this.view.clearNotice()
@@ -1515,9 +1532,9 @@ export class DshSettingApp {
         const auxModel = this.settings.auxiliary?.model
         const pairs: Array<{ provider: string; model: string }> = []
         const items: SelectItem[] = [
-          { value: '__reset__', label: '(Reset to default)', description: '仅移除共享辅助模型设置，保留其它辅助子项' },
-          { value: 'primary', label: 'Follow main model (primary)', description: '辅助请求跟随当前会话主模型' },
-          { value: 'auto', label: 'Auto (DSH auxiliary default)', description: '使用 DSH 默认候选顺序自动选择模型' },
+          { value: '__reset__', label: this.copy('aux.resetLabel'), description: this.copy('aux.resetDesc') },
+          { value: 'primary', label: this.copy('aux.primaryLabel'), description: this.copy('aux.primaryDesc') },
+          { value: 'auto', label: this.copy('aux.autoLabel'), description: this.copy('aux.autoDesc') },
         ]
         for (const p of this.providers) {
           for (const m of p.models) {
@@ -1532,7 +1549,7 @@ export class DshSettingApp {
             items.push({
               value: String(idx),
               label: m.id,
-              description: `${p.displayName ?? p.id}${isCurrent ? ' · current' : ''}`,
+              description: `${p.displayName ?? p.id}${isCurrent ? this.copy('aux.current') : ''}`,
             })
           }
         }
@@ -1551,26 +1568,26 @@ export class DshSettingApp {
           if (curIdx >= 0) preselectValue = String(curIdx)
         }
         this.view.showMenu({
-          title: 'dsc setting · Defaults · Auxiliary Model',
-          subtitle: `保存至 ${settingsDisplay}`,
+          title: this.copy('screen.auxiliary'),
+          subtitle: this.copy('default.savedSubtitle', { path: settingsDisplay }),
           items,
           preselectValue,
           onSelect: (item) => {
             if (item.value === '__reset__') {
               this.settings = this.ctx.onResetAuxiliaryModel()
-              this.view.setNotice('success', '已重置共享辅助模型（保留其它辅助设置）')
+              this.view.setNotice('success', this.copy('aux.resetNotice'))
             } else if (item.value === 'primary') {
               this.settings = this.ctx.onSaveAuxiliary({ model: 'primary' })
-              this.view.setNotice('success', '共享辅助模型已设为 Follow main model (primary)')
+              this.view.setNotice('success', this.copy('aux.primaryNotice'))
             } else if (item.value === 'auto') {
               this.settings = this.ctx.onSaveAuxiliary({ model: 'auto' })
-              this.view.setNotice('success', '共享辅助模型已设为 Auto (DSH auxiliary default)')
+              this.view.setNotice('success', this.copy('aux.autoNotice'))
             } else {
               const pair = pairs[Number(item.value)]
               if (pair) {
                 const target = `${pair.provider}/${pair.model}`
                 this.settings = this.ctx.onSaveAuxiliary({ model: target })
-                this.view.setNotice('success', `共享辅助模型已设为 ${target}`)
+                this.view.setNotice('success', this.copy('aux.setNotice', { target }))
               }
             }
             this.stack.pop()
@@ -1584,7 +1601,7 @@ export class DshSettingApp {
         const defs = this.settings.defaults ?? {}
         const pairs: Array<{ provider: string; model: string }> = []
         const items: SelectItem[] = [
-          { value: '__reset__', label: '(Reset to DSH default)', description: '移除默认模型覆盖' },
+          { value: '__reset__', label: this.copy('model.resetLabel'), description: this.copy('model.resetDesc') },
         ]
         for (const p of this.providers) {
           for (const m of p.models) {
@@ -1594,26 +1611,29 @@ export class DshSettingApp {
             items.push({
               value: String(idx),
               label: m.id,
-              description: `${p.displayName ?? p.id}${isCurrent ? ' · current' : ''}`,
+              description: `${p.displayName ?? p.id}${isCurrent ? this.copy('aux.current') : ''}`,
             })
           }
         }
         const curIdx = pairs.findIndex((x) => x.provider === defs.provider && x.model === defs.model)
         this.view.showMenu({
-          title: 'dsc setting · Defaults · Model',
-          subtitle: '选择新会话默认模型',
+          title: this.copy('screen.defaultModel'),
+          subtitle: this.copy('model.subtitle'),
           items,
           preselectValue: curIdx >= 0 ? String(curIdx) : undefined,
           onSelect: (item) => {
             if (item.value === '__reset__') {
               this.settings = this.ctx.onResetDefaults('provider')
               this.settings = this.ctx.onResetDefaults('model')
-              this.view.setNotice('success', '已重置默认模型为 DSH default')
+              this.view.setNotice('success', this.copy('model.resetNotice'))
             } else {
               const pair = pairs[Number(item.value)]
               if (pair) {
                 this.settings = this.ctx.onSaveDefaults({ provider: pair.provider, model: pair.model })
-                this.view.setNotice('success', `默认模型已设为 ${pair.provider}/${pair.model}`)
+                this.view.setNotice(
+                  'success',
+                  this.copy('model.setNotice', { provider: pair.provider, model: pair.model }),
+                )
               }
             }
             this.stack.pop()
@@ -1630,23 +1650,23 @@ export class DshSettingApp {
         const modelEfforts = matchedModel?.reasoning?.efforts ?? []
         const fallbackEfforts = ['off', 'low', 'medium', 'high', 'max']
         const items: SelectItem[] = [
-          { value: '__reset__', label: '(Model default)', description: '使用模型自带默认推理强度' },
+          { value: '__reset__', label: this.copy('effort.resetLabel'), description: this.copy('effort.resetDesc') },
           ...(modelEfforts.length > 0
             ? modelEfforts.map((e) => ({ value: e.id, label: e.name, description: e.description ?? e.id }))
             : fallbackEfforts.map((e) => ({ value: e, label: e, description: e }))),
         ]
         this.view.showMenu({
-          title: 'dsc setting · Defaults · Reasoning Effort',
-          subtitle: '选择新会话默认推理强度',
+          title: this.copy('screen.defaultEffort'),
+          subtitle: this.copy('effort.subtitle'),
           items,
           preselectValue: defs.effort,
           onSelect: (item) => {
             if (item.value === '__reset__') {
               this.settings = this.ctx.onResetDefaults('effort')
-              this.view.setNotice('success', '已重置默认推理强度')
+              this.view.setNotice('success', this.copy('effort.resetNotice'))
             } else {
               this.settings = this.ctx.onSaveDefaults({ effort: item.value })
-              this.view.setNotice('success', `默认推理强度已设为 ${item.value}`)
+              this.view.setNotice('success', this.copy('effort.setNotice', { value: item.value }))
             }
             this.stack.pop()
             this.renderCurrentScreen()
@@ -1660,23 +1680,23 @@ export class DshSettingApp {
         const catalog = this.ctx.initResult?.permissions ?? []
         const perms = catalog.length > 0
           ? catalog.map((p) => ({ value: p.name, label: p.label ?? p.name, description: p.description ?? p.name }))
-          : DEFAULT_PERMISSIONS
+          : defaultPermissions(this.copy)
         const items: SelectItem[] = [
-          { value: '__reset__', label: '(DSH default)', description: '恢复 DSH 默认权限' },
+          { value: '__reset__', label: this.copy('permission.resetLabel'), description: this.copy('permission.resetDesc') },
           ...perms,
         ]
         this.view.showMenu({
-          title: 'dsc setting · Defaults · Permission',
-          subtitle: '选择新会话默认权限预设',
+          title: this.copy('screen.defaultPermission'),
+          subtitle: this.copy('permission.subtitle'),
           items,
           preselectValue: defs.permission,
           onSelect: (item) => {
             if (item.value === '__reset__') {
               this.settings = this.ctx.onResetDefaults('permission')
-              this.view.setNotice('success', '已重置默认权限预设')
+              this.view.setNotice('success', this.copy('permission.resetNotice'))
             } else {
               this.settings = this.ctx.onSaveDefaults({ permission: item.value })
-              this.view.setNotice('success', `默认权限已设为 ${item.value}`)
+              this.view.setNotice('success', this.copy('permission.setNotice', { value: item.value }))
             }
             this.stack.pop()
             this.renderCurrentScreen()
@@ -1690,23 +1710,23 @@ export class DshSettingApp {
         const catalog = this.ctx.initResult?.modes ?? []
         const modes = catalog.length > 0
           ? catalog.map((m) => ({ value: m.id, label: m.id, description: `${m.name}${m.description ? ` · ${m.description}` : ''}` }))
-          : DEFAULT_MODES.map((m) => ({ value: m.id, label: m.label, description: m.description }))
+          : defaultModes(this.copy).map((m) => ({ value: m.id, label: m.label, description: m.description }))
         const items: SelectItem[] = [
-          { value: '__reset__', label: '(standard)', description: '恢复标准模式' },
+          { value: '__reset__', label: this.copy('mode.resetLabel'), description: this.copy('mode.resetDesc') },
           ...modes,
         ]
         this.view.showMenu({
-          title: 'dsc setting · Defaults · Agent Mode',
-          subtitle: '选择新会话默认预设模式',
+          title: this.copy('screen.defaultMode'),
+          subtitle: this.copy('mode.subtitle'),
           items,
           preselectValue: defs.mode,
           onSelect: (item) => {
             if (item.value === '__reset__') {
               this.settings = this.ctx.onResetDefaults('mode')
-              this.view.setNotice('success', '已重置默认模式为 standard')
+              this.view.setNotice('success', this.copy('mode.resetNotice'))
             } else {
               this.settings = this.ctx.onSaveDefaults({ mode: item.value })
-              this.view.setNotice('success', `默认模式已设为 ${item.value}`)
+              this.view.setNotice('success', this.copy('mode.setNotice', { value: item.value }))
             }
             this.stack.pop()
             this.renderCurrentScreen()
@@ -1718,10 +1738,10 @@ export class DshSettingApp {
       case 'mcp-list': {
         if (this.mcpServers.length === 0) {
           this.view.showStatic({
-            title: 'dsc setting · MCP',
-            subtitle: '优先级：DSH cordis.patch.yml > .dsh/mcp.json > .agents/mcp*.json > .mcp.json > ~/.agents/mcp*.json',
-            lines: [semantic.muted('当前未发现任何 MCP 服务。可在项目 .dsh/mcp.json、.agents/mcp.json 或 ~/.agents/mcp.json 中配置。')],
-            footerHint: 'Esc 返回 · q 退出',
+            title: this.copy('screen.mcp'),
+            subtitle: this.copy('mcp.subtitle'),
+            lines: [semantic.muted(this.copy('mcp.emptyLine'))],
+            footerHint: this.copy('hint.staticBack'),
           })
           break
         }
@@ -1740,10 +1760,10 @@ export class DshSettingApp {
           }
         })
         this.view.showMenu({
-          title: 'dsc setting · MCP',
-          subtitle: '回车重启选中服务 · 同名服务始终以 DSH 原生配置优先',
+          title: this.copy('screen.mcp'),
+          subtitle: this.copy('mcp.listSubtitle'),
           items,
-          footerHint: '↑↓ 选择 · Enter 重启服务 · Esc 返回 · q 退出',
+          footerHint: this.copy('hint.mcpMenu'),
           onSelect: (item) => {
             void this.handleRestartMcp(item.value)
           },
@@ -1762,21 +1782,21 @@ export class DshSettingApp {
           }
           const badge =
             entry.status === 'active'
-              ? semantic.success('[active]')
+              ? semantic.success(this.copy('path.badgeActive'))
               : entry.status === 'found'
-                ? semantic.info('[found] ')
+                ? semantic.info(this.copy('path.badgeFound'))
                 : entry.status === 'legacy'
-                  ? semantic.warning('[legacy]')
-                  : semantic.muted('[absent]')
+                  ? semantic.warning(this.copy('path.badgeLegacy'))
+                  : semantic.muted(this.copy('path.badgeAbsent'))
           const displayPath = abbreviateHome(entry.path, this.ctx.homeDir)
           const noteSuffix = entry.note ? `  ${semantic.muted(entry.note)}` : ''
           lines.push(`  ${badge} ${entry.label}: ${displayPath}${noteSuffix}`)
         }
         this.view.showStatic({
-          title: 'dsc setting · Paths',
-          subtitle: '遵循优先级：DSH 规范 > .agents/ 通用目录 > dsh-cli 自建回退',
+          title: this.copy('screen.paths'),
+          subtitle: this.copy('path.subtitle'),
           lines,
-          footerHint: this.stack.length > 1 ? 'Esc 返回 · q 退出' : 'Esc / q 退出',
+          footerHint: this.stack.length > 1 ? this.copy('hint.staticBack') : this.copy('hint.quitOnly'),
         })
         break
       }
@@ -1794,23 +1814,30 @@ export class DshSettingApp {
     if (this.disposed) return
     const attempt = state?.attempt
     const lines = [
-      `当前阶段：${formatAccountPhaseLabel(attempt?.phase)}${attempt?.phase ? ` (${attempt.phase})` : ''}`,
+      this.copy('signIn.stage', {
+        label: formatAccountPhaseLabel(attempt?.phase, this.locale),
+        phase: attempt?.phase ? ` (${attempt.phase})` : '',
+      }),
     ]
     if (attempt?.authorizeUrl) {
-      lines.push(`授权链接：${attempt.authorizeUrl}`)
-      lines.push(semantic.muted('浏览器未自动打开时，请手动复制上方链接完成授权'))
+      lines.push(this.copy('signIn.link', { url: attempt.authorizeUrl }))
+      lines.push(semantic.muted(this.copy('signIn.linkHint')))
     }
     if (attempt?.expiresAt) {
-      lines.push(semantic.muted(`链接有效期至：${new Date(attempt.expiresAt).toLocaleTimeString()}`))
+      lines.push(
+        semantic.muted(
+          this.copy('signIn.expires', { time: new Date(attempt.expiresAt).toLocaleTimeString() }),
+        ),
+      )
     }
     if (attempt?.errorCode) {
-      lines.push(semantic.error(`错误码：${attempt.errorCode}`))
+      lines.push(semantic.error(this.copy('signIn.errorCode', { code: attempt.errorCode })))
     }
     this.view.showStatic({
-      title: 'dsc setting · DeepSeek 账号登录',
-      subtitle: '登录成功后将自动刷新 deepseek-account 模型目录',
+      title: this.copy('screen.signIn'),
+      subtitle: this.copy('signIn.subtitle'),
       lines,
-      footerHint: 'Esc 取消登录并返回 · Ctrl+C 取消并退出',
+      footerHint: this.copy('hint.signInProgress'),
     })
     this.tui.requestRender()
   }
@@ -1818,7 +1845,7 @@ export class DshSettingApp {
   private beginDeepSeekSignIn(): void {
     const engine = this.ctx.engine
     if (!engine) {
-      this.view.setNotice('error', '未连接 DSH 账号服务，无法登录（离线模式）')
+      this.view.setNotice('error', this.copy('signIn.offlineLogin'))
       this.tui.requestRender()
       return
     }
@@ -1826,6 +1853,7 @@ export class DshSettingApp {
     this.accountSignInState = null
     this.replaceTopView({ kind: 'provider-account-signin' })
     const flow = startAccountSignInFlow(engine, {
+      locale: this.locale,
       openUrl: this.openUrl,
       onUpdate: (state) => {
         if (this.disposed || this.activeSignInFlow !== flow) return
@@ -1847,22 +1875,30 @@ export class DshSettingApp {
             const refreshed = await engine.refreshProviders()
             this.providers = refreshed.providers
           } catch (err) {
-            this.view.setNotice('warning', `登录成功，但刷新模型目录失败：${(err as Error).message}`)
+            this.view.setNotice(
+              'warning',
+              this.copy('signIn.refreshFailed', { message: (err as Error).message }),
+            )
           }
           if (this.disposed) return
           this.replaceTopView({ kind: 'provider-account' })
-          this.view.setNotice('success', 'DeepSeek 账号登录成功，模型目录已刷新')
+          this.view.setNotice('success', this.copy('signIn.success'))
           this.renderCurrentScreen()
           return
         }
         if (this.disposed) return
         this.replaceTopView({ kind: 'provider-account' })
         if (phase === 'cancelled') {
-          this.view.setNotice('info', '已取消 DeepSeek 登录，可重新发起或返回')
+          this.view.setNotice('info', this.copy('signIn.cancelled'))
         } else if (phase === 'expired') {
-          this.view.setNotice('warning', 'DeepSeek 登录链接已过期，请重新登录')
+          this.view.setNotice('warning', this.copy('signIn.expired'))
         } else {
-          this.view.setNotice('error', `DeepSeek 登录失败：${finalState.attempt?.errorCode ?? '未知错误'}`)
+          this.view.setNotice(
+            'error',
+            this.copy('signIn.failed', {
+              reason: finalState.attempt?.errorCode ?? this.copy('signIn.unknownError'),
+            }),
+          )
         }
         this.renderCurrentScreen()
       })
@@ -1870,27 +1906,27 @@ export class DshSettingApp {
         if (this.disposed || this.activeSignInFlow !== flow) return
         this.activeSignInFlow = null
         this.replaceTopView({ kind: 'provider-account' })
-        this.view.setNotice('error', `DeepSeek 登录失败：${(err as Error).message}`)
+        this.view.setNotice('error', this.copy('signIn.failed', { reason: (err as Error).message }))
         this.renderCurrentScreen()
       })
   }
 
   private async handleAccountSignOut(): Promise<void> {
     if (!this.ctx.engine) {
-      this.view.setNotice('error', '未连接 DSH 账号服务，无法登出（离线模式）')
+      this.view.setNotice('error', this.copy('signIn.offlineLogout'))
       this.tui.requestRender()
       return
     }
     try {
-      await this.ctx.engine.accountSignOut({})
+      await this.ctx.engine.accountSignOut({ locale: this.locale })
       await this.refreshAccountState()
       if (this.disposed) return
       this.renderCurrentScreen()
-      this.view.setNotice('success', '已登出 DeepSeek 账号')
+      this.view.setNotice('success', this.copy('signIn.logoutSuccess'))
       this.tui.requestRender()
     } catch (err) {
       if (this.disposed) return
-      this.view.setNotice('error', `登出失败：${(err as Error).message}`)
+      this.view.setNotice('error', this.copy('signIn.logoutFailed', { message: (err as Error).message }))
       this.tui.requestRender()
     }
   }
@@ -1899,6 +1935,7 @@ export class DshSettingApp {
     this.pushView({ kind: 'custom-wizard' })
     const wizard = new CustomProviderWizard({
       ...(this.ctx.engine ? { engine: this.ctx.engine } : {}),
+      locale: this.locale,
       view: this.view,
       render: () => {
         if (!this.disposed) this.tui.requestRender()
@@ -1916,7 +1953,7 @@ export class DshSettingApp {
         this.stack = this.stack.filter((s) => s.kind !== 'custom-wizard')
         if (this.stack.length === 0) this.stack = [{ kind: 'provider-list' }]
         this.renderCurrentScreen()
-        this.view.setNotice('success', `已保存自定义 provider "${result.providerId}"，下次启动 dsc 生效`)
+        this.view.setNotice('success', this.copy('provider.savedNotice', { id: result.providerId }))
         this.tui.requestRender()
       },
       persistProvider: (providerId, config) => {
@@ -1932,11 +1969,11 @@ export class DshSettingApp {
     this.pushView({
       kind: 'text-input',
       prompt: {
-        title: `dsc setting · ${providerId} · API Key`,
-        subtitle: `写入 ~/.dsh/.credentials.yaml (${ref})，输入即时掩码且永不写入 settings.json`,
+        title: this.copy('screen.credential', { provider: providerId }),
+        subtitle: this.copy('credential.subtitle', { ref }),
         label: ref,
         value: '',
-        placeholder: '粘贴完整 API Key 后按 Enter',
+        placeholder: this.copy('credential.placeholder'),
         masked: true,
         onSubmit: async (secret) => {
           await this.saveCredentialValue(ref, secret)
@@ -1950,43 +1987,49 @@ export class DshSettingApp {
 
   private async saveCredentialValue(ref: string, secret: string): Promise<void> {
     if (!this.ctx.engine) {
-      this.view.setNotice('error', '未连接 DSH 凭据服务，无法写入 ~/.dsh/.credentials.yaml')
+      this.view.setNotice('error', this.copy('credential.offlineWrite'))
       return
     }
     try {
       const res = await this.ctx.engine.setCredential({ ref, value: secret })
       this.credentialInfos.set(ref, res.info)
-      this.view.setNotice('success', `已保存凭据 ${ref} 至 ~/.dsh/.credentials.yaml（即时生效）`)
+      this.view.setNotice('success', this.copy('credential.savedNotice', { ref }))
     } catch (err) {
-      this.view.setNotice('error', `保存凭据失败: ${(err as Error).message}`)
+      this.view.setNotice(
+        'error',
+        this.copy('credential.saveFailed', { message: (err as Error).message }),
+      )
     }
   }
 
   private async handleClearCredential(ref: string): Promise<void> {
     if (!this.ctx.engine) {
-      this.view.setNotice('error', '未连接 DSH 凭据服务，无法清除凭据')
+      this.view.setNotice('error', this.copy('credential.offlineClear'))
       return
     }
     try {
       const res = await this.ctx.engine.setCredential({ ref, value: null })
       this.credentialInfos.set(ref, res.info)
       if (this.disposed) return
-      this.view.setNotice('success', `已清除 ${ref} 的存储凭据（已回退环境变量）`)
+      this.view.setNotice('success', this.copy('credential.clearedNotice', { ref }))
       this.renderCurrentScreen()
     } catch (err) {
       if (this.disposed) return
-      this.view.setNotice('error', `清除凭据失败: ${(err as Error).message}`)
+      this.view.setNotice(
+        'error',
+        this.copy('credential.clearFailed', { message: (err as Error).message }),
+      )
       this.tui.requestRender()
     }
   }
 
   private async handleRestartMcp(name: string): Promise<void> {
     if (!this.ctx.engine) {
-      this.view.setNotice('warning', '当前处于离线模式，无法重启 MCP 服务')
+      this.view.setNotice('warning', this.copy('mcp.offlineRestart'))
       this.tui.requestRender()
       return
     }
-    this.view.setNotice('info', `正在重启 MCP "${name}"…`)
+    this.view.setNotice('info', this.copy('mcp.restarting', { name }))
     this.tui.requestRender()
     try {
       const res = await this.ctx.engine.getMcpStatus({ restart: name })
@@ -1995,83 +2038,103 @@ export class DshSettingApp {
       const target = this.mcpServers.find((s) => s.name === name)
       this.view.setNotice(
         target?.status === 'failed' ? 'error' : 'success',
-        `MCP "${name}" 当前状态: ${target?.status ?? 'unknown'}${target?.lastError ? ` (${target.lastError})` : ''}`,
+        this.copy('mcp.status', {
+          name,
+          status: target?.status ?? this.copy('mcp.unknownStatus'),
+          error: target?.lastError ? ` (${target.lastError})` : '',
+        }),
       )
       this.renderCurrentScreen()
     } catch (err) {
       if (this.disposed) return
-      this.view.setNotice('error', `重启 MCP "${name}" 失败: ${(err as Error).message}`)
+      this.view.setNotice(
+        'error',
+        this.copy('mcp.restartFailed', { name, message: (err as Error).message }),
+      )
       this.tui.requestRender()
     }
   }
 }
 
-export function buildSettingPathEntries(params: {
-  dshHome: string
-  agentsHome: string
-  settingsPath: string
-  settingsExists: boolean
-  legacyPrefsPath?: string
-  legacyPrefsExists?: boolean
-  profileManifestPath: string
-  profileManifestExists: boolean
-  globalPatchPath: string
-  globalPatchExists: boolean
-  credentialsPath: string
-  credentialsExists: boolean
-  projectCandidates: Array<{ path: string; label: string; exists: boolean }>
-  activeProjectPath: string | null
-  mcpCandidates: Array<{ layer: McpConfigLayer; filePath: string; exists: boolean }>
-}): SettingPathEntry[] {
+export function buildSettingPathEntries(
+  params: {
+    dshHome: string
+    agentsHome: string
+    settingsPath: string
+    settingsExists: boolean
+    legacyPrefsPath?: string
+    legacyPrefsExists?: boolean
+    profileManifestPath: string
+    profileManifestExists: boolean
+    globalPatchPath: string
+    globalPatchExists: boolean
+    credentialsPath: string
+    credentialsExists: boolean
+    projectCandidates: Array<{ path: string; label: string; exists: boolean }>
+    activeProjectPath: string | null
+    mcpCandidates: Array<{ layer: McpConfigLayer; filePath: string; exists: boolean }>
+  },
+  locale: UiLocale = 'zh',
+): SettingPathEntry[] {
+  const copy = createSettingCopy(locale)
+  const dshCore = copy('path.groupDshCore')
+  const userSettings = copy('path.groupUserSettings')
+  const projectConfig = copy('path.groupProject')
+  const mcpDiscovery = copy('path.groupMcp')
+
   const entries: SettingPathEntry[] = [
     {
-      group: '1. DSH Core (Highest Priority)',
-      label: 'DSH Home',
+      group: dshCore,
+      label: copy('path.labelDshHome'),
       path: params.dshHome,
       status: 'active',
     },
     {
-      group: '1. DSH Core (Highest Priority)',
-      label: 'Profile Manifest',
+      group: dshCore,
+      label: copy('path.labelProfileManifest'),
       path: params.profileManifestPath,
       status: params.profileManifestExists ? 'active' : 'absent',
     },
     {
-      group: '1. DSH Core (Highest Priority)',
-      label: 'Global Patch',
+      group: dshCore,
+      label: copy('path.labelGlobalPatch'),
       path: params.globalPatchPath,
       status: params.globalPatchExists ? 'active' : 'absent',
-      note: '全局 providers / MCP 始终优先',
+      note: copy('path.noteGlobalPatch'),
     },
     {
-      group: '1. DSH Core (Highest Priority)',
-      label: 'Credentials',
+      group: dshCore,
+      label: copy('path.labelCredentials'),
       path: params.credentialsPath,
       status: params.credentialsExists ? 'active' : 'absent',
-      note: '共享加密/0600 密钥存储',
+      note: copy('path.noteCredentials'),
     },
     {
-      group: '2. dsh-cli User Settings',
-      label: 'Settings File',
+      group: userSettings,
+      label: copy('path.labelSettingsFile'),
       path: params.settingsPath,
       status: params.settingsExists ? 'active' : 'absent',
-      note: params.settingsExists ? '当前写入目标' : '首次保存时自动创建',
+      note: params.settingsExists
+        ? copy('path.noteSettingsActive')
+        : copy('path.noteSettingsAutoCreate'),
     },
   ]
 
   if (params.legacyPrefsPath && params.legacyPrefsExists) {
     entries.push({
-      group: '2. dsh-cli User Settings',
-      label: 'Legacy Prefs',
+      group: userSettings,
+      label: copy('path.labelLegacyPrefs'),
       path: params.legacyPrefsPath,
       status: 'legacy',
-      note: params.settingsExists ? '已被新 settings.json 接管' : '当前只读回退中，下次保存自动迁移',
+      note: params.settingsExists
+        ? copy('path.noteLegacyTakenOver')
+        : copy('path.noteLegacyFallback'),
     })
   }
 
   for (const c of params.projectCandidates) {
     entries.push({
-      group: '3. Project Config (.dsh > .agents > legacy)',
+      group: projectConfig,
       label: c.label,
       path: c.path,
       status: c.exists ? (c.path === params.activeProjectPath ? 'active' : 'found') : 'absent',
@@ -2079,16 +2142,16 @@ export function buildSettingPathEntries(params: {
   }
 
   entries.push({
-    group: '4. MCP Discovery (Merged by server name)',
-    label: 'Agents Home',
+    group: mcpDiscovery,
+    label: copy('path.labelAgentsHome'),
     path: params.agentsHome,
     status: 'found',
-    note: '共享 .agents 根目录 ($DSH_AGENTS_HOME)',
+    note: copy('path.noteAgentsHome'),
   })
 
   for (const c of params.mcpCandidates) {
     entries.push({
-      group: '4. MCP Discovery (Merged by server name)',
+      group: mcpDiscovery,
       label: c.layer,
       path: c.filePath,
       status: c.exists ? 'active' : 'absent',

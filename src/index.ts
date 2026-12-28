@@ -22,12 +22,14 @@ import {
   readCliVersion,
   saveUserPrefs,
 } from './cli/args.js'
+import { formatAccountPhaseLabel } from './cli/i18n.js'
 import {
   formatLanguageHelpText,
   formatLanguageStatusText,
   resolveCliLanguage,
   type ResolvedCliLanguage,
 } from './cli/language.js'
+import type { UiLocale } from './protocol/locale.js'
 import { runUpdateCommand } from './cli/update.js'
 import {
   detectCompletionShell,
@@ -81,7 +83,6 @@ import {
 import {
   DshSettingApp,
   buildSettingPathEntries,
-  formatAccountPhaseLabel,
   startAccountSignInFlow,
   type AccountSignInFlowHandle,
 } from './tui/setting-app.js'
@@ -477,6 +478,7 @@ async function runSettingMode(
   options: RunCliOptions,
   writeErr: (text: string) => void,
   attachHandlers: boolean,
+  locale: UiLocale,
 ): Promise<RunCliResult> {
   const section = config.settingCommand?.section ?? 'home'
   const home = options.homedir ?? os.homedir()
@@ -503,7 +505,7 @@ async function runSettingMode(
     projectCandidates: loadedProject.candidates,
     activeProjectPath: loadedProject.sourcePath,
     mcpCandidates: compiledMcp.candidates,
-  })
+  }, locale)
 
   // `dsc setting path` inspects local filesystem paths instantly without spawning DSH.
   const needsBackend = section !== 'path'
@@ -621,6 +623,7 @@ async function runSettingMode(
   const settingApp = new DshSettingApp({
     version: readCliVersion(),
     initialSection: section,
+    locale,
     settingsPath: config.settingsPath,
     homeDir: home,
     settings: loadedUser.settings,
@@ -927,7 +930,7 @@ export async function runCli(
   }
 
   if (config.settingCommand) {
-    return runSettingMode(config, options, writeErr, attachHandlers)
+    return runSettingMode(config, options, writeErr, attachHandlers, locale)
   }
 
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
