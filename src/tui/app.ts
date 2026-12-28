@@ -1261,8 +1261,8 @@ export class DshTuiApp {
   private blockedImageNotice(): string {
     return [
       `当前模型 ${this.currentStatus.provider}/${this.currentStatus.model} 不支持图片输入，已拦截发送并保留草稿。`,
-      '请切换到支持图片的模型；若该服务商实际支持图片，可在 settings.json 中为服务商设置 "defaultInput": ["text", "image"] 或为模型设置 "input": ["text", "image"]，',
-      '自定义路由可加 --default-input text,image 或 --input text,image。',
+      '请切换到支持图片的模型；若该服务商实际支持图片，可在 settings.json 中为服务商或模型设置 "multimodal": true（高级用法可用 "defaultInput"/"input" 数组），',
+      '自定义路由可加 --multimodal（高级用法可用 --default-input text,image 或 --input text,image）。',
     ].join('')
   }
 

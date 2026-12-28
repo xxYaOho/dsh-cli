@@ -58,6 +58,8 @@ export interface SettingsModelEntry {
   contextWindow?: number
   maxTokens?: number
   reasoningEfforts?: PiAiThinkingLevel[] | Record<string, string | null> | false
+  /** Boolean model-level multimodal switch; true -> text+image, false -> text. Mutually exclusive with input. */
+  multimodal?: boolean
   input?: ModelInputModality[]
   compat?: Record<string, unknown>
 }
@@ -70,6 +72,8 @@ export interface SettingsProviderConfig {
   models?: Array<string | SettingsModelEntry>
   defaultContextWindow?: number
   defaultMaxTokens?: number
+  /** Boolean provider-level multimodal default; true -> text+image, false -> text. Mutually exclusive with defaultInput. */
+  multimodal?: boolean
   defaultInput?: ModelInputModality[]
   reasoning?: string
   compat?: Record<string, unknown>
@@ -773,6 +777,8 @@ export interface CustomRouteConfig {
   models: string[]
   /** Explicit input modalities for every model on this custom route; wins over catalog and defaultInput. */
   input?: ModelInputModality[]
+  /** Per-model input modality overrides (e.g. the boolean --multimodal switch on the selected model). */
+  modelInputs?: Record<string, ModelInputModality[]>
   /** Route-level fallback input modalities for models neither input nor catalog declares. */
   defaultInput?: ModelInputModality[]
   contextWindow?: number

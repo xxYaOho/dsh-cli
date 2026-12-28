@@ -237,7 +237,7 @@ function parseModelEntry(
     throw new SettingsStoreError('INVALID_CONFIG', `${filePath}: ${label}.id must be a non-empty string`, filePath)
   }
   const entry = {
-    ...omitKnownKeys(obj, ['id', 'name', 'contextWindow', 'maxTokens', 'reasoningEfforts', 'input', 'compat']),
+    ...omitKnownKeys(obj, ['id', 'name', 'contextWindow', 'maxTokens', 'reasoningEfforts', 'multimodal', 'input', 'compat']),
     id: obj.id.trim(),
   } as SettingsModelEntry
   if (typeof obj.name === 'string' && obj.name.trim()) entry.name = obj.name.trim()
@@ -256,8 +256,25 @@ function parseModelEntry(
   if (obj.reasoningEfforts !== undefined) {
     entry.reasoningEfforts = parseReasoningEfforts(obj.reasoningEfforts, filePath, `${label}.reasoningEfforts`)
   }
+  if (obj.multimodal !== undefined) {
+    if (typeof obj.multimodal !== 'boolean') {
+      throw new SettingsStoreError(
+        'INVALID_CONFIG',
+        `${filePath}: ${label}.multimodal must be a boolean`,
+        filePath,
+      )
+    }
+    entry.multimodal = obj.multimodal
+  }
   if (obj.input !== undefined) {
     entry.input = parseInputModalities(obj.input, filePath, `${label}.input`)
+  }
+  if (entry.multimodal !== undefined && entry.input !== undefined) {
+    throw new SettingsStoreError(
+      'INVALID_CONFIG',
+      `${filePath}: ${label} cannot set both multimodal (boolean) and input (advanced modality array); choose one`,
+      filePath,
+    )
   }
   if (obj.compat !== undefined) {
     if (!obj.compat || typeof obj.compat !== 'object' || Array.isArray(obj.compat)) {
@@ -296,6 +313,7 @@ export function validateProviderEntry(
     'models',
     'defaultContextWindow',
     'defaultMaxTokens',
+    'multimodal',
     'defaultInput',
     'reasoning',
     'compat',
@@ -371,8 +389,25 @@ export function validateProviderEntry(
     }
     out.defaultMaxTokens = obj.defaultMaxTokens
   }
+  if (obj.multimodal !== undefined) {
+    if (typeof obj.multimodal !== 'boolean') {
+      throw new SettingsStoreError(
+        'INVALID_CONFIG',
+        `${filePath}: providers.${providerId}.multimodal must be a boolean`,
+        filePath,
+      )
+    }
+    out.multimodal = obj.multimodal
+  }
   if (obj.defaultInput !== undefined) {
     out.defaultInput = parseInputModalities(obj.defaultInput, filePath, `providers.${providerId}.defaultInput`)
+  }
+  if (out.multimodal !== undefined && out.defaultInput !== undefined) {
+    throw new SettingsStoreError(
+      'INVALID_CONFIG',
+      `${filePath}: providers.${providerId} cannot set both multimodal (boolean) and defaultInput (advanced modality array); choose one`,
+      filePath,
+    )
   }
   if (typeof obj.reasoning === 'string' && obj.reasoning.trim()) {
     out.reasoning = obj.reasoning.trim()

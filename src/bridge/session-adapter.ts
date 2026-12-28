@@ -99,7 +99,7 @@ async function assertModelAcceptsImages(ctx: DshContext, active: ActiveSession):
   if (inputModalities === undefined || inputModalities.includes('image')) return
   throw new ProtocolError(
     'MODEL_DOES_NOT_SUPPORT_IMAGES',
-    `Model ${selection.provider}/${selection.model} does not accept image input. Switch to a model that declares image input, or add "image" to defaultInput/input for this custom provider (for example --default-input text,image or --input text,image).`,
+    `Model ${selection.provider}/${selection.model} does not accept image input. Switch to a model that declares image input, or enable it with settings.json "multimodal": true or --multimodal for this provider/model (advanced: defaultInput/input arrays or --default-input text,image).`,
   )
 }
 
