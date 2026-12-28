@@ -26,7 +26,7 @@ context: 3
 - 主屏实例为 `DshAltScreenTui`（继承 `@earendil-works/pi-tui` `TuiAltScreen`，定义于 `src/tui/alt-screen-tui.ts`），配置 `mouse: true`、`copyOnSelect: true`、`wheelScrollLines: 'auto'` 与 `scrollToEndIndicator`。
 - 布局根为 `VStack`（`src/tui/app.ts`）：
   - 上方 `ScrollView(transcript, { follow: 'end', primary: true, scrollbar: 'auto' })`，`grow: 1, shrink: 1, minSize: 1`，占据剩余全部高度；用户向上滚动即自动暂停跟底，底部显示轻量回底提示（`renderScrollToEndIndicator()`），后台流式输出不改动当前 `scrollTop`。
-  - 下方 `bottomDock`（`LiveActivityBar` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `DshEditor` 输入框/Quote Mode + `StatusBar` 自适应 2 行状态栏），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置。
+  - 下方 `bottomDock`（`LiveActivityBar` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `HintBar` 提示行 + `DshEditor` 输入框/Quote Mode + `StatusBar` 固定两层状态栏，窄屏或卡片态降级一行），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置；抽屉打开且非 full-window 时底栏经右侧 inset 只占主视图列宽。
 - 退出 `dsc` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
 
 ### 2. 40ms 流式合帧节流与统一顺序屏障
@@ -38,7 +38,7 @@ context: 3
 
 - 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
 - 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
-- Quote 列表查看与批量发送经 `Shift+→` 打开贴右抽屉 overlay：`DrawerController` + `SidebarPanel`（顶部 `Quotes` / `Process` Tab，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', margin: { bottom: 1 }, nonCapturing: true })` 合成在主视图之上，不 suspend 主屏、不挤压 layout root；`f` 切 full-window（`top-left` + `100%` + margin 0），`g` 跳回引用来源行并 `tui.flash` 提示。触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
+- Quote 列表查看与批量发送经 `Shift+→` 打开贴右抽屉 overlay：`DrawerController` + `SidebarPanel`（顶部 `Esc 关闭` 键帽、`Quotes` 计数徽标与 `Quotes` / `Process` 胶囊 Tab，可点击头部，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', nonCapturing: true })` 合成在主视图之上，满高覆盖右侧一列并延伸到终端底行，不 suspend 主屏、不挤压 layout root；主视图 `StatusBar`/`HintBar` 通过 `getRightInset` 只占左侧主列。`f` 切 full-window（`top-left` + `100%` + margin 0），`g` 跳回引用来源行并 `tui.flash` 提示。触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
 
 ### 4. 抽屉为 overlay，仅 `/about` 副屏共享同一 Alternate Screen
 

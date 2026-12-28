@@ -30,6 +30,7 @@ import type { QuoteItem, QuoteStore } from './quote-store.js'
 import {
   BRAND_PRIMARY_HEX,
   drawerBackgroundAnsi,
+  drawerHeaderTones,
   paintDrawerBackground,
   semantic,
   type AppAppearance,
@@ -40,9 +41,10 @@ export type DrawerCloseReason = 'back' | 'send' | 'jump'
 export type QuoteFocusZone = 'tabs' | 'list' | 'actions'
 export type QuoteActionKind = 'select' | 'all'
 
-export const DRAWER_MIN_WIDTH = 36
-export const DRAWER_MAX_WIDTH = 64
-export const DRAWER_FULL_WIDTH_BELOW_COLS = 40
+export const DRAWER_WIDTH_RATIO = 0.3
+export const DRAWER_MIN_WIDTH = 30
+export const DRAWER_MAX_WIDTH = 60
+export const DRAWER_FULL_WIDTH_BELOW_COLS = 72
 
 const RESET = '\x1b[0m'
 const BOLD = '\x1b[1m'
@@ -57,7 +59,15 @@ function fgHex(hex: string): string {
   return `\x1b[38;2;${r};${g};${b}m`
 }
 
+function bgHex(hex: string): string {
+  const r = parseInt(hex.slice(1, 3), 16)
+  const g = parseInt(hex.slice(3, 5), 16)
+  const b = parseInt(hex.slice(5, 7), 16)
+  return `\x1b[48;2;${r};${g};${b}m`
+}
+
 const PRIMARY = fgHex(BRAND_PRIMARY_HEX)
+const PILL_FG = fgHex('#ffffff')
 
 // 品牌主色调 (#3377ff) + 终端默认背景 + 反色(7m)，确保浅色/深色终端原生一致
 const theme = {
@@ -71,8 +81,6 @@ const theme = {
   amberBold: BOLD + '\x1b[33m',
   green: '\x1b[32m',
   red: '\x1b[31m',
-  tabActive: BOLD + UNDERLINE + PRIMARY,
-  tabFocus: REVERSE + BOLD + PRIMARY,
   btnFocus: REVERSE + BOLD + PRIMARY,
   btnIdle: PRIMARY,
   btnDisabled: DIM,
@@ -83,10 +91,40 @@ const theme = {
   userPrompt: BOLD + PRIMARY,
 }
 
+interface HeaderHitRange {
+  start: number
+  end: number
+}
+
+interface HeaderHitMap {
+  close: HeaderHitRange | null
+  quotes: HeaderHitRange | null
+  process: HeaderHitRange | null
+  active: HeaderHitRange | null
+}
+
+function emptyHeaderHits(): HeaderHitMap {
+  return { close: null, quotes: null, process: null, active: null }
+}
+
+function clipHitRange(start: number, width: number, totalWidth: number): HeaderHitRange | null {
+  const x0 = Math.max(0, start)
+  const x1 = Math.min(totalWidth, start + width)
+  if (x1 <= x0) return null
+  return { start: x0, end: x1 - 1 }
+}
+
+function firstFitting(width: number, candidates: readonly string[]): string {
+  for (const candidate of candidates) {
+    if (visibleWidth(candidate) <= width) return candidate
+  }
+  return candidates[candidates.length - 1] ?? ''
+}
+
 export function drawerWidthFor(cols: number): number {
   const c = Math.max(1, Math.floor(Number.isFinite(cols) ? cols : 1))
   if (c < DRAWER_FULL_WIDTH_BELOW_COLS) return c
-  return Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor(c * 0.4)))
+  return Math.max(DRAWER_MIN_WIDTH, Math.min(DRAWER_MAX_WIDTH, Math.floor(c * DRAWER_WIDTH_RATIO)))
 }
 
 export function isSidebarOpenKey(data: string): boolean {
@@ -250,6 +288,7 @@ export class SidebarPanel implements Component {
   private lastProcessBodyH = 1
   private layoutCardRanges: { startRow: number; endRow: number }[] = []
   private lastBodyTop = 2
+  private headerHits: HeaderHitMap = emptyHeaderHits()
 
   constructor(store: QuoteStore, options: SidebarPanelOptions) {
     this.store = store
@@ -300,6 +339,7 @@ export class SidebarPanel implements Component {
 
   open(tab?: SidebarTab): void {
     this.active = true
+    this.headerHits = emptyHeaderHits()
     if (tab) this.activeTab = tab
     this.quoteZone = this.store.size > 0 ? 'list' : 'tabs'
     this.activeCardIdx = Math.max(0, Math.min(this.activeCardIdx, Math.max(0, this.store.size - 1)))
@@ -321,6 +361,7 @@ export class SidebarPanel implements Component {
   closeState(): void {
     this.active = false
     this.editingCard = false
+    this.headerHits = emptyHeaderHits()
     this.clearTimers()
     this.markDirty()
   }
@@ -374,29 +415,79 @@ export class SidebarPanel implements Component {
     this.repaint()
   }
 
+  private get headerFocused(): boolean {
+    return this.activeTab === 'quotes' && this.quoteZone === 'tabs'
+  }
+
   private renderTabBar(width: number): string {
-    const compact = width < 34
-    const qLabel = ` Quotes (${this.store.size}) `
-    const pLabel = compact ? ' Proc ' : ' Process '
+    const tones = drawerHeaderTones[this.appearance]
+    const compact = width < 36
+    const keycap = (text: string): string =>
+      `${bgHex(tones.keycapBg)}${fgHex(tones.keycapFg)}${text}${RESET}`
+    const tabLabel = (tab: SidebarTab, text: string): string =>
+      this.activeTab === tab
+        ? `${BOLD}${bgHex(BRAND_PRIMARY_HEX)}${PILL_FG}${text}${RESET}`
+        : `${theme.muted}${text}${RESET}`
+    const badge = (text: string): string =>
+      this.store.size > 0
+        ? `${BOLD}${bgHex(tones.badgeBg)}${fgHex(tones.badgeFg)}${text}${RESET}`
+        : keycap(text)
 
-    const quotesStyle =
-      this.activeTab === 'quotes'
-        ? this.quoteZone === 'tabs'
-          ? theme.tabFocus
-          : theme.tabActive
-        : theme.muted
-    const processStyle =
-      this.activeTab === 'process'
-        ? this.quoteZone === 'tabs'
-          ? theme.tabFocus
-          : theme.tabActive
-        : theme.muted
+    const build = (gap: number): { text: string; hits: HeaderHitMap } => {
+      const closePlain = compact ? 'Esc 关闭' : ' Esc 关闭 '
+      const dividerPad = compact ? 1 : 2
+      const quotesPlain = ' Quotes '
+      const processPlain = compact ? ' Proc ' : ' Process '
+      const badgePlain = ` ${this.store.size} `
+      const parts: string[] = []
+      const hits = emptyHeaderHits()
+      let col = 0
+      const push = (raw: string, plainWidth: number): number => {
+        const start = col
+        parts.push(raw)
+        col += plainWidth
+        return start
+      }
 
-    const tabs = `${quotesStyle}${qLabel}${RESET} ${processStyle}${pLabel}${RESET}`
-    const backHint = compact
-      ? `${theme.muted}← ⇧←${RESET} `
-      : `${theme.muted}← 返回 (⇧←/Esc)${RESET} ${theme.border}│${RESET} `
-    return padRight(` ${backHint}${tabs}`, width)
+      const closeStart = push(keycap(closePlain), visibleWidth(closePlain))
+      hits.close = clipHitRange(closeStart, visibleWidth(closePlain), width)
+      push(' '.repeat(dividerPad), dividerPad)
+      push(`${theme.border}│${RESET}`, 1)
+      push(' '.repeat(dividerPad), dividerPad)
+
+      const quotesStart = col
+      push(tabLabel('quotes', quotesPlain), visibleWidth(quotesPlain))
+      push(' ', 1)
+      push(badge(badgePlain), visibleWidth(badgePlain))
+      const quotesWidth = col - quotesStart
+      hits.quotes = clipHitRange(quotesStart, quotesWidth, width)
+      if (this.activeTab === 'quotes') hits.active = hits.quotes
+
+      push(' '.repeat(gap), gap)
+
+      const processStart = col
+      push(tabLabel('process', processPlain), visibleWidth(processPlain))
+      const processWidth = col - processStart
+      hits.process = clipHitRange(processStart, processWidth, width)
+      if (this.activeTab === 'process') hits.active = hits.process
+
+      return { text: parts.join(''), hits }
+    }
+
+    let built = build(2)
+    if (visibleWidth(built.text) > width) built = build(1)
+    this.headerHits = built.hits
+    return padRight(built.text, width)
+  }
+
+  private renderRuleLine(width: number): string {
+    const focused = this.headerFocused
+    const base = focused ? theme.borderFocus : theme.border
+    const activeHit = focused ? this.headerHits.active : null
+    if (!activeHit) return `${base}${'─'.repeat(width)}${RESET}`
+    const start = Math.max(0, Math.min(width, activeHit.start))
+    const end = Math.max(start, Math.min(width, activeHit.end + 1))
+    return `${base}${'─'.repeat(start)}${RESET}${BOLD}${PRIMARY}${'━'.repeat(end - start)}${RESET}${base}${'─'.repeat(Math.max(0, width - end))}${RESET}`
   }
 
   private buildQuoteCardLines(width: number): {
@@ -476,51 +567,82 @@ export class SidebarPanel implements Component {
     const selectedCount = this.store.selectedCount
     const totalCount = this.store.size
     const unselectedCount = totalCount - selectedCount
-    const compact = width < 46
 
     if (this.editingCard) {
       const q = this.store.items[this.activeCardIdx]
       return {
-        line1: `${theme.accent}[Enter]${RESET} 保存评论  ${theme.muted}[Esc] 取消还原${RESET}`,
+        line1: firstFitting(width, [
+          `${theme.accent}[Enter]${RESET} 保存评论  ${theme.muted}[Esc]${RESET} 取消还原`,
+          `${theme.accent}[Enter]${RESET} 保存 · ${theme.muted}[Esc]${RESET} 还原`,
+        ]),
         line2: `${theme.subtle}正在编辑 #${q?.id ?? ''}${RESET}`,
       }
     }
 
     if (this.clearConfirm) {
       return {
-        line1: `${theme.red}${BOLD}确认清理?${RESET} ${theme.amber}[x]${RESET} 全清(${totalCount})${unselectedCount > 0 ? ` · ${theme.accent}[u]${RESET} 清未选(${unselectedCount})` : ''}`,
+        line1: firstFitting(width, [
+          `${theme.red}${BOLD}确认清理?${RESET} ${theme.amber}[x]${RESET} 全清(${totalCount})${unselectedCount > 0 ? ` · ${theme.accent}[u]${RESET} 清未选(${unselectedCount})` : ''}`,
+          `${theme.red}${BOLD}确认清理?${RESET} ${theme.amber}[x]${RESET} 全清(${totalCount})${unselectedCount > 0 ? ` ${theme.accent}[u]${RESET} 未选(${unselectedCount})` : ''}`,
+          `${theme.amber}[x]${RESET} 全清${totalCount}${unselectedCount > 0 ? ` ${theme.accent}[u]${RESET} 未选${unselectedCount}` : ''}`,
+        ]),
         line2: `${theme.muted}按 Esc 取消${RESET}`,
       }
     }
 
     const inActions = this.quoteZone === 'actions'
-    const selBtnText = ` send select (${selectedCount}) `
-    const allBtnText = ` send all (${totalCount}) `
+    const selStyle = (label: string): string => {
+      const style =
+        selectedCount === 0
+          ? inActions && this.activeAction === 'select'
+            ? theme.border
+            : theme.btnDisabled
+          : inActions && this.activeAction === 'select'
+            ? theme.btnFocus
+            : theme.btnIdle
+      return `${style}${label}${RESET}`
+    }
+    const allStyle = (label: string): string => {
+      const style =
+        totalCount === 0
+          ? theme.btnDisabled
+          : inActions && this.activeAction === 'all'
+            ? theme.btnFocus
+            : theme.btnIdle
+      return `${style}${label}${RESET}`
+    }
 
-    const selStyled =
-      selectedCount === 0
-        ? inActions && this.activeAction === 'select'
-          ? `${theme.border}[${selBtnText}]${RESET}`
-          : `${theme.btnDisabled}[${selBtnText}]${RESET}`
-        : inActions && this.activeAction === 'select'
-          ? `${theme.btnFocus}[${selBtnText}]${RESET}`
-          : `${theme.btnIdle}[${selBtnText}]${RESET}`
+    const line1 = firstFitting(width, [
+      `${selStyle(`[ send select (${selectedCount}) ]`)}  ${allStyle(`[ send all (${totalCount}) ]`)}`,
+      `${selStyle(`[ 发所选 ${selectedCount} ]`)}  ${allStyle(`[ 发全部 ${totalCount} ]`)}`,
+      `${selStyle(`[发所选${selectedCount}]`)} ${allStyle(`[发全部${totalCount}]`)}`,
+    ])
 
-    const allStyled =
-      totalCount === 0
-        ? `${theme.btnDisabled}[${allBtnText}]${RESET}`
-        : inActions && this.activeAction === 'all'
-          ? `${theme.btnFocus}[${allBtnText}]${RESET}`
-          : `${theme.btnIdle}[${allBtnText}]${RESET}`
-
-    const line1 = `${selStyled}  ${allStyled}`
+    const listTiers = [
+      'Space 选 · Enter 改 · g 来源 · d 删 · x 清理 · ↓ 发送',
+      'Space 选 · Enter 改 · g 来源 · d 删 · ↓ 发送',
+      'Space 选 · Enter 改 · g 来源 · d 删',
+      'Space 选·Enter 改·g 源·d 删·↓ 发送',
+      'Space 选·Enter 改·↓ 发送',
+    ]
+    const listCandidates = this.zoomed
+      ? [
+          `${listTiers[0]} · f 返回`,
+          `${listTiers[1]} · f 返回`,
+          `${listTiers[2]} · f 返回`,
+          `${listTiers[3]}·f 返回`,
+          'Space 选·Enter 改·f 返回',
+        ]
+      : listTiers
     const line2 = this.toast
       ? `${theme.amber}${this.toast}${RESET}`
       : inActions
-        ? `${theme.muted}←→ 切换按钮 · Enter 确认发送 · ↑ 返回列表${RESET}`
-        : compact
-          ? `${theme.muted}Space 选 · Enter 改 · d 删 · g 来源 · ↓ 发送${RESET}`
-          : `${theme.muted}space · select | enter · edit | g · source | d · delete | x · clear all${this.zoomed ? ' · f · drawer' : ''}${RESET}`
+        ? firstFitting(width, [
+            `${theme.muted}←→ 切换按钮 · Enter 确认发送 · ↑ 返回列表${RESET}`,
+            `${theme.muted}←→ 切换 · Enter 发送 · ↑ 返回${RESET}`,
+            `${theme.muted}←→ 切换·Enter 发送·↑ 返回${RESET}`,
+          ])
+        : `${theme.muted}${firstFitting(width, listCandidates)}${RESET}`
 
     return { line1, line2 }
   }
@@ -696,7 +818,11 @@ export class SidebarPanel implements Component {
       this.processMaxScroll = viewport.maxScroll
       this.processRevealFocus = false
 
-      const procHint = `${theme.muted}↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭${RESET}`
+      const procHint = firstFitting(sideInnerW, [
+        `${theme.muted}↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭${RESET}`,
+        `${theme.muted}↑↓ Enter · e/c · f 全屏 · Esc 关闭${RESET}`,
+        `${theme.muted}↑↓/Enter · f 全屏 · Esc 关闭${RESET}`,
+      ])
       for (let y = 0; y < bodyH; y++) {
         if (y < pBodyH) {
           const line = built.lines[this.processScroll + y] ?? ''
@@ -711,7 +837,7 @@ export class SidebarPanel implements Component {
 
     const lines: string[] = []
     lines.push(this.renderTabBar(width))
-    lines.push(`${this.quoteZone === 'tabs' ? theme.borderFocus : theme.border}${'─'.repeat(width)}${RESET}`)
+    lines.push(this.renderRuleLine(width))
     for (let y = 0; y < bodyH; y++) {
       lines.push(sideBodyRows[y] ?? ' '.repeat(width))
     }
@@ -720,6 +846,7 @@ export class SidebarPanel implements Component {
   }
 
   private buildZoomProcessLines(width: number, height: number): string[] {
+    this.headerHits = emptyHeaderHits()
     const rows = Math.max(1, height)
     const turns = this.options.getTurns()
     const nodes = buildProcessTreeNodes(turns)
@@ -914,7 +1041,7 @@ export class SidebarPanel implements Component {
   render(width: number): readonly string[] {
     const w = countVisible(width)
     const rows = countVisible(this.options.getRows())
-    const height = this.zoomed ? rows : Math.max(1, rows - 1)
+    const height = rows
     const cache = this.cache
     if (
       !this.dirty &&
@@ -948,14 +1075,34 @@ export class SidebarPanel implements Component {
       this.markDirty()
       return { handled: true, render: true }
     }
-    if (event.type === 'click' && event.button === 'left' && this.activeTab === 'quotes') {
-      const row = this.rightScroll + (event.y - this.lastBodyTop)
-      const cardIdx = this.layoutCardRanges.findIndex((range) => row >= range.startRow && row <= range.endRow)
-      if (cardIdx >= 0) {
-        this.quoteZone = 'list'
-        this.activeCardIdx = cardIdx
-        this.markDirty()
-        return { handled: true, render: true }
+    if (event.type === 'click' && event.button === 'left') {
+      if (event.y === 0) {
+        const hits = this.headerHits
+        const inRange = (range: HeaderHitRange | null): boolean =>
+          range !== null && event.x >= range.start && event.x <= range.end
+        if (inRange(hits.close)) {
+          this.options.onRequestClose()
+          return { handled: true, render: true }
+        }
+        if (inRange(hits.quotes)) {
+          this.switchTab('quotes')
+          return { handled: true, render: true }
+        }
+        if (inRange(hits.process)) {
+          this.switchTab('process')
+          return { handled: true, render: true }
+        }
+        return undefined
+      }
+      if (this.activeTab === 'quotes') {
+        const row = this.rightScroll + (event.y - this.lastBodyTop)
+        const cardIdx = this.layoutCardRanges.findIndex((range) => row >= range.startRow && row <= range.endRow)
+        if (cardIdx >= 0) {
+          this.quoteZone = 'list'
+          this.activeCardIdx = cardIdx
+          this.markDirty()
+          return { handled: true, render: true }
+        }
       }
     }
     return undefined
@@ -1401,7 +1548,6 @@ export class DrawerController {
     return {
       anchor: 'right-center',
       width: drawerWidthFor(cols),
-      margin: { bottom: 1 },
       nonCapturing: true,
     }
   }

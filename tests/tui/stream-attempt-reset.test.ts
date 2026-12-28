@@ -267,7 +267,7 @@ test('drawer open keeps the main turn live: deltas and stream-reset apply withou
     app.tui.renderNow()
     const screen = app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
     assert.ok(screen.includes('LIVE_DURING_DRAWER'), 'main transcript keeps rendering under the drawer')
-    assert.ok(screen.includes('Process'), 'drawer remains visible on the same screen')
+    assert.ok(screen.includes('Quotes') && screen.includes('Esc 关闭'), 'drawer remains visible on the same screen')
     assert.ok(transcriptPlain(app).includes('LIVE_DURING_DRAWER'))
     app.handleEvent({ kind: 'tool.started', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', argumentsJson: '{}' })
     app.handleEvent({ kind: 'tool.finished', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', ok: true, summary: 'ok' })

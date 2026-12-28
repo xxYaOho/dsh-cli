@@ -120,7 +120,7 @@ test('grouping: consecutive assistant steps merge, empty-steps turn emits no hea
   panel.open('process')
   const lines = trimmedLines(panel)
   assert.equal(panel.activeTab, 'process')
-  assert.equal(lines.length, 23, 'drawer height is rows - 1')
+  assert.equal(lines.length, 24, 'drawer spans the full terminal height')
   assert.equal(lines[2], '   Turn 1 · 第一个问题')
   assert.equal(lines[3], '   ▸ Thought · 1.5s · 计划')
   assert.equal(lines[4], '   ▸ Assistant · 回答第一段 继续第二段')
@@ -331,7 +331,7 @@ test('scroll: viewport follows focus; PageUp/PageDown scroll clamped; expanding 
   process.stdout.write('')
   const initial = trimmedLines(panel)
   assert.equal(focusedRowText(panel), ' ▸ ▸ Assistant · a24')
-  assert.equal(initial.length, 23)
+  assert.equal(initial.length, 24)
   assert.ok(initial.includes('r24') || initial.join('\n').includes('a24'))
   panel.handleInput('k')
   assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 0s · t24')
@@ -403,7 +403,7 @@ test('ctrl+c is left to the main screen: the focused panel neither closes nor ca
   const turns = manyNodeTurns()
   const { panel, state } = makePanel({ turns, isRunning: () => true })
   panel.open('process')
-  assert.equal(rowText(panel, 22), ' ↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭')
+  assert.equal(rowText(panel, 23), ' ↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭')
   panel.handleInput('\x03')
   assert.equal(panel.active, true)
   assert.equal(state.backs, 0)
@@ -445,7 +445,7 @@ test('streaming TurnProcessStore: assistant deltas merge, markDirty keeps expans
   ])
 })
 
-test('width matrix 24/36/40/80/120: every rendered line fits the panel width and height is rows-1', () => {
+test('width matrix 24/36/40/80/120: every rendered line fits the panel width and full height', () => {
   const longTurns = [makeTurn('t', [
     thinking('想', 1),
     assistant(`很长的助手回答 ${'x'.repeat(100)}`),
@@ -460,7 +460,7 @@ test('width matrix 24/36/40/80/120: every rendered line fits the panel width and
     panel.open('process')
     panel.handleInput('e')
     const lines = panel.render(width)
-    assert.equal(lines.length, 19)
+    assert.equal(lines.length, 20)
     assertLinesFit(lines, width)
     for (const line of lines) assert.ok(line.startsWith(DARK_BG), 'background surface on every row')
   }
@@ -482,13 +482,11 @@ test('narrow width 36 and 24: chrome hints shrink and long text truncates within
     panel.open('process')
     panel.handleInput('e')
     const lines = trimmedLines(panel, 36)
-    assert.equal(lines.length, 15)
-    assert.ok(lines[0]?.includes('← 返回 (⇧←/Esc)'), lines[0])
-    assert.ok(lines[0]?.includes('Quotes (0)'), lines[0])
-    assert.ok(lines[0]?.includes('Pro'), lines[0])
+    assert.equal(lines.length, 16)
+    assert.equal(lines[0], ' Esc 关闭   │   Quotes   0   Process')
     assert.ok(lines.join('\n').includes('Turn 1 · 问一个很长的用户问题来…'), 'turn header truncated with ellipsis')
     assert.ok(lines.join('\n').includes('▸ ▾ edit'), 'focused edit row stays visible')
-    assert.ok(lines[14]?.startsWith(' ↑↓ 移动 · Enter 展开 · e/c'), lines[14])
+    assert.equal(lines[15], ' ↑↓ Enter · e/c · f 全屏 · Esc 关闭')
     assertLinesFit(panel.render(36), 36)
   }
   {
@@ -496,14 +494,103 @@ test('narrow width 36 and 24: chrome hints shrink and long text truncates within
     panel.open('process')
     panel.handleInput('e')
     const lines = trimmedLines(panel, 24)
-    assert.equal(lines.length, 11)
-    assert.ok(lines[0]?.includes('← ⇧←'), lines[0])
-    assert.ok(lines[0]?.includes('Proc'), lines[0])
+    assert.equal(lines.length, 12)
+    assert.equal(lines[0], 'Esc 关闭 │  Quotes   0')
     assert.ok(lines.join('\n').includes('很长的助手回答'), 'body text visible')
-    assert.ok(lines[10]?.startsWith(' ↑↓ 移动 · Enter 展开'), lines[10])
+    assert.ok(lines[11]?.startsWith(' ↑↓/Enter · f 全屏 · Es'), lines[11])
     assertLinesFit(panel.render(24), 24)
   }
 })
+
+test('drawer header keeps long hints untruncated at the 30-column target and focuses tabs with a heavy rule segment', () => {
+  const turns = [makeTurn('t', [assistant('x')], 'q')]
+  for (const width of [30, 36, 40, 48, 60]) {
+    const { panel } = makePanel({ turns, rows: 12 })
+    panel.open('process')
+    panel.render(width)
+    const lines = trimmedLines(panel, width)
+    assert.ok(lines[0]?.includes('Esc 关闭'), `width ${width} keeps the close keycap: ${lines[0]}`)
+    assert.ok(lines[0]?.includes('Quotes'), `width ${width} keeps Quotes tab: ${lines[0]}`)
+    assert.ok(lines[0]?.includes(width < 36 ? 'Proc' : 'Process'), `width ${width} tab label`)
+    assert.ok(lines.at(-1)?.startsWith(' ↑↓'), `width ${width} process hint row: ${lines.at(-1)}`)
+    assert.equal(lines.at(-1)?.endsWith('…'), false, `width ${width} hint is not cut mid-glyph: ${lines.at(-1)}`)
+    assertLinesFit(panel.render(width), width)
+  }
+
+  const store = new QuoteStore()
+  const { panel } = makePanel({ store, rows: 12 })
+  panel.open('quotes')
+  const focused = panel.render(40)
+  const plainFocused = focused.map((line) => stripTerminalSequences(line))
+  assert.ok(plainFocused[0]?.includes('Quotes'), plainFocused[0])
+  assert.ok(focused[1]?.includes('━'), 'focused tab zone draws a heavy underline segment under the active tab')
+  // Moving focus into the list clears the tab underline; the pills stay unchanged.
+  store.add('引用')
+  panel.markDirty()
+  panel.handleInput('\x1b[B')
+  assert.equal(panel.quoteZone, 'list')
+  const listFocused = panel.render(40)
+  assert.ok(!listFocused[1]?.includes('━'), 'list focus leaves the rule plain')
+  assert.ok(stripTerminalSequences(listFocused[0] ?? '').includes('Quotes'), listFocused[0])
+})
+
+test('drawer header is clickable: close keycap, Quotes tab and Process tab update state and handle misses', () => {
+  const store = new QuoteStore()
+  store.add('引用')
+  const { panel, state } = makePanel({ store, rows: 12 })
+  panel.open('process')
+  panel.render(36)
+  const click = (x: number, y = 0): TuiMouseEvent => ({
+    type: 'click', button: 'left', x, y, screenX: x, screenY: y,
+    width: 36, height: 12, shift: false, alt: false, ctrl: false, clickCount: 1,
+  })
+  // Quotes tab hit range (after close and divider).
+  assert.deepEqual(panel.handleMouse(click(16)), { handled: true, render: true })
+  assert.equal(panel.activeTab, 'quotes')
+  panel.render(36)
+  assert.deepEqual(panel.handleMouse(click(30)), { handled: true, render: true })
+  assert.equal(panel.activeTab, 'process')
+  // Close keycap at the far left.
+  assert.deepEqual(panel.handleMouse(click(2)), { handled: true, render: true })
+  assert.equal(state.backs, 1)
+  // Body rows do not trigger header actions.
+  assert.equal(panel.handleMouse(click(2, 4)), undefined)
+})
+
+test('quote footer and process hint tiers stay untruncated at 30/36/40 columns across footer states', () => {
+  const store = new QuoteStore()
+  for (let i = 1; i <= 12; i += 1) store.add(`引用 ${i}`, { selected: i <= 2 })
+  const { panel } = makePanel({ store, rows: 14 })
+  for (const width of [30, 36, 40]) {
+    panel.closeState()
+    panel.open('quotes')
+    panel.activeCardIdx = 0
+    const footer = () => trimmedLines(panel, width).slice(-2)
+    const check = (label: string): void => {
+      const [line1, line2] = footer()
+      assert.ok(line1 && line1.length > 0, `${label} @${width} line1 present`)
+      assert.ok(line2 && line2.length > 0, `${label} @${width} line2 present`)
+      assert.equal(line1.endsWith('…'), false, `${label} @${width} buttons not truncated: ${line1}`)
+      assert.equal(line2.endsWith('…'), false, `${label} @${width} hint not truncated: ${line2}`)
+      assertLinesFit(panel.render(width), width)
+    }
+    check('list')
+    panel.handleInput('\x1b[B')
+    panel.handleInput('\r')
+    assert.equal(panel.editingCard, true)
+    check('editing')
+    panel.handleInput('\x1b')
+    panel.handleInput('x')
+    assert.equal(panel.clearConfirm, true)
+    check('clear-confirm')
+    panel.handleInput('\x1b')
+    // Move to the action bar with the cursor.
+    for (let i = 0; i < 15; i += 1) panel.handleInput('\x1b[B')
+    assert.equal(panel.quoteZone, 'actions')
+    check('actions')
+  }
+})
+
 
 test('quotes mouse: wheel scrolls the list and click selects the card under the pointer', () => {
   const store = new QuoteStore()
@@ -536,7 +623,7 @@ test('drawer surface paints scheme tokens across rows and re-applies after inlin
   const { panel } = makePanel({ store, rows: 12 })
   panel.open('quotes')
   const dark = panel.render(48)
-  assert.equal(dark.length, 11)
+  assert.equal(dark.length, 12)
   assert.ok(dark[0]?.startsWith(DARK_BG))
   assert.ok(dark.join('').includes(`${DARK_BG}${DARK_BG}`) || dark.some((line) => line.includes('\x1b[0m' + DARK_BG)), 'reset segments keep the drawer background')
   for (const line of dark) assert.equal(visibleWidth(line), 48)

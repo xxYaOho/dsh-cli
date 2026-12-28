@@ -15,10 +15,10 @@
 
 ## TUI 架构
 
-- [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) | 3k | 主屏 TuiAltScreen 独立滚动区与固定底栏（取代原 Inline 前提）、40ms 流式合帧与顺序屏障、划词直达 Quote Mode、抽屉 overlay 与 `/about` 共享 AltScreen 零闪回及同步退屏兜底 | tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer
+- [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) | 3k | 主屏 TuiAltScreen 独立滚动区与固定底栏（取代原 Inline 前提）、40ms 流式合帧与顺序屏障、划词直达 Quote Mode、满高抽屉 overlay 与主列底栏预留、`/about` 共享 AltScreen 零闪回及同步退屏兜底 | tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer
 - [Alternate Screen 切换与终端协议避坑](alternate-screen-terminal-pitfalls.md) | 2k | 总结 DEC 2026 闭合序列、后台渲染静音、Ctrl+L/Cmd+L 差异与退出恢复顺序 | tui, ansi, dec2026, mouse, pitfall
-- [Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md) | 2k | 主屏 1 行阶段汇总与过程区零空行、方案 B 历史时序回填、`/about` 冻结双缓冲防清屏与抽屉 overlay 实时渲染、连续相位拍岸浪花与 3s 滞回、2 行自适应底栏 | tui, codex, folding, wave-motion, process-inspector, history, status-bar
+- [Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md) | 2k | 主屏 1 行阶段汇总与过程区零空行、方案 B 历史时序回填、`/about` 冻结双缓冲防清屏与抽屉 overlay 实时渲染、连续相位拍岸浪花与 3s 滞回、2 层固定状态栏与主列预留 | tui, codex, folding, wave-motion, process-inspector, history, status-bar
 - [pi-tui Kitty Key Release 穿透与 DSH 审批静默崩溃避坑](pi-tui-kitty-release-and-approval-crash-pitfalls.md) | 1k | Ghostty/Kitty Flag 2 松手事件穿透根因与全入口拦截、DSH 多语言 displayReason 崩溃与 onFatal 竞态吞报错解法 | tui, pi-tui, kitty, key-release, approval, dsh, onfatal, pitfall
-- [过程详单并入抽屉双模式决策](process-detail-shared-model-and-divergence.md) | 2k | process-tree-model.ts 仅共享 6 个无样式纯符号的边界与时序契约、`SidebarPanel` drawer/zoom 双模式、Tab 记忆与 Esc 链、底色 token 与来源跳转、表征测试冻结约束 | tui, process-inspector, sidebar, process-tree, shared-model, drawer, zoom, overlay
+- [过程详单并入抽屉双模式决策](process-detail-shared-model-and-divergence.md) | 2k | process-tree-model.ts 仅共享 6 个无样式纯符号的边界与时序契约、`SidebarPanel` drawer/zoom 双模式、Tab 记忆与 Esc 链、抽屉头部胶囊与鼠标命中、满高底栏分档与固定两层状态栏、底色 token 与来源跳转、表征测试冻结约束 | tui, process-inspector, sidebar, process-tree, shared-model, drawer, zoom, overlay
 - [pi-tui 截断 ANSI 收尾与过程详单测试夹具避坑](pi-tui-truncate-and-process-test-pitfalls.md) | 1k | truncateToWidth 截断双 \x1b[0m 包裹省略号、连续 assistant 合并夹具陷阱、Sidebar 无公开 close 与 dist/ 构建边界 | tui, pi-tui, truncateToWidth, ansi, process-tree, test-fixture, dist, pitfall
 

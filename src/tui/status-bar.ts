@@ -165,11 +165,40 @@ function plainBadgeGroup(status: StatusSnapshot): string {
 
 export interface StatusBarOptions {
   homeDir?: string
+  getRightInset?: () => number
+}
+
+function clampRightInset(raw: number | undefined, width: number): number {
+  if (typeof raw !== 'number' || !Number.isFinite(raw)) return 0
+  return Math.max(0, Math.min(width - 1, Math.floor(raw)))
+}
+
+function padLineToWidth(line: string, width: number): string {
+  const lw = visibleWidth(line)
+  if (lw >= width) return truncateToWidth(line, width, '')
+  return line + ' '.repeat(width - lw)
+}
+
+function effortLabel(status: StatusSnapshot): string | null {
+  const effort = status.effort?.trim()
+  if (!effort || effort === '-') return null
+  return effort
+}
+
+function contextUsageLabel(status: StatusSnapshot): string | null {
+  const label = formatContextLabel(status)
+  return label === 'ctx --' ? null : label
+}
+
+function cacheUsageLabel(status: StatusSnapshot): string | null {
+  const value = formatCacheHitPercentValue(status.cacheHitPercent)
+  return value === '--' ? null : `cache ${value}%`
 }
 
 export class StatusBar implements Component {
   private status: StatusSnapshot
   private readonly homeDir: string
+  private readonly getRightInset?: () => number
   private compact = false
   private maxRows: number | undefined = undefined
   private cachedKey = ''
@@ -178,6 +207,7 @@ export class StatusBar implements Component {
   constructor(initial: StatusSnapshot, options: StatusBarOptions = {}) {
     this.status = { ...initial }
     this.homeDir = options.homeDir ?? process.env.HOME ?? os.homedir()
+    this.getRightInset = options.getRightInset
   }
 
   setStatus(status: StatusSnapshot): void {
@@ -220,41 +250,48 @@ export class StatusBar implements Component {
       : (this.status.branch ?? 'no-git')
   }
 
-  private renderSingleLine(w: number): string | null {
-    const sep = semantic.muted(' · ')
-    const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
-    const left = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(this.status.effort ?? '-')}${sep}${semantic.muted(this.locLabel())} ${semantic.muted(pathLabel)}`
-    const right = `${formatBadgeGroup(this.status)}${sep}${semantic.muted(formatCacheHitLabel(this.status))}`
-    if (!fitsLeftRight(left, right, w)) return null
-    return joinLeftRight(left, right, w)
-  }
-
   private renderTwoRows(w: number): readonly string[] {
     const sep = semantic.muted(' · ')
-    const leftHead = `  ${paint(this.status.model, { bold: true })}${sep}${semantic.muted(this.status.effort ?? '-')}`
-    const leftModelOnly = `  ${paint(this.status.model, { bold: true })}`
-    const badgeGroup = formatBadgeGroup(this.status)
-    const cachePart = `${sep}${semantic.muted(formatCacheHitLabel(this.status))}`
-    const rightFull = `${badgeGroup}${cachePart}`
+    const model = `  ${paint(this.status.model, { bold: true })}`
+    const effort = effortLabel(this.status)
+    const leftFull = effort === null ? model : `${model}${sep}${semantic.muted(effort)}`
+    const badges = formatBadgeGroup(this.status)
+    const permission = formatPermissionBadge(this.status.permission)
     let rowOne: string
-    if (fitsLeftRight(leftHead, rightFull, w)) {
-      rowOne = joinLeftRight(leftHead, rightFull, w)
-    } else if (fitsLeftRight(leftHead, badgeGroup, w)) {
-      rowOne = joinLeftRight(leftHead, badgeGroup, w)
-    } else if (fitsLeftRight(leftModelOnly, rightFull, w)) {
-      rowOne = joinLeftRight(leftModelOnly, rightFull, w)
-    } else if (fitsLeftRight(leftModelOnly, badgeGroup, w)) {
-      rowOne = joinLeftRight(leftModelOnly, badgeGroup, w)
+    if (fitsLeftRight(leftFull, badges, w)) {
+      rowOne = joinLeftRight(leftFull, badges, w)
+    } else if (fitsLeftRight(model, badges, w)) {
+      rowOne = joinLeftRight(model, badges, w)
+    } else if (fitsLeftRight(model, permission, w)) {
+      rowOne = joinLeftRight(model, permission, w)
     } else {
-      rowOne = truncateToWidth(leftModelOnly, w, '…')
+      rowOne = truncateToWidth(model, w, '…')
     }
-    const budget = Math.max(0, w - 2)
+
     const loc = this.locLabel()
     const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
-    const rowTwoRaw = fitBranchPath(loc, pathLabel, budget)
-    const rowTwo = rowTwoRaw === ''
-      ? ''
-      : truncateToWidth(`  ${semantic.muted(rowTwoRaw)}`, w, '')
+    const branch = `${loc} ${pathLabel}`
+    const ctx = contextUsageLabel(this.status)
+    const cache = cacheUsageLabel(this.status)
+    const candidates: string[] = []
+    if (ctx !== null && cache !== null) candidates.push(`${ctx}${sep}${cache}`)
+    if (ctx !== null) candidates.push(ctx)
+    if (ctx === null && cache !== null) candidates.push(cache)
+    let chosen: string | null = null
+    for (const right of candidates) {
+      const branchBudget = w - visibleWidth(right) - 4
+      if (branchBudget >= visibleWidth(branch)) {
+        chosen = right
+        break
+      }
+    }
+    let rowTwo: string
+    if (chosen !== null) {
+      rowTwo = joinLeftRight(`  ${semantic.muted(branch)}`, chosen, w)
+    } else {
+      const fitted = fitBranchPath(loc, pathLabel, Math.max(0, w - 2))
+      rowTwo = fitted === '' ? '' : truncateToWidth(`  ${semantic.muted(fitted)}`, w, '')
+    }
     return [rowOne, rowTwo]
   }
 
@@ -268,7 +305,7 @@ export class StatusBar implements Component {
     const badges = formatBadgeGroup(this.status)
     const badgesPlain = plainBadgeGroup(this.status)
     const pathLabel = formatHomeRelativePath(this.status.cwd, this.homeDir)
-    const cacheLabel = formatCacheHitLabel(this.status)
+    const cacheLabel = cacheUsageLabel(this.status)
     const badgeStart = visibleWidth(line) + visibleWidth(sep)
     if (badgeStart + visibleWidth(badgesPlain) <= w) {
       line += `${sep}${badges}`
@@ -279,9 +316,11 @@ export class StatusBar implements Component {
     }
 
     const remainingAfterBadges = w - visibleWidth(line)
-    const pathWithCache = `${sep}${semantic.muted(pathLabel)}${sep}${semantic.muted(cacheLabel)}`
-    if (visibleWidth(pathWithCache) <= remainingAfterBadges) {
-      return truncateToWidth(`${line}${pathWithCache}`, w, '')
+    if (cacheLabel !== null) {
+      const pathWithCache = `${sep}${semantic.muted(pathLabel)}${sep}${semantic.muted(cacheLabel)}`
+      if (visibleWidth(pathWithCache) <= remainingAfterBadges) {
+        return truncateToWidth(`${line}${pathWithCache}`, w, '')
+      }
     }
     const pathOnly = `${sep}${semantic.muted(pathLabel)}`
     if (visibleWidth(pathOnly) <= remainingAfterBadges) {
@@ -298,19 +337,20 @@ export class StatusBar implements Component {
 
   render(width: number): readonly string[] {
     const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
-    let out: readonly string[]
-    if (this.wantsTwoRows()) {
-      const single = this.renderSingleLine(w)
-      out = single !== null ? [single] : this.renderTwoRows(w)
-    } else {
-      out = [this.renderCompactRow(w)]
-    }
-    const key = `${w}|${out.join('\n')}`
+    const inset = clampRightInset(this.getRightInset?.(), w)
+    const effW = Math.max(1, w - inset)
+    const content = this.wantsTwoRows() ? this.renderTwoRows(effW) : [this.renderCompactRow(effW)]
+    const out = content.map((line) => padLineToWidth(line, w))
+    const key = `${w}|${inset}|${out.join('\n')}`
     if (key === this.cachedKey) return this.cached
     this.cachedKey = key
-    this.cached = out.map((line) => truncateToWidth(line, w, ''))
+    this.cached = out
     return this.cached
   }
+}
+
+export interface HintBarOptions {
+  getRightInset?: () => number
 }
 
 export class HintBar implements Component {
@@ -319,6 +359,11 @@ export class HintBar implements Component {
   private maxRows = 1
   private cachedKey = ''
   private cached: readonly string[] = []
+  private readonly getRightInset?: () => number
+
+  constructor(options: HintBarOptions = {}) {
+    this.getRightInset = options.getRightInset
+  }
 
   setHint(hint: string | null): void {
     this.hint = hint
@@ -348,6 +393,8 @@ export class HintBar implements Component {
   render(width: number): readonly string[] {
     if (this.maxRows <= 0) return []
     const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
+    const inset = clampRightInset(this.getRightInset?.(), w)
+    const effW = Math.max(1, w - inset)
     let content: string | null = null
     if (this.hint !== null && this.hint !== '') {
       content = paint(this.hint, { color: 3 })
@@ -356,14 +403,14 @@ export class HintBar implements Component {
     }
     if (content === null) {
       const blank = ['']
-      const key = `${w}|blank`
+      const key = `${w}|${inset}|blank`
       if (key === this.cachedKey) return this.cached
       this.cachedKey = key
       this.cached = blank
       return this.cached
     }
-    const line = truncateToWidth(`  ${content}`, w, '')
-    const key = `${w}|${line}`
+    const line = padLineToWidth(truncateToWidth(`  ${content}`, effW, ''), w)
+    const key = `${w}|${inset}|${line}`
     if (key === this.cachedKey) return this.cached
     this.cachedKey = key
     this.cached = [line]

@@ -848,19 +848,25 @@ test('Benign RPC error containing "closed" does not trigger permanent disconnect
 test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-dock pins input, and /mode switches preset with new session', async () => {
   const h = await createHarness({ cols: 100, rows: 30 })
   try {
-    // Bottom-dock layout fills viewport height (30 rows) with one-line status bar at bottom
+    // Bottom-dock layout fills viewport height (30 rows) with a fixed two-row status bar at bottom
     const initialLines = screenPlainFromTui(h.app)
     assert.equal(initialLines.length, 30, 'ScrollView grow pins input dock to bottom of 30-row terminal')
     const statusLines = h.app.statusBar.render(100).map((line) => stripTerminalSequences(line))
-    assert.equal(statusLines.length, 1, 'wide status bar stays single-line')
+    assert.equal(statusLines.length, 2, 'wide status bar stays fixed at two rows')
     assert.ok(statusLines[0]?.includes('workspace-write'), `status bar carries permission: ${statusLines[0]}`)
-    assert.ok(statusLines[0]?.includes('cache hit --'), `unreported cache shows placeholder: ${statusLines[0]}`)
-    assert.ok(!statusLines[0]?.includes('context'), 'context removed from bottom bar')
+    assert.ok(statusLines[0]?.includes('mock-pro') && statusLines[0]?.includes('medium'), `status row 1 carries model/effort: ${statusLines[0]}`)
+    assert.ok(statusLines[1]?.includes('main'), `status row 2 carries branch/location: ${statusLines[1]}`)
+    assert.ok(!statusLines.join('\n').includes('cache hit --'), 'unreported cache hides instead of showing a placeholder')
+    assert.ok(!statusLines.join('\n').includes('cache '), 'unreported cache hides the usage item')
+    assert.ok(!statusLines.join('\n').includes('context'), 'context label removed from bottom bar')
 
     h.app.hintBar.setHint('再按一次 Ctrl+C 退出')
     const hintLine = stripTerminalSequences(h.app.hintBar.render(100)[0] ?? '')
     assert.ok(hintLine.includes('再按一次 Ctrl+C 退出'), hintLine)
-    assert.ok(!stripTerminalSequences(h.app.statusBar.render(100)[0] ?? '').includes('再按一次 Ctrl+C 退出'), 'hint not in bottom bar')
+    assert.ok(
+      !h.app.statusBar.render(100).map((line) => stripTerminalSequences(line)).join('\n').includes('再按一次 Ctrl+C 退出'),
+      'hint not in bottom bar',
+    )
     h.app.hintBar.setHint(null)
 
     const narrowBar = h.app.statusBar.render(32)
@@ -925,6 +931,7 @@ test('process hint lives on the collapsed summary row and transient hints use th
     const running = h.app.submitPrompt('产生过程记录')
     await waitFor(() => transcriptPlain(h.app).includes('Reading src/a.ts'), 2000, 'live tool row appears expanded')
     assert.ok(!statusBarPlain(h.app).includes('ctrl+t'), 'process hint is not in bottom bar while running')
+    assert.equal(h.app.statusBar.render(100).length, 2, 'status bar remains two fixed rows')
     hold.resolve()
     await running
     await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
@@ -932,7 +939,7 @@ test('process hint lives on the collapsed summary row and transient hints use th
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('⇧→ 过程'), 'completed summary row carries the drawer hint')
     assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
-    assert.ok(statusBarPlain(h.app).includes('cache hit --'), 'bottom bar keeps cache hit')
+    assert.ok(!statusBarPlain(h.app).includes('cache hit --'), 'unreported cache stays hidden in the bottom bar')
 
     await h.app.submitPrompt('/clear')
     await waitFor(() => !transcriptPlain(h.app).includes('⇧→ 过程'), 2000, 'summary clears after /clear')

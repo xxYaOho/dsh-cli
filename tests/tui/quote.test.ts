@@ -5,7 +5,7 @@ import { MockEngine, type MockTurnDriver } from '../../dist/protocol/mock-engine
 import type { HistoryTurn, StatusSnapshot } from '../../dist/protocol/types.js'
 import { DshTuiApp } from '../../dist/tui/app.js'
 import { QuoteStore, assembleQuotesMarkdown, type QuoteItem } from '../../dist/tui/quote-store.js'
-import { DrawerController, SidebarPanel } from '../../dist/tui/sidebar.js'
+import { DrawerController, drawerWidthFor, SidebarPanel } from '../../dist/tui/sidebar.js'
 import { DshAltScreenTui } from '../../dist/tui/alt-screen-tui.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
@@ -251,7 +251,9 @@ test('SidebarPanel: tabs, quote focus zones, edit cancel, delete/undo and send g
   const plain = () => panel.render(48).map((l) => stripTerminalSequences(l))
   assert.equal(panel.activeTab, 'quotes')
   assert.equal(panel.quoteZone, 'list')
-  assert.ok(plain()[0]?.includes('Quotes (2)') && plain()[0]?.includes('Process'), plain()[0])
+  assert.ok(plain()[0]?.includes('Esc 关闭'), plain()[0])
+  assert.ok(plain()[0]?.includes('Quotes') && plain()[0]?.includes(' 2 '), plain()[0])
+  assert.ok(plain()[0]?.includes('Process'), plain()[0])
   assert.ok(plain().some((l) => l.includes('第一段引用原文')))
   assert.ok(plain().some((l) => l.includes('第二段引用原文')))
   for (const line of panel.render(48)) {
@@ -334,13 +336,14 @@ test('DrawerController: overlay open/close shares AltScreen with paired frames a
     assert.equal(drawer.active, true)
     assert.equal(drawer.isFocused(), true)
     assert.equal(tui.getFocusedComponent(), drawer.panel)
-    assert.deepEqual(drawer.getBounds(), { row: 0, col: 66, width: 44, height: 25 })
+    assert.deepEqual(drawer.getBounds(), { row: 0, col: 77, width: 33, height: 26 })
     const openOutput = mt.consumeWrites()
     assert.equal(openOutput.includes('\x1b[?1049h'), false, 'overlay never re-enters AltScreen')
     assert.equal(openOutput.includes('\x1b[?1049l'), false, 'overlay never leaves AltScreen')
     assert.equal(openOutput.includes('\x1b[2J'), false)
     assert.equal(countOccurrences(openOutput, '\x1b[?2026h'), countOccurrences(openOutput, '\x1b[?2026l'))
-    assert.ok(stripTerminalSequences(openOutput).includes('Quotes (1)'))
+    const openPlain = stripTerminalSequences(openOutput)
+    assert.ok(openPlain.includes('Quotes') && openPlain.includes(' 1 '), 'drawer header shows the quote count badge')
 
     // Shift+Left handled by the focused panel closes the drawer and returns focus.
     mt.emitInput('\x1b[1;2D')
@@ -360,6 +363,46 @@ test('DrawerController: overlay open/close shares AltScreen with paired frames a
     assert.equal(mt.writes.length, writesBefore, 'closing/disposing an inactive drawer writes nothing')
   } finally {
     tui.stop()
+  }
+})
+
+test('DshTuiApp: open drawer reserves StatusBar and HintBar width inside the main column, zoom releases it', async () => {
+  const h = await createAppHarness({ cols: 100, rows: 24 })
+  try {
+    h.app.tui.renderNow()
+    const before = stripTerminalSequences(h.app.statusBar.render(100).join('\n'))
+    assert.ok(!before.includes('cache hit --') && !before.includes('ctx --'), 'placeholders stay hidden before opening the drawer')
+
+    h.mt.emitInput('\x1b[1;2C')
+    assert.equal(h.app.isSidebarOpen, true)
+    h.app.tui.renderNow()
+    const drawerW = drawerWidthFor(100)
+    assert.equal(drawerW, 30)
+    const opened = h.app.statusBar.render(100).map((line) => stripTerminalSequences(line))
+    assert.equal(opened.length, 2)
+    assert.ok(opened[0]?.slice(0, 100 - drawerW).includes('workspace-write'), opened[0])
+    for (const line of opened) {
+      assert.equal(line.slice(100 - drawerW).trim(), '', 'status bar content stays left of the drawer column')
+      assert.ok(visibleWidth(line) === 100)
+    }
+
+    h.app.hintBar.setHint('主列提示')
+    const hint = stripTerminalSequences(h.app.hintBar.render(100)[0] ?? '')
+    assert.ok(hint.slice(0, 100 - drawerW).includes('主列提示'), hint)
+    assert.equal(hint.slice(100 - drawerW).trim(), '', 'hint stays left of the drawer column')
+    h.app.hintBar.setHint(null)
+
+    h.mt.emitInput('f')
+    assert.equal(h.app.isDrawerZoomed, true)
+    const zoomed = stripTerminalSequences(h.app.statusBar.render(100)[0] ?? '')
+    assert.ok(zoomed.slice(100 - drawerW).includes('workspace-write'), 'full-window zoom releases the inset')
+
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isSidebarOpen, false)
+    const restored = stripTerminalSequences(h.app.statusBar.render(100)[0] ?? '')
+    assert.ok(restored.slice(100 - drawerW).includes('workspace-write'), 'closing the drawer restores full-width status rows')
+  } finally {
+    await h.app.dispose()
   }
 })
 
@@ -539,7 +582,8 @@ test('DshTuiApp: slash command does not consume quotes; /new /clear /mode /resum
     assert.equal(h.app.isSidebarOpen, true)
     h.app.tui.renderNow()
     const reviewPlain = stripTerminalSequences(h.mt.writes.join(''))
-    assert.ok(reviewPlain.includes('Quotes (0)') && reviewPlain.includes('Process'), 'drawer opens over the live main view')
+    assert.ok(reviewPlain.includes('Quotes'), 'drawer opens over the live main view')
+    assert.ok(reviewPlain.includes('Esc 关闭'), 'drawer header exposes the close keycap')
     h.mt.emitInput('\x1b')
     assert.equal(h.app.isSidebarOpen, false)
   } finally {
