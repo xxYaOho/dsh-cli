@@ -45,6 +45,7 @@ import {
 } from './settings-store.js'
 import { AUXILIARY_ENV_KEYS, planAuxiliaryRows } from './auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './auxiliary-patch-file.js'
+import { MULTIMODAL_ENV_VARS, modalitiesForMultimodal } from './multimodal.js'
 
 export class CliArgError extends Error {
   readonly code: string
@@ -180,8 +181,10 @@ const ROOT_OPTIONS: readonly LocalizedHelpRow[] = [
   { label: '--base-url <url>', en: 'Base URL for a custom route', zh: '自定义路由的基础 URL' },
   { label: '--api <protocol>', en: 'API protocol for a custom route (default: openai-completions)', zh: '自定义路由的 API 协议（默认：openai-completions）' },
   { label: '--models <csv>', en: 'Extra model IDs for a custom route', zh: '自定义路由的额外模型 ID' },
-  { label: '--input <csv>', en: 'Input types for custom route models: text, image', zh: '自定义路由的模型输入类型：text、image' },
-  { label: '--default-input <csv>', en: 'Default input types when a model declares none: text, image', zh: '模型未声明输入类型时的默认值：text、image' },
+  { label: '--multimodal', en: 'Enable image input for the current model (text+image)', zh: '开启当前模型的图片输入（text+image）' },
+  { label: '--no-multimodal', en: 'Disable image input for the current model (text only)', zh: '关闭当前模型的图片输入（仅 text）' },
+  { label: '--input <csv>', en: 'Advanced: explicit input types for custom route models: text, image', zh: '高级用法：自定义路由模型的显式输入类型：text、image' },
+  { label: '--default-input <csv>', en: 'Advanced: default input types when a model declares none: text, image', zh: '高级用法：模型未声明输入类型时的默认值：text、image' },
   { label: '--reasoning-efforts <csv>', en: 'Allowed reasoning levels: off, minimal, low, medium, high, xhigh, max', zh: '允许的推理档位：off、minimal、low、medium、high、xhigh、max' },
   { label: '--no-reasoning', en: 'Disable reasoning for a custom route', zh: '禁用自定义路由的推理能力' },
   { label: '--context-window <n>', en: 'Context window size for a custom route', zh: '自定义路由的上下文窗口大小' },
@@ -339,6 +342,33 @@ function parseBoolEnv(raw: string | undefined): boolean {
   return norm === '1' || norm === 'true' || norm === 'yes' || norm === 'on'
 }
 
+function parseStrictBoolValue(raw: string, sourceLabel: string): boolean {
+  const norm = raw.trim().toLowerCase()
+  if (norm === 'true') return true
+  if (norm === 'false') return false
+  throw new CliArgError('INVALID_ARG', `${sourceLabel} must be true or false, got "${raw}"`)
+}
+
+function readMultimodalEnv(env: NodeJS.ProcessEnv): { value?: boolean; source?: string } {
+  const entries: Array<{ name: string; value: boolean }> = []
+  for (const name of MULTIMODAL_ENV_VARS) {
+    const raw = env[name]
+    if (raw === undefined || raw.trim() === '') continue
+    entries.push({ name, value: parseStrictBoolValue(raw, name) })
+  }
+  if (entries.length === 0) return {}
+  const first = entries[0]!
+  for (const entry of entries.slice(1)) {
+    if (entry.value !== first.value) {
+      throw new CliArgError(
+        'CONFLICTING_ARGS',
+        `Conflicting ${first.name}=${String(first.value)} and ${entry.name}=${String(entry.value)}; set only one or make them agree`,
+      )
+    }
+  }
+  return { value: first.value, source: first.name }
+}
+
 function parsePositiveInt(raw: string, flag: string): number {
   const num = Number(raw)
   if (!Number.isSafeInteger(num) || num <= 0) {
@@ -437,6 +467,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let cliBaseUrl: string | undefined
   let cliApi: string | undefined
   let cliModelsCsv: string | undefined
+  let cliMultimodal: boolean | undefined
   let cliInputCsv: string | undefined
   let cliDefaultInputCsv: string | undefined
   let cliReasoningEffortsCsv: string | undefined
@@ -723,6 +754,16 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     } else if (arg === '--models') {
       cliModelsCsv = takeValue(i, arg)
       i += 1
+    } else if (arg === '--multimodal' || arg === '--no-multimodal' || arg.startsWith('--multimodal=')) {
+      const next = arg === '--multimodal'
+        ? true
+        : arg === '--no-multimodal'
+          ? false
+          : parseStrictBoolValue(arg.slice('--multimodal='.length), '--multimodal')
+      if (cliMultimodal !== undefined && cliMultimodal !== next) {
+        throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine conflicting --multimodal / --no-multimodal values')
+      }
+      cliMultimodal = next
     } else if (arg === '--input') {
       cliInputCsv = takeValue(i, arg)
       i += 1
@@ -850,6 +891,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   const envReasoningEffortsCsv = env.DSH_CLI_REASONING_EFFORTS?.trim() || undefined
   const envPermission = env.DSH_CLI_PERMISSION?.trim() || undefined
   const envForceCredentials = parseBoolEnv(env.DSH_CLI_ENV_CREDENTIALS)
+  const envMultimodal = readMultimodalEnv(env)
 
   const loadedProject = wrapSettingsError(() => loadProjectConfig(resolvedCwd))
   const loadedUser = wrapSettingsError(() =>
@@ -891,6 +933,17 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     ? undefined
     : parseInputModalitiesCsv(defaultInputCsv, cliDefaultInputCsv !== undefined ? '--default-input' : 'DSH_CLI_DEFAULT_INPUT')
   const reasoningEffortsCsv = cliReasoningEffortsCsv ?? envReasoningEffortsCsv
+  const multimodalValue = cliMultimodal ?? envMultimodal.value
+  const multimodalSource = cliMultimodal !== undefined
+    ? (cliMultimodal ? '--multimodal' : '--no-multimodal')
+    : envMultimodal.source
+  if (multimodalValue !== undefined && inputCsv !== undefined) {
+    const inputSource = cliInputCsv !== undefined ? '--input' : 'DSH_CLI_INPUT'
+    throw new CliArgError(
+      'CONFLICTING_ARGS',
+      `Cannot combine ${multimodalSource ?? 'multimodal'} with ${inputSource}; the boolean switch sets model input to text or text+image, while ${inputSource} is the advanced modality array`,
+    )
+  }
 
   if (cliNoReasoning && reasoningEffortsCsv !== undefined) {
     throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine --no-reasoning with --reasoning-efforts')
@@ -973,23 +1026,27 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       baseURL,
       models: modelList,
       ...(parsedInput !== undefined ? { input: parsedInput } : {}),
+      ...(multimodalValue !== undefined ? { modelInputs: { [model]: modalitiesForMultimodal(multimodalValue) } } : {}),
       ...(parsedDefaultInput !== undefined ? { defaultInput: parsedDefaultInput } : {}),
       contextWindow: cliContextWindow,
       maxTokens: cliMaxTokens,
       reasoningEfforts,
     }
-  } else if (parsedInput !== undefined || parsedDefaultInput !== undefined) {
+  } else if (parsedInput !== undefined || parsedDefaultInput !== undefined || multimodalValue !== undefined) {
     // CLI/env input overrides may target a persisted dsh-cli provider without
     // turning it into an ephemeral custom route; require that provider to exist.
     if (provider === undefined || providers[provider] === undefined) {
       throw new CliArgError(
         'INVALID_ARG',
-        'Options --input/--default-input require a custom route (--api-key-env and --base-url) or a provider configured in dsh-cli settings.json',
+        'Options --multimodal/--no-multimodal, --input, and --default-input require a custom route (--api-key-env and --base-url) or a provider configured in dsh-cli settings.json',
       )
     }
     const currentProvider = providers[provider]
     const nextProvider: SettingsProviderConfig = { ...currentProvider }
-    if (parsedDefaultInput !== undefined) nextProvider.defaultInput = parsedDefaultInput
+    if (parsedDefaultInput !== undefined) {
+      delete nextProvider.multimodal
+      nextProvider.defaultInput = parsedDefaultInput
+    }
     if (parsedInput !== undefined) {
       if (currentProvider.models === undefined || currentProvider.models.length === 0) {
         throw new CliArgError(
@@ -997,9 +1054,42 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
           `Option --input requires provider \"${provider}\" to list models in settings.json; add models or use --default-input`,
         )
       }
-      nextProvider.models = currentProvider.models.map((entry) =>
-        typeof entry === 'string' ? { id: entry, input: parsedInput } : { ...entry, input: parsedInput },
-      )
+      nextProvider.models = currentProvider.models.map((entry) => {
+        if (typeof entry === 'string') return { id: entry, input: parsedInput }
+        const { multimodal: _multimodal, ...rest } = entry
+        return { ...rest, input: parsedInput }
+      })
+    }
+    if (multimodalValue !== undefined) {
+      if (model === undefined) {
+        throw new CliArgError(
+          'INVALID_ARG',
+          `${multimodalSource ?? 'multimodal'} requires a model; pass -m/--model or save defaults.model`,
+        )
+      }
+      if (currentProvider.models === undefined || currentProvider.models.length === 0) {
+        throw new CliArgError(
+          'INVALID_ARG',
+          `${multimodalSource ?? 'multimodal'} requires provider \"${provider}\" to list models in settings.json; add models or use models[].multimodal`,
+        )
+      }
+      const targetModel = model
+      let matched = false
+      nextProvider.models = currentProvider.models.map((entry) => {
+        const id = typeof entry === 'string' ? entry : entry.id
+        if (id !== targetModel) return entry
+        matched = true
+        const modalities = modalitiesForMultimodal(multimodalValue)
+        if (typeof entry === 'string') return { id: entry, input: modalities }
+        const { multimodal: _multimodal, ...rest } = entry
+        return { ...rest, input: modalities }
+      })
+      if (!matched) {
+        throw new CliArgError(
+          'INVALID_ARG',
+          `Model \"${targetModel}\" is not listed under provider \"${provider}\" in settings.json; add it or use --input/--default-input`,
+        )
+      }
     }
     providers[provider] = nextProvider
   }
@@ -1013,6 +1103,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       cliBaseUrl ||
       cliApi ||
       cliModelsCsv ||
+      cliMultimodal !== undefined ||
       cliInputCsv ||
       cliDefaultInputCsv ||
       cliReasoningEffortsCsv ||
@@ -1030,6 +1121,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       envBaseUrl ||
       envApi ||
       envModelsCsv ||
+      envMultimodal.value !== undefined ||
       envInputCsv ||
       envDefaultInputCsv ||
       envReasoningEffortsCsv ||

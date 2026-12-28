@@ -343,6 +343,198 @@ test('custom route and persisted provider input capability flags parse, validate
   }
 })
 
+test('multimodal boolean switch maps to model input with precedence, aliases, and conflict checks', () => {
+  const tmp = makeTempDir('dsh-args-multimodal-')
+  try {
+    const routeArgs = [
+      '--provider', 'gateway',
+      '-m', 'vision-model',
+      '--models', 'extra-model',
+      '--api-key-env', 'GATEWAY_KEY',
+      '--base-url', 'http://127.0.0.1:9999/v1',
+    ]
+    const on = parseCliArgs([...routeArgs, '--multimodal'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.deepEqual(on.customRoute?.modelInputs, { 'vision-model': ['text', 'image'] })
+    assert.equal(on.customRoute?.input, undefined)
+    assert.equal(on.ephemeral, true)
+
+    const off = parseCliArgs([...routeArgs, '--no-multimodal'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.deepEqual(off.customRoute?.modelInputs, { 'vision-model': ['text'] })
+    const equalsOff = parseCliArgs([...routeArgs, '--multimodal=false'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    assert.deepEqual(equalsOff.customRoute?.modelInputs, { 'vision-model': ['text'] })
+
+    const fromPrimaryEnv = parseCliArgs(routeArgs, {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_MULTIMODAL: 'true' },
+      homedir: tmp,
+    })
+    assert.deepEqual(fromPrimaryEnv.customRoute?.modelInputs, { 'vision-model': ['text', 'image'] })
+    assert.equal(fromPrimaryEnv.ephemeral, true)
+    const fromAliasEnv = parseCliArgs(routeArgs, {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp, DSC_MULTIMODAL: 'false' },
+      homedir: tmp,
+    })
+    assert.deepEqual(fromAliasEnv.customRoute?.modelInputs, { 'vision-model': ['text'] })
+    const cliWinsOverEnv = parseCliArgs([...routeArgs, '--multimodal'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_MULTIMODAL: 'false' },
+      homedir: tmp,
+    })
+    assert.deepEqual(cliWinsOverEnv.customRoute?.modelInputs, { 'vision-model': ['text', 'image'] })
+
+    for (const badEnv of ['maybe', '1']) {
+      assert.throws(
+        () => parseCliArgs(routeArgs, { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_MULTIMODAL: badEnv }, homedir: tmp }),
+        (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+      )
+    }
+    assert.throws(
+      () => parseCliArgs([...routeArgs, '--multimodal=yes'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+    )
+    assert.throws(
+      () => parseCliArgs(routeArgs, {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_MULTIMODAL: 'true', DSC_MULTIMODAL: 'false' },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'CONFLICTING_ARGS',
+    )
+    assert.throws(
+      () => parseCliArgs([...routeArgs, '--multimodal', '--no-multimodal'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'CONFLICTING_ARGS',
+    )
+    assert.throws(
+      () => parseCliArgs([...routeArgs, '--multimodal', '--input', 'text'], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'CONFLICTING_ARGS',
+    )
+    assert.throws(
+      () => parseCliArgs(routeArgs, {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_MULTIMODAL: 'true', DSH_CLI_INPUT: 'text' },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'CONFLICTING_ARGS',
+    )
+    assert.throws(
+      () => parseCliArgs([...routeArgs, '--multimodal=true', '--input', 'text,image'], {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: tmp },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'CONFLICTING_ARGS',
+    )
+    const withDefaultInput = parseCliArgs([...routeArgs, '--multimodal', '--default-input', 'text'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp },
+      homedir: tmp,
+    })
+    assert.deepEqual(withDefaultInput.customRoute?.modelInputs, { 'vision-model': ['text', 'image'] })
+    assert.deepEqual(withDefaultInput.customRoute?.defaultInput, ['text'])
+
+    const configDir = path.join(tmp, 'cfg')
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(configDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        providers: {
+          gateway: {
+            api: 'openai-completions',
+            baseURL: 'http://127.0.0.1:9999/v1',
+            apiKeyEnv: 'GATEWAY_KEY',
+            multimodal: true,
+            models: [
+              'm-one',
+              { id: 'm-two', name: 'M Two', multimodal: false },
+              { id: 'm-three', name: 'M Three', input: ['text'] },
+            ],
+          },
+          catalogish: { apiKeyEnv: 'GATEWAY_KEY' },
+        },
+      }),
+    )
+    const configured = parseCliArgs(['--provider', 'gateway', '-m', 'm-one'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    assert.equal(configured.providers.gateway?.multimodal, true)
+    assert.deepEqual(configured.providers.gateway?.models, [
+      'm-one',
+      { id: 'm-two', name: 'M Two', multimodal: false },
+      { id: 'm-three', name: 'M Three', input: ['text'] },
+    ])
+
+    const persistedOn = parseCliArgs(['--provider', 'gateway', '-m', 'm-one', '--multimodal'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    assert.deepEqual(persistedOn.providers.gateway?.models, [
+      { id: 'm-one', input: ['text', 'image'] },
+      { id: 'm-two', name: 'M Two', multimodal: false },
+      { id: 'm-three', name: 'M Three', input: ['text'] },
+    ])
+    assert.equal(persistedOn.providers.gateway?.multimodal, true)
+    assert.equal(persistedOn.customRoute, undefined)
+
+    const persistedOffReplacesBool = parseCliArgs(['--provider', 'gateway', '-m', 'm-two', '--no-multimodal'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    const mTwo = persistedOffReplacesBool.providers.gateway?.models?.[1]
+    assert.deepEqual(mTwo, { id: 'm-two', name: 'M Two', input: ['text'] })
+    assert.equal(typeof mTwo === 'object' && mTwo !== null && Object.hasOwn(mTwo, 'multimodal'), false)
+
+    const persistedDefaultInputOverridesBool = parseCliArgs(['--provider', 'gateway', '-m', 'm-one', '--default-input', 'text'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: configDir },
+      homedir: tmp,
+    })
+    assert.equal(persistedDefaultInputOverridesBool.providers.gateway?.multimodal, undefined)
+    assert.deepEqual(persistedDefaultInputOverridesBool.providers.gateway?.defaultInput, ['text'])
+
+    assert.throws(
+      () => parseCliArgs(['--provider', 'gateway', '-m', 'missing', '--multimodal'], {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: configDir },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+    )
+    assert.throws(
+      () => parseCliArgs(['--provider', 'catalogish', '-m', 'm', '--multimodal'], {
+        cwd: tmp,
+        env: { DSH_CLI_CONFIG_DIR: configDir },
+        homedir: tmp,
+      }),
+      (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_ARG',
+    )
+
+    // Settings validation: boolean switch is mutually exclusive with advanced arrays and must be boolean.
+    const badDir = path.join(tmp, 'bad-cfg')
+    fs.mkdirSync(badDir, { recursive: true })
+    for (const [label, provider] of [
+      ['provider-both', { apiKeyEnv: 'K', multimodal: true, defaultInput: ['text'], models: ['m'] }],
+      ['model-both', { apiKeyEnv: 'K', models: [{ id: 'm', multimodal: true, input: ['text'] }] }],
+      ['provider-type', { apiKeyEnv: 'K', multimodal: 'yes', models: ['m'] }],
+      ['model-type', { apiKeyEnv: 'K', models: [{ id: 'm', multimodal: 1 }] }],
+    ] as const) {
+      fs.writeFileSync(path.join(badDir, 'settings.json'), JSON.stringify({ version: 1, providers: { bad: provider } }))
+      assert.throws(
+        () => parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: badDir }, homedir: tmp }),
+        (error: unknown) => error instanceof CliArgError && error.code === 'INVALID_CONFIG',
+        `expected settings conflict/type rejection for ${label}`,
+      )
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('follows DSH > .agents > self precedence for user settings, legacy prefs fallback, project configs, and dsc setting subcommands', () => {
   const tmp = makeTempDir('dsh-args-hierarchy-')
   const fakeHome = path.join(tmp, 'home')

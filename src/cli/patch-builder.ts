@@ -16,6 +16,7 @@ import type {
   SettingsModelEntry,
   SettingsProviderConfig,
 } from '../protocol/types.js'
+import { modalitiesForMultimodal } from './multimodal.js'
 
 export interface BuildRuntimePatchOptions {
   runDir: string
@@ -81,7 +82,8 @@ function compileSettingsModel(
   if (entry.reasoningEfforts !== undefined) {
     compiled.reasoningEfforts = buildReasoningEffortsMap(entry.reasoningEfforts)
   }
-  if (entry.input !== undefined) compiled.input = entry.input
+  if (entry.multimodal !== undefined) compiled.input = modalitiesForMultimodal(entry.multimodal)
+  else if (entry.input !== undefined) compiled.input = entry.input
   if (entry.compat !== undefined) compiled.compat = entry.compat
   return compiled
 }
@@ -104,7 +106,8 @@ function compilePersistedProviderRow(
   }
   if (spec.defaultContextWindow !== undefined) rowConfig.defaultContextWindow = spec.defaultContextWindow
   if (spec.defaultMaxTokens !== undefined) rowConfig.defaultMaxTokens = spec.defaultMaxTokens
-  if (spec.defaultInput !== undefined) rowConfig.defaultInput = spec.defaultInput
+  if (spec.multimodal !== undefined) rowConfig.defaultInput = modalitiesForMultimodal(spec.multimodal)
+  else if (spec.defaultInput !== undefined) rowConfig.defaultInput = spec.defaultInput
   if (spec.reasoning !== undefined) rowConfig.reasoning = spec.reasoning
   if (spec.compat !== undefined) rowConfig.compat = spec.compat
 
@@ -216,11 +219,14 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
   if (config.customRoute) {
     const route = config.customRoute
     const reasoningEfforts = buildReasoningEffortsMap(route.reasoningEfforts)
-    const models = route.models.map((id) => ({
-      ...compileSettingsModel(id, route.contextWindow, route.maxTokens),
-      ...(route.input !== undefined ? { input: [...route.input] } : {}),
-      reasoningEfforts,
-    }))
+    const models = route.models.map((id) => {
+      const modelInput = route.modelInputs?.[id] ?? route.input
+      return {
+        ...compileSettingsModel(id, route.contextWindow, route.maxTokens),
+        ...(modelInput !== undefined ? { input: [...modelInput] } : {}),
+        reasoningEfforts,
+      }
+    })
     inserts.push({
       id: `dsh-cli-provider-${sanitizeRowIdSegment(route.provider)}`,
       name: '@deepseek-ai/dsh-llm-pi-ai/provider',

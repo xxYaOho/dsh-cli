@@ -258,6 +258,116 @@ test('buildRuntimePatch supports both normal mode (keeps global credentials) and
   }
 })
 
+test('buildRuntimePatch maps boolean multimodal switches and settings to input/defaultInput', () => {
+  const tmp = makeTempDir('dsh-patch-multimodal-')
+  try {
+    const buildModelRows = (config: ReturnType<typeof parseCliArgs>, label: string) => {
+      const runDir = path.join(tmp, `run-${label}`)
+      const built = buildRuntimePatch({
+        runDir,
+        socketPath: path.join(runDir, 'b.sock'),
+        bridgeModulePath: '/abs/dist/bridge/index.js',
+        config,
+        mcpServers: {},
+      })
+      const rows = JSON.parse(fs.readFileSync(built.patchPath, 'utf8')) as Array<Record<string, unknown>>
+      const insert = (rows.find((row) => 'insert' in row) as {
+        insert: Array<{ id?: string; config?: Record<string, unknown> }>
+      }).insert
+      return insert
+    }
+
+    const routeBase = [
+      '--provider', 'vision-gw',
+      '-m', 'vision-main',
+      '--models', 'plain-extra',
+      '--api-key-env', 'VISION_KEY',
+      '--base-url', 'http://127.0.0.1:9999/v1',
+    ]
+    const routeOn = parseCliArgs([...routeBase, '--multimodal'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp },
+      homedir: tmp,
+    })
+    const routeOnRow = buildModelRows(routeOn, 'route-on').find((row) => row.id === 'dsh-cli-provider-vision-gw')
+    assert.deepEqual(
+      (routeOnRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['vision-main', ['text', 'image']], ['plain-extra', undefined]],
+    )
+    assert.equal(Object.hasOwn(routeOnRow?.config ?? {}, 'defaultInput'), false)
+
+    const routeOff = parseCliArgs([...routeBase, '--no-multimodal'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp },
+      homedir: tmp,
+    })
+    const routeOffRow = buildModelRows(routeOff, 'route-off').find((row) => row.id === 'dsh-cli-provider-vision-gw')
+    assert.deepEqual(
+      (routeOffRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['vision-main', ['text']], ['plain-extra', undefined]],
+    )
+
+    const cfgDir = path.join(tmp, 'cfg')
+    fs.mkdirSync(cfgDir, { recursive: true })
+    fs.writeFileSync(
+      path.join(cfgDir, 'settings.json'),
+      JSON.stringify({
+        version: 1,
+        providers: {
+          boolgw: {
+            api: 'openai-completions',
+            baseURL: 'https://gw.example/v1',
+            apiKeyEnv: 'BOOL_KEY',
+            multimodal: true,
+            models: [
+              { id: 'text-only', name: 'Text Only', multimodal: false },
+              'inherits-provider',
+            ],
+          },
+          offgw: {
+            api: 'openai-completions',
+            baseURL: 'https://gw.example/v1',
+            apiKeyEnv: 'OFF_KEY',
+            multimodal: false,
+            models: [{ id: 'forced-on', multimodal: true }],
+          },
+        },
+      }),
+    )
+    const settingsCfg = parseCliArgs(['--provider', 'boolgw', '-m', 'inherits-provider'], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: cfgDir },
+      homedir: tmp,
+    })
+    const settingsInserts = buildModelRows(settingsCfg, 'settings')
+    const boolRow = settingsInserts.find((row) => row.id === 'dsh-cli-provider-boolgw')
+    assert.deepEqual(boolRow?.config?.defaultInput, ['text', 'image'])
+    assert.deepEqual(
+      (boolRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['text-only', ['text']], ['inherits-provider', undefined]],
+    )
+    const offRow = settingsInserts.find((row) => row.id === 'dsh-cli-provider-offgw')
+    assert.deepEqual(offRow?.config?.defaultInput, ['text'])
+    assert.deepEqual(
+      (offRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['forced-on', ['text', 'image']]],
+    )
+
+    const cliDefaultOverride = parseCliArgs(
+      ['--provider', 'boolgw', '-m', 'inherits-provider', '--default-input', 'text'],
+      { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: cfgDir }, homedir: tmp },
+    )
+    const overrideRow = buildModelRows(cliDefaultOverride, 'override').find((row) => row.id === 'dsh-cli-provider-boolgw')
+    assert.deepEqual(overrideRow?.config?.defaultInput, ['text'])
+    assert.deepEqual(
+      (overrideRow?.config?.models as Array<{ id: string; input?: string[] }>).map((model) => [model.id, model.input]),
+      [['text-only', ['text']], ['inherits-provider', undefined]],
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('buildRuntimePatch disables llm-deepseek, sets deepseek-account default model, and conditionally inserts web-server', () => {
   const tmp = makeTempDir('dsh-patch-account-')
   try {

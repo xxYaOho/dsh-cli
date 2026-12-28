@@ -1011,11 +1011,19 @@ export class CustomProviderWizard {
       api: this.draft.api,
       baseURL: this.draft.baseURL,
       apiKeyEnv,
-      models: this.draft.models.map((m) => ({
-        ...prevModels.get(m.id),
-        ...m,
-        reasoningEfforts: this.draft.reasoningEfforts,
-      })),
+      models: this.draft.models.map((m) => {
+        const existing = prevModels.get(m.id)
+        const merged: SettingsModelEntry = {
+          ...existing,
+          ...m,
+          reasoningEfforts: this.draft.reasoningEfforts,
+        }
+        if (merged.multimodal !== undefined && merged.input !== undefined && m.multimodal === undefined) {
+          // Preserve the existing boolean switch over discovery-supplied advanced input arrays.
+          delete merged.input
+        }
+        return merged
+      }),
     }
 
     try {

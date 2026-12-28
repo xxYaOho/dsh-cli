@@ -46,8 +46,10 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `--base-url <url>` | 自定义 `pi-ai` 路由的接口基础地址 | 触发自定义路由与凭据隔离 |
 | `--api <protocol>` | 自定义 `pi-ai` 路由使用的 API 协议 | 默认 `openai-completions` |
 | `--models <csv>` | 为自定义路由追加额外可选模型 ID（逗号分隔） | 主 `--model` 自动置于首位并去重 |
-| `--input <csv>` | 为自定义路由的全部模型显式声明输入能力 | 可选 `text`、`image`；覆盖目录与 `defaultInput`；也可覆盖 settings.json 中已配置 provider 的模型 |
-| `--default-input <csv>` | 为自定义路由或已配置 provider 声明回退输入能力 | 可选 `text`、`image`；仅在模型未声明 `input` 且未命中内置目录时生效 |
+| `--multimodal` | 为当前选中的模型开启图片输入（等价 `input: ["text", "image"]`） | 临时覆盖（ephemeral）；可用 `--multimodal=false`；与 `--input`/`DSH_CLI_INPUT` 互斥 |
+| `--no-multimodal` | 为当前选中的模型关闭图片输入（等价 `input: ["text"]`） | 临时覆盖（ephemeral）；与 `--input`/`DSH_CLI_INPUT` 互斥 |
+| `--input <csv>` | 高级用法：为自定义路由的全部模型显式声明输入能力 | 可选 `text`、`image`；覆盖目录与 `defaultInput`；也可覆盖 settings.json 中已配置 provider 的模型 |
+| `--default-input <csv>` | 高级用法：为自定义路由或已配置 provider 声明回退输入能力 | 可选 `text`、`image`；仅在模型未声明 `input` 且未命中内置目录时生效 |
 | `--reasoning-efforts <csv>` | 允许的 `pi-ai` 推理强度列表（逗号分隔） | 可选：`off,minimal,low,medium,high,xhigh,max` |
 | `--no-reasoning` | 禁用自定义路由的推理能力 | 与 `-e` 及 `--reasoning-efforts` 互斥 |
 | `--context-window <n>` | 自定义路由的模型上下文窗口大小（正整数） | 未指定时由后端模型目录或默认值解析 |
@@ -86,8 +88,10 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_BASE_URL` | `--base-url` | 自定义路由 Base URL |
 | `DSH_CLI_API` | `--api` | 自定义路由协议 |
 | `DSH_CLI_MODELS` | `--models` | 自定义路由额外模型列表（逗号分隔） |
-| `DSH_CLI_INPUT` | `--input` | 自定义路由模型输入能力（`text,image`） |
-| `DSH_CLI_DEFAULT_INPUT` | `--default-input` | 自定义路由或已配置 provider 的回退输入能力 |
+| `DSH_CLI_MULTIMODAL` | `--multimodal` / `--no-multimodal` | 布尔多模态开关：`true` 等价 `--multimodal`，`false` 等价 `--no-multimodal`；CLI 优先；与 `DSH_CLI_INPUT` 互斥 |
+| `DSC_MULTIMODAL` | `--multimodal` / `--no-multimodal` | 兼容别名，与 `DSH_CLI_MULTIMODAL` 同义；同时设置且取值不同会报冲突 |
+| `DSH_CLI_INPUT` | `--input` | 高级用法：自定义路由模型输入能力（`text,image`） |
+| `DSH_CLI_DEFAULT_INPUT` | `--default-input` | 高级用法：自定义路由或已配置 provider 的回退输入能力 |
 | `DSH_CLI_REASONING_EFFORTS` | `--reasoning-efforts` | 自定义路由允许的推理强度列表 |
 | `DSH_CLI_PERMISSION` | `--permission` | 初始权限预设 |
 | `DSH_CLI_ENV_CREDENTIALS` | `--env-credentials` | 布尔值：`1`、`true`、`yes`、`on`（不区分大小写）视为开启 |
@@ -207,20 +211,22 @@ CLI 参数
       "api": "openai-completions",
       "baseURL": "https://gateway.example/v1",
       "apiKeyEnv": "MY_GATEWAY_API_KEY",
-      "defaultInput": ["text", "image"],
+      "multimodal": true,
       "models": [
         {
           "id": "gpt-4o",
           "contextWindow": 128000,
           "maxTokens": 8192,
           "reasoningEfforts": ["low", "medium", "high"],
-          "input": ["text", "image"]
+          "multimodal": true
         }
       ]
     }
   }
 }
 ```
+
+`multimodal` 为布尔开关，映射为 DSH 的 `input` / `defaultInput` 数组；高级用法仍可直接使用数组字段，但同一 provider 或模型不能同时写布尔值与数组（见下文“输入能力声明”）。
 
 ### 界面语言与持久化
 
@@ -303,25 +309,31 @@ dsc \
   --no-reasoning
 ```
 
-### 输入能力声明（`input` / `defaultInput`）
+### 输入能力声明（`multimodal` / `input` / `defaultInput`）
 
-图片输入能否发给模型由三项按以下优先级决定（与 DSH `llm-pi-ai` 解析顺序一致）：
+图片输入能力沿用 DSH `llm-pi-ai` 的 `input` / `defaultInput` 声明。日常使用推荐布尔开关 `multimodal`：`true` 等价于 `["text", "image"]`，`false` 等价于 `["text"]`；内部会映射为 DSH 的 `input` / `defaultInput`，模型级声明优先于 provider 级默认值。高级用法仍可直接写数组。
 
-1. 模型级 `input`（`settings.json` 的 `providers.<id>.models[].input`，或自定义路由的 `--input` / `DSH_CLI_INPUT`，对路由内全部模型生效）。
-2. 内置 pi-ai 目录能力：provider id 命中已安装目录（如 `kimi-coding`、`moonshotai`）且对应模型在目录中时自动继承，无需重复声明。
-3. 路由级 `defaultInput`（`settings.json` 的 `providers.<id>.defaultInput`，或自定义路由的 `--default-input` / `DSH_CLI_DEFAULT_INPUT`）。
-4. 以上均未声明时，未命中目录的自定义 provider 按纯文本处理，不默认发送图片。
+生效优先级（高到低）：
+
+1. 本次运行的布尔开关：`--multimodal` / `--no-multimodal`（也接受 `--multimodal=true|false`），或环境变量 `DSH_CLI_MULTIMODAL=true|false`（兼容别名 `DSC_MULTIMODAL`）。只作用于当前选中的模型；CLI 优先于环境变量，两个环境变量同时设置且取值不同会报冲突。
+2. 模型级配置：`settings.json` 的 `providers.<id>.models[].multimodal`（或高级 `input`），覆盖内置目录能力。
+3. 内置 pi-ai 目录能力：provider id 命中已安装目录（如 `kimi-coding`、`moonshotai`）且对应模型在目录中时自动继承，无需重复声明。
+4. provider / 路由级默认：`settings.json` 的 `providers.<id>.multimodal`（或高级 `defaultInput`），以及自定义路由的 `--default-input` / `DSH_CLI_DEFAULT_INPUT`。
+5. 以上均未声明时，未命中目录的自定义 provider 按纯文本处理，不默认发送图片。
 
 说明与示例：
 
+- **互斥规则**：同一 provider 不能同时写 `multimodal` 与 `defaultInput`；同一模型不能同时写 `multimodal` 与 `input`。命令行布尔开关（或 `DSH_CLI_MULTIMODAL`）与 `--input` / `DSH_CLI_INPUT` 互斥；与 `--default-input` 可同时使用，此时模型级开关优先。
+- **作用范围**：`--multimodal` / `--no-multimodal` 作用于当前选中的模型。自定义路由只改写主模型 `-m`，`--models` 追加的模型不自动改写；`settings.json` 中已配置的 dsh-cli provider 必须在 `models[]` 中列出该模型，且运行时只覆盖本次启动副本，不写回 `settings.json`。未在 dsh-cli `settings.json` 中配置的 provider（如 DeepSeek 账号或直接继承 DSH 目录的内置 provider）无法用 CLI 开关改写能力，请通过 `settings.json` 的 provider / 模型配置调整。
 - **默认策略**：不盲目把所有路由默认声明为 `text+image`。若上游实际不支持图片却声明支持，请求会因携带 `image_url` 被上游以 400 拒绝，且图片会留在会话历史中，导致后续纯文本消息也持续失败。因此默认继承目录能力，未命中的自定义路由默认只支持文本，并在用户携带图片时提前拦截提示。
-- **自定义路由**：需要图片能力时显式声明 `--default-input text,image`（或 `--input text,image` 强制覆盖目录能力）：
+- **自定义路由**：需要图片能力时推荐 `--multimodal`；高级用法可用 `--default-input text,image`（或 `--input text,image` 强制覆盖目录能力）：
   ```bash
   dsc --provider my-gateway -m vision-model \
     --base-url https://api.example.com/v1 --api-key-env CUSTOM_GATEWAY_KEY \
-    --default-input text,image
+    --multimodal
   ```
-- **持久化 provider**：在 `settings.json` 的 provider 上写 `defaultInput`，或在具体模型条目上写 `input`（`dsc setting provider` 编辑时会保留已有字段）；也可在启动时用 `--input` / `--default-input` 临时覆盖当前选中的 dsh-cli provider。
+  也可临时通过环境变量开启：`DSH_CLI_MULTIMODAL=true dsc ...`。
+- **持久化 provider**：在 `settings.json` 的 provider 上写 `"multimodal": true` 作为默认，或对具体模型条目写 `"multimodal": true/false` 覆盖 provider 默认与目录能力（`dsc setting provider` 编辑时会保留已有字段）；高级用法仍可用 `defaultInput` / `input` 数组。也可在启动时用 `--multimodal` / `--no-multimodal` 临时覆盖当前选中的 dsh-cli provider。
 - **声明后仍被拦截**：若模型明确声明不支持图片（例如目录中的纯文本模型），在 `dsc` 输入框粘贴或拖入图片路径后发送会被拦截并提示切换模型或调整能力声明；Bridge 的 `turn.send` 也会返回 `MODEL_DOES_NOT_SUPPORT_IMAGES`，不会把图片转交给模型或写入占位文本。
 
 ---

@@ -771,7 +771,7 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
     'x-extra-provider': { keep: true },
     models: [
       { id: 'm1', contextWindow: 32000, compat: { maxTokensField: 'max_tokens' }, reasoningEfforts: ['low'] },
-      { id: 'm2', maxTokens: 2048, reasoningEfforts: ['high'] },
+      { id: 'm2', maxTokens: 2048, reasoningEfforts: ['high'], multimodal: true },
     ],
   } as unknown as SettingsProviderConfig
 
@@ -818,7 +818,7 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
       discoverModels: async () => ({
         models: [
           { id: 'm1', name: 'M1 New', contextWindow: 96000 },
-          { id: 'm2', maxTokens: 8192 },
+          { id: 'm2', maxTokens: 8192, inputModalities: ['text', 'image'] },
         ],
       }),
     },
@@ -838,6 +838,8 @@ test('CustomProviderWizard editing preserves provider and model fields not manag
   assert.deepEqual(m1.reasoningEfforts, ['low', 'medium', 'high'])
   const m2 = (JSON.parse(JSON.stringify(discovered.models)) as Array<Record<string, unknown>>).find((m) => m.id === 'm2')!
   assert.equal(m2.maxTokens, 8192)
+  assert.equal(m2.multimodal, true)
+  assert.equal(m2.input, undefined, 'preserved boolean switch must not be mixed with discovery input array')
 
   const manual = await runWizard(
     {
