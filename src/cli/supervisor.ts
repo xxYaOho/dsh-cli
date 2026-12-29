@@ -27,6 +27,16 @@ import {
   classifyDshVersion,
 } from './dsh-compat.js'
 import { DSH_CLI_PROFILE_NAME, ensureBaseProfile } from './profile-bootstrap.js'
+import {
+  cleanupBackendRunDir,
+  killProcessGroup,
+  killProcessGroupSync,
+  readProcessInfo,
+  reapOrphanedBackends,
+  removeBackendRecord,
+  writeBackendRecord,
+  type BackendRecord,
+} from './process-lifecycle.js'
 
 export {
   DSH_COMPAT_MAX_EXCLUSIVE,
@@ -68,6 +78,8 @@ export interface SupervisorOptions {
   gracefulExitTimeoutMs?: number
   sigtermGraceMs?: number
   enableWebServer?: boolean
+  /** Override the per-user backend registry directory (used by tests). */
+  stateDir?: string
 }
 
 export interface RunningBackend {
@@ -142,15 +154,6 @@ export function probeDshVersion(dshBin: string): { version: string; warning?: st
   }
 }
 
-function isProcessGroupAlive(pgid: number): boolean {
-  try {
-    process.kill(-pgid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
-}
-
 async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
   if (child.exitCode !== null || child.signalCode !== null) return true
   return new Promise<boolean>((resolve) => {
@@ -167,32 +170,32 @@ async function waitForExit(child: ChildProcess, timeoutMs: number): Promise<bool
   })
 }
 
-async function killProcessGroup(pgid: number, sigtermGraceMs: number): Promise<void> {
-  if (pgid <= 0) return
-  try {
-    process.kill(-pgid, 'SIGTERM')
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return
+function verifySupervisorLeader(pgid: number, expectedStartTime: string | null): boolean {
+  const info = readProcessInfo(pgid)
+  if (!info) return true
+  if (info.pgid !== pgid) return false
+  if (expectedStartTime !== null) {
+    if (info.startTime === null || info.startTime.length === 0) return false
+    if (info.startTime !== expectedStartTime) return false
   }
+  return true
+}
 
-  const deadline = Date.now() + sigtermGraceMs
-  while (Date.now() < deadline) {
-    if (!isProcessGroupAlive(pgid)) return
-    await new Promise((r) => setTimeout(r, 40))
-  }
+const liveSupervisors = new Set<DshSupervisor>()
+let exitGuardInstalled = false
 
-  try {
-    process.kill(-pgid, 'SIGKILL')
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === 'ESRCH') return
-  }
-
-  // Brief settle loop so caller assertions immediately see ESRCH
-  const killDeadline = Date.now() + 1000
-  while (Date.now() < killDeadline) {
-    if (!isProcessGroupAlive(pgid)) return
-    await new Promise((r) => setTimeout(r, 25))
-  }
+function installExitGuard(): void {
+  if (exitGuardInstalled) return
+  exitGuardInstalled = true
+  process.on('exit', () => {
+    for (const supervisor of [...liveSupervisors]) {
+      try {
+        supervisor.shutdownSync(150)
+      } catch {
+        // Never throw from the process exit hook.
+      }
+    }
+  })
 }
 
 const TRANSIENT_SOCKET_ERRNO = new Set(['ENOENT', 'ECONNREFUSED', 'EAGAIN'])
@@ -307,6 +310,11 @@ async function waitForSocketAndConnect(
 export class DshSupervisor {
   private readonly options: SupervisorOptions
   private running: RunningBackend | null = null
+  private pendingShutdown: (() => Promise<void>) | null = null
+  private activePgid = 0
+  private activeDshStartTime: string | null = null
+  private activeRunDir: string | null = null
+  private activeRecordPath: string | null = null
 
   constructor(options: SupervisorOptions) {
     this.options = options
@@ -315,6 +323,11 @@ export class DshSupervisor {
   async start(): Promise<RunningBackend> {
     const { config, mcpServers, spawnSpec } = this.options
     const warnings: string[] = []
+
+    await reapOrphanedBackends({
+      stateDir: this.options.stateDir,
+      sigtermGraceMs: this.options.sigtermGraceMs ?? 1200,
+    })
 
     if (!spawnSpec?.skipVersionCheck) {
       const probed = probeDshVersion(config.dshBin)
@@ -394,39 +407,79 @@ export class DshSupervisor {
     const gracefulTimeoutMs = this.options.gracefulExitTimeoutMs ?? 3000
     const sigtermGraceMs = this.options.sigtermGraceMs ?? 1200
 
+    const dscStartTime = readProcessInfo(process.pid)?.startTime ?? null
+    const dshStartTime = readProcessInfo(pid)?.startTime ?? null
+    let recordPath: string | null = null
+    if (dscStartTime !== null && dscStartTime.length > 0 && dshStartTime !== null && dshStartTime.length > 0) {
+      const record: BackendRecord = {
+        version: 1,
+        dscPid: process.pid,
+        dscStartTime,
+        dshPid: pid,
+        dshPgid: pgid,
+        dshStartTime,
+        runDir,
+        socketPath,
+        logPath,
+        createdAt: Date.now(),
+      }
+      try {
+        recordPath = writeBackendRecord(record, this.options.stateDir)
+      } catch {
+        // Registry is best-effort; process-group teardown still owns cleanup.
+      }
+    }
+    this.activePgid = pgid
+    this.activeDshStartTime = dshStartTime
+    this.activeRunDir = runDir
+    this.activeRecordPath = recordPath
+    liveSupervisors.add(this)
+    installExitGuard()
+
     let client: NdjsonSocketClient | null = null
     let engine: ClientEngine | null = null
     let cleanupPromise: Promise<void> | null = null
+    let stopPending: (() => Promise<void>) | null = null
 
     const cleanup = (graceful: boolean): Promise<void> => {
       if (cleanupPromise) return cleanupPromise
       cleanupPromise = (async () => {
-        if (graceful && engine && child.exitCode === null && child.signalCode === null) {
-          try {
-            await engine.shutdown()
-            await waitForExit(child, gracefulTimeoutMs)
-          } catch {
-            // Fall through to process-group kill
+        let killed = false
+        try {
+          if (graceful && engine && child.exitCode === null && child.signalCode === null) {
+            try {
+              await engine.shutdown()
+              await waitForExit(child, gracefulTimeoutMs)
+            } catch {
+              // Fall through to process-group kill
+            }
           }
-        }
 
-        if (client) {
-          client.close()
-        }
-
-        await killProcessGroup(pgid, sigtermGraceMs)
-
-        if (!this.options.keepLogsOnExit) {
-          try {
-            fs.rmSync(runDir, { recursive: true, force: true })
-          } catch {
-            // Best-effort cleanup
+          if (client) {
+            client.close()
           }
+
+          killed = await killProcessGroup(pgid, sigtermGraceMs, () =>
+            verifySupervisorLeader(pgid, dshStartTime),
+          )
+        } finally {
+          removeBackendRecord(recordPath)
+          if (this.activeRecordPath === recordPath) this.activeRecordPath = null
+          if (this.activePgid === pgid) this.activePgid = 0
+          if (this.activeDshStartTime === dshStartTime) this.activeDshStartTime = null
+          if (this.activeRunDir === runDir) this.activeRunDir = null
+          if (!this.options.keepLogsOnExit && killed) {
+            cleanupBackendRunDir(runDir)
+          }
+          this.running = null
+          if (this.pendingShutdown === stopPending) this.pendingShutdown = null
+          liveSupervisors.delete(this)
         }
-        this.running = null
       })()
       return cleanupPromise
     }
+    stopPending = (): Promise<void> => cleanup(false)
+    this.pendingShutdown = stopPending
 
     try {
       client = await waitForSocketAndConnect(socketPath, child, startupSignal, logPath, () => spawnError)
@@ -475,6 +528,7 @@ export class DshSupervisor {
         shutdown: () => cleanup(true),
       }
       this.running = backend
+      this.pendingShutdown = null
       return backend
     } catch (err) {
       await cleanup(false)
@@ -493,6 +547,37 @@ export class DshSupervisor {
   async shutdown(): Promise<void> {
     if (this.running) {
       await this.running.shutdown()
+      return
     }
+    if (this.pendingShutdown) {
+      await this.pendingShutdown()
+    }
+  }
+
+  /**
+   * Bounded synchronous teardown for signal/exit paths: kills the backend
+   * process group before returning to a possibly hung TTY event loop.
+   */
+  shutdownSync(graceMs = this.options.sigtermGraceMs ?? 1200): void {
+    const pgid = this.activePgid
+    const startTime = this.activeDshStartTime
+    const recordPath = this.activeRecordPath
+    const runDir = this.activeRunDir
+    this.activePgid = 0
+    this.activeDshStartTime = null
+    this.activeRecordPath = null
+    this.activeRunDir = null
+    let killed = false
+    if (pgid > 0) {
+      killed = killProcessGroupSync(pgid, graceMs, () => verifySupervisorLeader(pgid, startTime))
+    }
+    removeBackendRecord(recordPath)
+    if (killed && runDir !== null && !this.options.keepLogsOnExit) {
+      cleanupBackendRunDir(runDir)
+    }
+    if (this.running) {
+      this.running = null
+    }
+    liveSupervisors.delete(this)
   }
 }
