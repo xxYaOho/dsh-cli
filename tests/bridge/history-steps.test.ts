@@ -61,6 +61,28 @@ test('foldHistory preserves tool call, interleaved thinking and assistant order'
   assert.equal(turn.assistantText, 'done')
 })
 
+test('foldHistory strips shell context blocks from each user message before concatenating steer text', () => {
+  const context = [
+    '<local-shell-output id="1">',
+    'command: echo x',
+    'cwd: /tmp',
+    'status: completed',
+    'exit_code: 0',
+    'duration_ms: 1',
+    'output:',
+    'x',
+    '</local-shell-output>',
+  ].join('\n')
+  const history = foldHistory([
+    { type: 'turn/start', data: { turn: 1 } },
+    userMessage('initial prompt'),
+    userMessage(`${context}\n\nsteer now`),
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ], 20)
+  assert.equal(history.turns[0]?.userText, 'initial promptsteer now')
+  assert.equal(history.turns[0]?.userText.includes('<local-shell-output'), false)
+})
+
 test('foldHistory keeps call order for parallel out-of-order results', () => {
   const history = foldHistory([
     { type: 'turn/start', data: { turn: 2 } },

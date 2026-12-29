@@ -16,6 +16,7 @@ export const BUILTINS = [
   'mcp',
   'plan',
   'about',
+  'shell',
 ] as const
 
 export type BuiltinName = (typeof BUILTINS)[number]
@@ -35,6 +36,7 @@ export const BUILTIN_DESCRIPTIONS_EN: Record<BuiltinName, string> = {
   mcp: 'Show or restart MCP servers',
   plan: 'Toggle plan mode',
   about: 'Show about screen and version info',
+  shell: 'View full output of the latest local shell command',
 }
 
 export const BUILTIN_DESCRIPTIONS_ZH: Record<BuiltinName, string> = {
@@ -52,6 +54,7 @@ export const BUILTIN_DESCRIPTIONS_ZH: Record<BuiltinName, string> = {
   mcp: 'MCP 连接状态',
   plan: '切换 Plan 规划模式',
   about: '查看关于页面与版本信息',
+  shell: '查看最近一次本地 Shell 命令的完整输出',
 }
 
 export function getBuiltinDescriptions(locale: UiLocale = detectTerminalLocale()): Record<BuiltinName, string> {
@@ -62,6 +65,7 @@ export const BUILTIN_DESCRIPTIONS: Record<BuiltinName, string> = BUILTIN_DESCRIP
 
 export type ParsedUserInput =
   | { kind: 'command'; name: BuiltinName; args: string }
+  | { kind: 'shell'; command: string }
   | { kind: 'prompt'; text: string; skills: string[]; files: string[] }
 
 const BUILTIN_SET: ReadonlySet<string> = new Set<string>(BUILTINS)
@@ -93,6 +97,10 @@ export function parseUserInput(
   knownSkills: Iterable<string> = [],
   cwd?: string,
 ): ParsedUserInput {
+  const leading = raw.replace(/^\s+/, '')
+  if (leading.startsWith('!')) {
+    return { kind: 'shell', command: leading.slice(1).trim() }
+  }
   const cmdMatch = raw.match(COMMAND_LINE_RE)
   if (cmdMatch && cmdMatch[1] && isBuiltin(cmdMatch[1])) {
     return { kind: 'command', name: cmdMatch[1], args: (cmdMatch[2] ?? '').trim() }

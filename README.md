@@ -33,6 +33,10 @@
 
 当模型回复很长、你想同时对其中多处细节逐条提意见，又不想来回复制粘贴拼成一大段消息时，可以直接用 Quote 像做批注一样推进对话。在主屏拖选任意文字后按 `Ctrl+L`（或 `Cmd+L`）即可在底部写评论并暂存进引用清单，按 `Shift+→` 打开侧边栏集中勾选、修改，最后连同输入框里的草稿一并发送。
 
+### 本地 Shell 命令
+
+在输入框以 `!` 开头输入命令即可在当前会话工作目录本地执行，不发送给模型。执行期间流式显示输出与状态，结束后展示退出码，长输出折叠并可用 `/shell` 全屏查看；输入焦点未被卡片或浮层占用时，`Esc` 或 `Ctrl+C` 可中断本地命令。完成后的命令与输出会以清晰标注进入下一条消息的上下文，方便继续让模型分析。
+
 ---
 
 ## 安装
@@ -136,7 +140,7 @@ dsc
 
 - [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`、默认 Provider 裁决顺序、`$DSH_HOME/config/dsh-cli/settings.json` 与凭据隔离
 - [项目与共享 MCP 配置](./documents/mcp.md) — DSH 原生 > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` 合并发现、零明文凭据编译与进程组回收边界
-- [终端交互参考](./documents/interactive.md) — 内置命令、Quote Mode 与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
+- [终端交互参考](./documents/interactive.md) — 内置命令、`!` 本地 Shell 命令、Quote Mode 与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
 
 变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 

@@ -33,6 +33,10 @@ If you live in your terminal and want direct access to DeepSeek Harness with a c
 
 When a response is long and you want to comment on multiple excerpts without copying and stitching everything into one message, Quote lets you review the thread like inline code comments. Drag-select any text and press `Ctrl+L` (or `Cmd+L`) to stash a comment in the bottom quote box, then press `Shift+→` to review, edit, and dispatch selected quotes together with your main draft.
 
+### Local Shell Commands
+
+Start a message with `!` to run a command locally in the session working directory without sending it to the model. Output streams with status while running, shows the exit code when finished, folds long output with a `/shell` full-screen viewer, and can be interrupted with `Esc` or `Ctrl+C` when no card or overlay owns input focus. Completed commands and output are clearly tagged and added to the context of your next message for follow-up analysis.
+
 ---
 
 ## Installation
@@ -136,7 +140,7 @@ Detailed guides and references live in [`documents/`](./documents/) (in Chinese)
 
 - [CLI Reference, Settings & Providers](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`, deterministic provider fallback, `$DSH_HOME/config/dsh-cli/settings.json`, and credential isolation
 - [Project & Shared MCP](./documents/mcp.md) — DSH native > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` merged discovery, zero-plaintext credential templates, and process-group cleanup
-- [Interactive Reference](./documents/interactive.md) — slash commands, Quote Mode & Sidebar, `/mode`, `/plan`, inline skills/files, and header logo customization
+- [Interactive Reference](./documents/interactive.md) — slash commands, `!` local shell commands, Quote Mode & Sidebar, `/mode`, `/plan`, inline skills/files, and header logo customization
 
 Release notes are tracked in [CHANGELOG.md](./CHANGELOG.md).
 

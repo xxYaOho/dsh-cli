@@ -37,10 +37,10 @@ const baseInit: Pick<RuntimeInitResult, 'dshVersion' | 'routeSource'> = {
   routeSource: 'teatin-env',
 }
 
-test('BUILTINS contains the exact 14 builtin commands once', () => {
-  assert.equal(BUILTINS.length, 14)
-  assert.equal(new Set(BUILTINS).size, 14)
-  for (const name of ['models', 'effort', 'mode', 'worktree', 'permission', 'new', 'clear', 'resume', 'compact', 'status', 'context', 'mcp', 'plan', 'about']) {
+test('BUILTINS contains the exact 15 builtin commands once', () => {
+  assert.equal(BUILTINS.length, 15)
+  assert.equal(new Set(BUILTINS).size, 15)
+  for (const name of ['models', 'effort', 'mode', 'worktree', 'permission', 'new', 'clear', 'resume', 'compact', 'status', 'context', 'mcp', 'plan', 'about', 'shell']) {
     assert.ok(BUILTINS.includes(name as (typeof BUILTINS)[number]), `missing ${name}`)
   }
 })
@@ -57,6 +57,17 @@ test('parseUserInput classifies only standalone builtin commands at line start a
   assert.equal(parseUserInput('/modelsx').kind, 'prompt')
   assert.equal(parseUserInput('/Users/tester/models').kind, 'prompt')
   assert.equal(parseUserInput('/effort-high').kind, 'prompt')
+})
+
+test('parseUserInput treats a leading ! line as a local shell command, never a prompt or builtin', () => {
+  assert.deepEqual(parseUserInput('! ls -la'), { kind: 'shell', command: 'ls -la' })
+  assert.deepEqual(parseUserInput('   !echo hi'), { kind: 'shell', command: 'echo hi' })
+  assert.deepEqual(parseUserInput('!\n'), { kind: 'shell', command: '' })
+  assert.deepEqual(parseUserInput('! /models'), { kind: 'shell', command: '/models' })
+  assert.deepEqual(parseUserInput('!'), { kind: 'shell', command: '' })
+  assert.equal(parseUserInput('hello ! world').kind, 'prompt')
+  assert.equal(parseUserInput('echo !').kind, 'prompt')
+  assert.equal(parseUserInput('first line\n! second line').kind, 'prompt')
 })
 
 test('parseUserInput extracts multiple inline skills and normalizes @files while ignoring paths and emails', () => {

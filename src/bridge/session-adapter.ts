@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { ProtocolError } from '../protocol/types.js'
 import { parseImageMapBlock } from '../protocol/image-refs.js'
+import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import { admitTurnImages } from './image-attachments.js'
 import { getOptionalService } from './dsh-types.js'
 import type {
@@ -325,7 +326,9 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
       }
       if (message.source?.kind !== 'user' || openTurn === undefined) continue
       const turn = ensureTurn(openTurn)
-      const parsed = parseImageMapBlock(messageText(message))
+      // Each user message (initial prompt or steer) may start with its own
+      // tagged local-shell context; strip it before concatenating into the turn.
+      const parsed = parseImageMapBlock(stripShellContextBlocks(messageText(message)))
       turn.userText += parsed.text
       if (parsed.entries.length > 0) {
         const images = turn.images ?? (turn.images = [])

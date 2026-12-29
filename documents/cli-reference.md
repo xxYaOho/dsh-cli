@@ -104,6 +104,7 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 | `DSH_CLI_DSH_BIN` | `--dsh-bin` | `dsh` 可执行文件路径 |
 | `DSH_CLI_LANGUAGE` | `--language` | 临时覆盖界面语言：`auto` / `chinese` / `english`（兼容 `zh` / `en`）；不写入 `settings.json` |
 | `DSH_CLI_STARTUP_TIMEOUT_MS` | `--startup-timeout-ms` | 启动总超时（正整数，毫秒） |
+| `DSH_CLI_SHELL_TIMEOUT_MS` | — | 本地 `!` Shell 命令超时（正整数，毫秒，默认 `120000`） |
 | `DSH_CLI_CONFIG_DIR` | — | 覆盖用户配置目录（默认 `$DSH_HOME/config/dsh-cli`） |
 | `DSH_CLI_AUXILIARY_MODEL` | 共享辅助模型覆盖（无 CLI 选项） | 取值为模型写法或 `primary`/`auto`；优先于 `auxiliary.model` 设置，低于任务级覆盖 |
 | `DSH_CLI_AUXILIARY_TITLE_MODEL` | 会话标题辅助模型覆盖 | 取值见下节；优先于共享模型与 `auxiliary.title`，仅本次启动生效 |

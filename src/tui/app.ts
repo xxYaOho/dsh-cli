@@ -9,6 +9,7 @@ import {
   type Component,
   type Markdown,
   type OverlayBounds,
+  type OverlayHandle,
   type Terminal,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
@@ -42,7 +43,21 @@ import {
   readSystemClipboard,
   writeSystemClipboard,
 } from './clipboard.js'
+import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import { isQuoteTriggerKey, parseUserInput, type BuiltinName } from './input-parser.js'
+import {
+  MAX_PENDING_SHELL_CONTEXT,
+  MAX_SHELL_RECORDS,
+  ShellCommandBlock,
+  ShellOutputViewer,
+  formatShellContextBlock,
+  getShellCopy,
+  resolveLocalShellTimeoutMs,
+  runLocalShellCommand,
+  type LocalShellHandle,
+  type ShellCommandRecord,
+  type ShellCommandStatus,
+} from './local-shell.js'
 import {
   appendImageMapBlock,
   extractImageReferenceIndexes,
@@ -108,6 +123,12 @@ export interface DshTuiAppOptions {
   readClipboard?: () => string
   writeClipboard?: (text: string) => boolean
   startupNotices?: readonly string[]
+  /** Environment for local `!` shell commands; defaults to process.env. */
+  shellEnv?: NodeJS.ProcessEnv
+  /** Shell binary override for local `!` commands; defaults to $SHELL or /bin/sh. */
+  shell?: string
+  /** Timeout override for local `!` commands in milliseconds. */
+  shellTimeoutMs?: number
 }
 
 interface FollowUpItem {
@@ -128,6 +149,7 @@ type DeferredMainOp =
   | { kind: 'notice'; text: string }
   | { kind: 'error'; text: string }
   | { kind: 'divider'; label: string }
+  | { kind: 'view'; view: Component }
   | { kind: 'card'; card: ApprovalCard | QuestionCard; hint: string }
 
 const DOUBLE_CTRL_C_MS = 1500
@@ -221,6 +243,16 @@ export class DshTuiApp {
   private suppressNormalSubmitUntil = 0
   private aboutView: AboutScreenController | null = null
   private aboutActive = false
+  private readonly locale: UiLocale
+  private readonly shellEnv: NodeJS.ProcessEnv
+  private nextShellId = 1
+  private readonly shellRecords: ShellCommandRecord[] = []
+  private readonly shellQueue: string[] = []
+  private activeShell: { record: ShellCommandRecord; handle: LocalShellHandle } | null = null
+  private readonly pendingShellContext: ShellCommandRecord[] = []
+  private droppedShellContextCount = 0
+  private sessionSwitching = false
+  private shellViewer: { viewer: ShellOutputViewer; handle: OverlayHandle } | null = null
   private readonly deferredMainOps: DeferredMainOp[] = []
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
@@ -235,6 +267,8 @@ export class DshTuiApp {
     this.engine = engine
     this.initResult = initResult
     this.options = options
+    this.locale = options.locale ?? detectTerminalLocale()
+    this.shellEnv = options.shellEnv ?? process.env
     this.currentSessionId = initialSession.sessionId
     this.currentStatus = { ...initialSession.status }
     this.skillsCatalog = (initialSession.skills ?? initResult.skills).map((s) => ({ ...s }))
@@ -465,6 +499,13 @@ export class DshTuiApp {
     this.unsubscribeDisconnect()
     this.unsubscribeColorScheme()
     this.activeOverlay?.close()
+    const activeShell = this.activeShell
+    this.activeShell = null
+    this.shellQueue.length = 0
+    if (this.shellViewer) {
+      this.shellViewer.handle.hide()
+      this.shellViewer = null
+    }
     const hadSubscreen = this.aboutActive || this.aboutView !== null
     const aboutView = this.aboutView
     this.aboutView = null
@@ -478,6 +519,21 @@ export class DshTuiApp {
       this.tui.stop({ preserveScreen: true })
     }
     this.deferredMainOps.length = 0
+    if (activeShell) {
+      // Exit path: skip the graceful TERM window so SIGTERM-ignoring groups cannot linger.
+      activeShell.handle.kill()
+      await new Promise<void>((resolve) => {
+        let done = false
+        const finish = (): void => {
+          if (done) return
+          done = true
+          clearTimeout(timer)
+          resolve()
+        }
+        const timer = setTimeout(finish, 1000)
+        void activeShell.handle.promise.then(finish)
+      })
+    }
   }
 
   async exitGracefully(): Promise<void> {
@@ -828,6 +884,8 @@ export class DshTuiApp {
     this.runningState = false
     this.cancellingState = false
     this.followUpQueue.length = 0
+    this.pendingShellContext.length = 0
+    this.droppedShellContextCount = 0
     this.finishAssistantSegment()
     this.toolBox.setRunning(false)
     this.toolBox.clear()
@@ -909,6 +967,10 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'escape')) {
+      if (this.shellViewer) {
+        this.closeShellViewer()
+        return { consume: true }
+      }
       if (this.quoteModeActive) {
         this.exitQuoteMode(null)
         return { consume: true }
@@ -944,6 +1006,9 @@ export class DshTuiApp {
         }
         return { consume: true }
       }
+      if (this.cancelActiveShellCommand()) {
+        return { consume: true }
+      }
       if (this.runningState) {
         void this.requestCancelTurn()
       }
@@ -951,6 +1016,10 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'ctrl+c')) {
+      if (this.activeShell && !this.hasActiveCard() && this.cancelActiveShellCommand()) {
+        this.lastCtrlCAt = 0
+        return { consume: true }
+      }
       if (this.runningState) {
         this.lastCtrlCAt = 0
         this.closeCardAndRestoreFocus()
@@ -1062,6 +1131,7 @@ export class DshTuiApp {
   enterOrRefreshQuoteMode(): void {
     if (this.disposed || this.drawerActive) return
     if (this.hasActiveCard()) return
+    if (this.shellViewer) this.closeShellViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1145,6 +1215,7 @@ export class DshTuiApp {
 
   openSidebar(tab?: SidebarTab): void {
     if (this.disposed || this.aboutActive) return
+    if (this.shellViewer) this.closeShellViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1207,7 +1278,7 @@ export class DshTuiApp {
     if (rawDraft.trim()) {
       const knownSkills = this.skillsCatalog.map((s) => s.name)
       const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
-      if (parsed.kind !== 'command') {
+      if (parsed.kind !== 'command' && parsed.kind !== 'shell') {
         if (this.imagesBlockedForCurrentModel(parsed.text)) {
           this.editor.setText(rawDraft)
           this.scheduleRender()
@@ -1230,6 +1301,7 @@ export class DshTuiApp {
 
   openAboutScreen(): void {
     if (this.disposed || this.drawerActive || this.aboutActive) return
+    if (this.shellViewer) this.closeShellViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1493,6 +1565,12 @@ export class DshTuiApp {
       return
     }
 
+    if (parsed.kind === 'shell') {
+      if (source === 'insert') this.editor.setText('')
+      this.handleSubmittedShell(parsed.command)
+      return
+    }
+
     // 空输入绝不自动发走 Quote List，防止连续 Enter 误触
     if (!parsed.text.trim()) {
       if (this.quoteStore.selectedCount > 0) {
@@ -1533,15 +1611,20 @@ export class DshTuiApp {
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
     this.scheduleRender()
+    const shellContext = this.takeShellContext()
+    const modelText = shellContext.block
+      ? `${shellContext.block}\n\n${item.modelText}`
+      : item.modelText
     try {
       await this.engine.sendTurn({
         sessionId: this.currentSessionId,
-        text: item.modelText,
+        text: modelText,
         files: item.files,
         ...(item.images.length > 0 ? { images: item.images } : {}),
         mode: 'followup',
       })
     } catch (err) {
+      this.restoreShellContext(shellContext)
       this.pendingTurnUserText = null
       this.settleLocalTurn('error')
       this.appendRpcFailure(err)
@@ -1555,15 +1638,20 @@ export class DshTuiApp {
     this.editor.addToHistory(item.text)
     this.hintBar.setHint('已插话 · 将在下一步读取')
     this.scheduleRender()
+    const shellContext = this.takeShellContext()
+    const modelText = shellContext.block
+      ? `${shellContext.block}\n\n${item.modelText}`
+      : item.modelText
     try {
       await this.engine.sendTurn({
         sessionId: this.currentSessionId,
-        text: item.modelText,
+        text: modelText,
         files: item.files,
         ...(item.images.length > 0 ? { images: item.images } : {}),
         mode: 'steer',
       })
     } catch (err) {
+      this.restoreShellContext(shellContext)
       this.hintBar.setHint(null)
       this.appendRpcFailure(err)
       this.scheduleRender()
@@ -1776,6 +1864,38 @@ export class DshTuiApp {
       case 'about':
         this.openAboutScreen()
         return
+      case 'shell': {
+        const t = getShellCopy(this.locale)
+        const arg = args.trim().toLowerCase()
+        let record: ShellCommandRecord | undefined
+        if (arg === '' || arg === 'last') {
+          record = this.shellRecords[this.shellRecords.length - 1]
+        } else {
+          const match = /^#?(\d+)$/.exec(arg)
+          if (!match?.[1]) {
+            this.flushPendingAssistantStream()
+            this.transcript.appendNotice(t('viewerUsage'))
+            this.scheduleRender()
+            return
+          }
+          const id = Number.parseInt(match[1], 10)
+          record = this.shellRecords.find((item) => item.id === id)
+          if (!record) {
+            this.flushPendingAssistantStream()
+            this.transcript.appendNotice(t('viewerNotFound', { id }))
+            this.scheduleRender()
+            return
+          }
+        }
+        if (!record) {
+          this.flushPendingAssistantStream()
+          this.transcript.appendNotice(t('viewerEmpty'))
+          this.scheduleRender()
+          return
+        }
+        this.openShellViewer(record)
+        return
+      }
 
       default: {
         const _exhaustive: never = name
@@ -1918,6 +2038,11 @@ export class DshTuiApp {
       this.scheduleRender()
       return
     }
+    if (this.activeShell) {
+      this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
+      this.scheduleRender()
+      return
+    }
     const modes = this.resolveModes()
     const match = modes.find((m) => m.id === targetMode)
     if (!match) {
@@ -1932,6 +2057,7 @@ export class DshTuiApp {
       return
     }
     this.closeCardAndRestoreFocus()
+    this.sessionSwitching = true
     try {
       const res = await this.engine.createSession({
         cwd: this.currentStatus.cwd,
@@ -1962,6 +2088,7 @@ export class DshTuiApp {
       this.processStore.clear()
       this.resetTurnProcessViews()
       this.quoteStore.clearAll()
+      this.clearShellSessionState()
       this.editor.setText('')
       this.hintBar.setHint(null)
       this.statusBar.setStatus(this.currentStatus)
@@ -1972,6 +2099,8 @@ export class DshTuiApp {
       this.scheduleRender()
     } catch (err) {
       this.appendRpcFailure(err)
+    } finally {
+      this.sessionSwitching = false
     }
   }
 
@@ -2009,7 +2138,13 @@ export class DshTuiApp {
       this.scheduleRender()
       return
     }
+    if (this.activeShell) {
+      this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
+      this.scheduleRender()
+      return
+    }
     this.closeCardAndRestoreFocus()
+    this.sessionSwitching = true
     try {
       const res = await this.engine.createSession({
         cwd: this.currentStatus.cwd,
@@ -2040,6 +2175,7 @@ export class DshTuiApp {
       this.processStore.clear()
       this.resetTurnProcessViews()
       this.quoteStore.clearAll()
+      this.clearShellSessionState()
       this.editor.setText('')
       this.hintBar.setHint(null)
       this.statusBar.setStatus(this.currentStatus)
@@ -2065,6 +2201,8 @@ export class DshTuiApp {
       this.scheduleRender()
     } catch (err) {
       this.appendRpcFailure(err)
+    } finally {
+      this.sessionSwitching = false
     }
   }
 
@@ -2075,6 +2213,12 @@ export class DshTuiApp {
       this.scheduleRender()
       return
     }
+    if (this.activeShell) {
+      this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
+      this.scheduleRender()
+      return
+    }
+    this.sessionSwitching = true
     try {
       const res = await this.engine.resumeSession({ sessionId: id })
       this.currentSessionId = res.sessionId
@@ -2091,6 +2235,7 @@ export class DshTuiApp {
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
       this.quoteStore.clearAll()
+      this.clearShellSessionState()
       this.resetTurnProcessViews()
       this.statusBar.setStatus(this.currentStatus)
       this.flushPendingAssistantStream()
@@ -2100,6 +2245,8 @@ export class DshTuiApp {
       this.scheduleRender()
     } catch (err) {
       this.appendRpcFailure(err)
+    } finally {
+      this.sessionSwitching = false
     }
   }
 
@@ -2109,7 +2256,7 @@ export class DshTuiApp {
       this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
     }
     const normalizedTurns = history.turns.map((turn) => {
-      const parsed = parseImageMapBlock(turn.userText)
+      const parsed = parseImageMapBlock(stripShellContextBlocks(turn.userText))
       const seen = new Set<number>()
       const images: ImageReference[] = []
       for (const entry of turn.images ?? parsed.entries) {
@@ -2152,6 +2299,220 @@ export class DshTuiApp {
     if (this.cardSlot.activeCard) return this.cardSlot.activeCard
     if (this.drawerActive) return this.drawer.panel
     return this.editor
+  }
+
+  private handleSubmittedShell(rawCommand: string): void {
+    const t = getShellCopy(this.locale)
+    const command = rawCommand.trim()
+    if (!command) {
+      this.hintBar.setHint(t('usageHint'))
+      this.scheduleRender()
+      return
+    }
+    if (this.hasActiveCard()) {
+      this.dispatchMainOp({ kind: 'notice', text: t('cardBlockedHint') })
+      this.scheduleRender()
+      return
+    }
+    if (this.sessionSwitching) {
+      this.dispatchMainOp({ kind: 'notice', text: t('sessionSwitchingHint') })
+      this.scheduleRender()
+      return
+    }
+    if (this.activeShell) {
+      this.shellQueue.push(command)
+      this.hintBar.setHint(t('queuedHint', { count: this.shellQueue.length }))
+      this.scheduleRender()
+      return
+    }
+    this.startShellCommand(command)
+  }
+
+  private startShellCommand(command: string): void {
+    if (this.sessionSwitching) return
+    const t = getShellCopy(this.locale)
+    const cwd = this.currentStatus.cwd || process.cwd()
+    const timeoutMs = resolveLocalShellTimeoutMs(this.shellEnv, this.options.shellTimeoutMs)
+    const record: ShellCommandRecord = {
+      id: this.nextShellId,
+      command,
+      cwd,
+      startedAt: Date.now(),
+      timeoutMs,
+      output: '',
+      outputTruncated: false,
+      revision: 0,
+      status: 'running',
+      exitCode: null,
+      signal: null,
+      durationMs: 0,
+      timedOut: false,
+      cancelled: false,
+    }
+    this.nextShellId += 1
+    this.shellRecords.push(record)
+    if (this.shellRecords.length > MAX_SHELL_RECORDS) {
+      this.shellRecords.splice(0, this.shellRecords.length - MAX_SHELL_RECORDS)
+    }
+    const view = new ShellCommandBlock(record, this.locale)
+    this.dispatchMainOp({ kind: 'view', view })
+    const handle = runLocalShellCommand({
+      command,
+      cwd,
+      env: this.shellEnv,
+      timeoutMs,
+      ...(this.options.shell !== undefined ? { shell: this.options.shell } : {}),
+      onOutput: (snapshot) => {
+        if (this.disposed) return
+        record.output = snapshot.output
+        record.outputTruncated = snapshot.outputTruncated
+        record.revision += 1
+        this.scheduleRender()
+      },
+    })
+    this.activeShell = { record, handle }
+    this.hintBar.setHint(t('runningHint'))
+    this.scheduleRender()
+    void handle.promise.then((result) => {
+      record.output = result.output
+      record.outputTruncated = result.outputTruncated
+      record.exitCode = result.exitCode
+      record.signal = result.signal
+      record.durationMs = result.durationMs
+      record.timedOut = result.timedOut
+      record.cancelled = result.cancelled
+      if (result.spawnError !== undefined) record.spawnError = result.spawnError
+      const status: ShellCommandStatus = result.cancelled
+        ? 'cancelled'
+        : result.timedOut
+          ? 'timed-out'
+          : result.spawnError !== undefined
+            ? 'spawn-failed'
+            : result.exitCode === 0
+              ? 'success'
+              : 'failed'
+      record.status = status
+      record.revision += 1
+      if (this.activeShell?.handle === handle) this.activeShell = null
+      if (this.disposed) return
+      if (status !== 'cancelled' && !this.disconnecting) {
+        this.pushPendingShellContext(record)
+      }
+      if (this.shellQueue.length > 0) {
+        const next = this.shellQueue.shift()
+        if (next !== undefined) {
+          this.startShellCommand(next)
+          if (this.shellQueue.length > 0) {
+            this.hintBar.setHint(t('queuedHint', { count: this.shellQueue.length }))
+          }
+        }
+      } else if (status !== 'cancelled') {
+        this.hintBar.setHint(null)
+      }
+      this.scheduleRender()
+    })
+  }
+
+  private cancelActiveShellCommand(): boolean {
+    const active = this.activeShell
+    if (!active) return false
+    if (!active.handle.cancel()) {
+      // The shell leader already exited and the process group is still in its
+      // bounded cleanup window. Consume the key instead of leaking it to the
+      // model turn or exit chord, drop queued shell commands, and explain why.
+      this.shellQueue.length = 0
+      this.hintBar.setHint(getShellCopy(this.locale)('cleaningUpHint'))
+      this.scheduleRender()
+      return true
+    }
+    this.shellQueue.length = 0
+    this.hintBar.setHint(getShellCopy(this.locale)('interruptedHint'))
+    this.scheduleRender()
+    return true
+  }
+
+  private clearShellSessionState(): void {
+    this.pendingShellContext.length = 0
+    this.droppedShellContextCount = 0
+    this.shellQueue.length = 0
+    if (this.activeShell) {
+      const active = this.activeShell
+      this.activeShell = null
+      active.handle.kill()
+    }
+  }
+
+  private pushPendingShellContext(record: ShellCommandRecord): void {
+    this.pendingShellContext.push(record)
+    while (this.pendingShellContext.length > MAX_PENDING_SHELL_CONTEXT) {
+      this.pendingShellContext.shift()
+      this.droppedShellContextCount += 1
+    }
+  }
+
+  private takeShellContext(): {
+    block: string
+    records: ShellCommandRecord[]
+    dropped: number
+  } {
+    if (this.pendingShellContext.length === 0 && this.droppedShellContextCount === 0) {
+      return { block: '', records: [], dropped: 0 }
+    }
+    const records = this.pendingShellContext.splice(0)
+    const dropped = this.droppedShellContextCount
+    this.droppedShellContextCount = 0
+    return { block: formatShellContextBlock(records, dropped), records, dropped }
+  }
+
+  private restoreShellContext(context: {
+    records: ShellCommandRecord[]
+    dropped: number
+  }): void {
+    if (context.records.length === 0 && context.dropped === 0) return
+    this.pendingShellContext.unshift(...context.records)
+    this.droppedShellContextCount += context.dropped
+    while (this.pendingShellContext.length > MAX_PENDING_SHELL_CONTEXT) {
+      this.pendingShellContext.shift()
+      this.droppedShellContextCount += 1
+    }
+  }
+
+  private openShellViewer(record: ShellCommandRecord): void {
+    if (this.disposed || this.aboutActive) return
+    if (this.shellViewer) this.closeShellViewer()
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    if (this.drawerActive) this.drawer.close('back')
+    this.flushPendingAssistantStream()
+    this.editor.closeAutocomplete()
+    const viewer = new ShellOutputViewer(record, {
+      locale: this.locale,
+      getRows: () => this.tui.terminal.rows,
+      onClose: () => this.closeShellViewer(),
+      requestRender: () => {
+        if (!this.disposed) this.tui.requestRender()
+      },
+    })
+    const handle = this.tui.showOverlay(viewer, {
+      anchor: 'top-left',
+      width: '100%',
+      margin: 0,
+    })
+    handle.focus()
+    this.shellViewer = { viewer, handle }
+    this.scheduleRender()
+  }
+
+  private closeShellViewer(): void {
+    const viewer = this.shellViewer
+    if (!viewer) return
+    this.shellViewer = null
+    viewer.handle.hide()
+    this.tui.setFocus(this.focusRestoreTarget())
+    this.scheduleRender()
   }
 
   private closeCardAndRestoreFocus(): void {
@@ -2341,11 +2702,20 @@ export class DshTuiApp {
       case 'divider':
         this.transcript.appendDivider(op.label)
         break
-      case 'card':
+      case 'view':
+        this.transcript.appendView(op.view)
+        break
+      case 'card': {
+        if (this.shellViewer) {
+          const viewer = this.shellViewer
+          this.shellViewer = null
+          viewer.handle.hide()
+        }
         this.editor.disableSubmit = true
         this.hintBar.setHint(op.hint)
         this.cardSlot.mount(op.card)
         break
+      }
 
       default: {
         const _exhaustive: never = op
