@@ -26,7 +26,7 @@ const sampleStatus: StatusSnapshot = {
   branch: 'main',
 }
 
-test('createSocketClientEngine covers all 27 Bridge RPC methods and event dispatch over Unix Socket', async () => {
+test('createSocketClientEngine covers all 29 Bridge RPC methods and event dispatch over Unix Socket', async () => {
   const runDir = createPrivateSocketPath('dsh-eng-')
   const server = new NdjsonSocketServer(runDir.socketPath)
   const calledMethods: BridgeMethod[] = []
@@ -62,6 +62,10 @@ test('createSocketClientEngine covers all 27 Bridge RPC methods and event dispat
         return { accepted: true } as never
       case 'turn.cancel':
         return { cancelled: true } as never
+      case 'agent.send':
+        return { messageId: 'm-1' } as never
+      case 'agent.interrupt':
+        return { accepted: true } as never
       case 'approval.respond':
         return { ok: true } as never
       case 'question.respond':
@@ -155,6 +159,11 @@ test('createSocketClientEngine covers all 27 Bridge RPC methods and event dispat
     assert.equal((await engine.setEffort({ sessionId: 's1', effort: 'high' })).status.effort, 'high')
     assert.equal((await engine.setPermission({ sessionId: 's1', preset: 'auto' })).status.permission, 'auto')
     assert.equal((await engine.setPlanMode({ sessionId: 's1', active: true })).result, 'committed')
+    assert.deepEqual(
+      await engine.agentSend({ sessionId: 's1', agentSessionId: 'c1', text: 'hi', delivery: 'steer' }),
+      { messageId: 'm-1' },
+    )
+    assert.deepEqual(await engine.agentInterrupt({ sessionId: 's1', agentSessionId: 'c1' }), { accepted: true })
     assert.equal((await engine.listWorktrees({ sessionId: 's1' })).isGitRepo, true)
     assert.equal((await engine.runWorktreeAction({ sessionId: 's1', action: 'create', name: 'feat' })).branch, 'feat')
     assert.equal((await engine.getMcpStatus()).servers[0]?.status, 'connected')

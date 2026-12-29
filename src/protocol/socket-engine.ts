@@ -1,6 +1,6 @@
 /**
  * High-level ClientEngine adapter over NdjsonSocketClient.
- * Exposes all 27 typed Bridge RPCs, event subscriptions, and disconnect handling.
+ * Exposes all 29 typed Bridge RPCs, event subscriptions, and disconnect handling.
  */
 
 import type { NdjsonSocketClient } from './ndjson.js'
@@ -28,6 +28,8 @@ import type {
   SessionCompactParams,
   SessionCreateParams,
   SessionResumeParams,
+  AgentInterruptParams,
+  AgentSendParams,
   TurnCancelParams,
   TurnSendParams,
   WorktreeActionParams,
@@ -66,6 +68,12 @@ export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngi
     },
     cancelTurn(params: TurnCancelParams) {
       return client.request('turn.cancel', params, { timeoutMs: 15_000 })
+    },
+    agentSend(params: AgentSendParams) {
+      return client.request('agent.send', params, { timeoutMs: 15_000 })
+    },
+    agentInterrupt(params: AgentInterruptParams) {
+      return client.request('agent.interrupt', params, { timeoutMs: 15_000 })
     },
     respondApproval(params: ApprovalRespondParams) {
       return client.request('approval.respond', params)

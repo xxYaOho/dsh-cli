@@ -26,6 +26,8 @@ export interface SubagentActivityRecord {
   name: string
   label?: string
   depth: number
+  /** Delegation mode from subagent.started; only continuable subagents accept messages. */
+  mode?: 'one-shot' | 'continuable' | 'external' | 'unknown'
   status: 'running' | 'completed' | 'cancelled' | 'error'
   /** Assistant text appended by the descendant session. */
   text: string
@@ -396,6 +398,7 @@ export class TurnProcessStore {
     name: string
     label?: string
     depth?: number
+    mode?: 'one-shot' | 'continuable' | 'external' | 'unknown'
   }): void {
     if (this.activeSubagents.has(input.agentSessionId)) return
     const owner = this.findSubagentOwnerStep(input.agentSessionId, input.parentCallId)
@@ -405,6 +408,7 @@ export class TurnProcessStore {
       name: input.name,
       ...(input.label === undefined ? {} : { label: input.label }),
       depth: input.depth ?? 1,
+      ...(input.mode === undefined ? {} : { mode: input.mode }),
       status: 'running',
       text: '',
       tools: [],
@@ -469,6 +473,13 @@ export class TurnProcessStore {
     tool.summary = input.summary
     if (input.diffs !== undefined) tool.diffs = input.diffs.map((diff) => ({ ...diff }))
     if (input.error !== undefined) tool.error = input.error
+  }
+
+  /** Wake a settled record back to running when a follow-up turn begins. */
+  recordSubagentTurnStarted(agentSessionId: string): void {
+    const record = this.activeSubagents.get(agentSessionId)
+    if (record === undefined || record.status === 'running') return
+    record.status = 'running'
   }
 
   recordSubagentFinished(agentSessionId: string, info: SubagentFinishedInput = {}): void {

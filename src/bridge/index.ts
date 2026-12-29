@@ -253,6 +253,10 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
         return await sessions.send(params as BridgeMethodMap['turn.send']['params']) as BridgeMethodMap[M]['result']
       case 'turn.cancel':
         return await sessions.cancel(params as BridgeMethodMap['turn.cancel']['params']) as BridgeMethodMap[M]['result']
+      case 'agent.send':
+        return await sessions.agentSend(params as BridgeMethodMap['agent.send']['params']) as BridgeMethodMap[M]['result']
+      case 'agent.interrupt':
+        return await sessions.agentInterrupt(params as BridgeMethodMap['agent.interrupt']['params']) as BridgeMethodMap[M]['result']
       case 'approval.respond': {
         const input = params as BridgeMethodMap['approval.respond']['params']
         return await control.respondApproval(input.requestId, input.outcome) as BridgeMethodMap[M]['result']

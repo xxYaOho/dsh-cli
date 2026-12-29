@@ -54,6 +54,8 @@ import {
   type SessionResumeParams,
   type SessionResumeResult,
   type StatusSnapshot,
+  type AgentInterruptParams,
+  type AgentSendParams,
   type TurnCancelParams,
   type TurnMetrics,
   type TurnSendParams,
@@ -661,6 +663,18 @@ export class MockEngine implements ClientEngine {
     this.settlePendingOnCancel()
     this.emit({ kind: 'turn.finished', turnId, reason: 'cancelled' })
     return { cancelled: true }
+  }
+
+  async agentSend(params: AgentSendParams) {
+    this.assertOpen()
+    this.requireSession(params.sessionId)
+    return await Promise.reject(new ProtocolError('SUBAGENT_CONTROL_UNAVAILABLE', 'The mock engine does not implement subagent control'))
+  }
+
+  async agentInterrupt(params: AgentInterruptParams) {
+    this.assertOpen()
+    this.requireSession(params.sessionId)
+    return await Promise.reject(new ProtocolError('SUBAGENT_CONTROL_UNAVAILABLE', 'The mock engine does not implement subagent control'))
   }
 
   async respondApproval(params: ApprovalRespondParams) {

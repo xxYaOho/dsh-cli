@@ -421,6 +421,31 @@ export interface TurnSendResult {
   accepted: true
 }
 
+export interface AgentSendParams {
+  sessionId: string
+  /** Target descendant subagent session registered with this bridge session. */
+  agentSessionId: string
+  text: string
+  /**
+   * `steer` targets the subagent's nearest step; `queue` delivers at its next turn.
+   * Both wake an idle subagent into a new turn.
+   */
+  delivery: 'queue' | 'steer'
+}
+
+export interface AgentSendResult {
+  messageId: string
+}
+
+export interface AgentInterruptParams {
+  sessionId: string
+  agentSessionId: string
+}
+
+export interface AgentInterruptResult {
+  accepted: boolean
+}
+
 export interface TurnCancelParams {
   sessionId: string
 }
@@ -622,6 +647,8 @@ export interface BridgeMethodMap {
   'session.compact': { params: SessionCompactParams; result: SessionCompactResult }
   'turn.send': { params: TurnSendParams; result: TurnSendResult }
   'turn.cancel': { params: TurnCancelParams; result: TurnCancelResult }
+  'agent.send': { params: AgentSendParams; result: AgentSendResult }
+  'agent.interrupt': { params: AgentInterruptParams; result: AgentInterruptResult }
   'approval.respond': { params: ApprovalRespondParams; result: ApprovalRespondResult }
   'question.respond': { params: QuestionRespondParams; result: QuestionRespondResult }
   'config.setModel': { params: ConfigSetModelParams; result: ConfigSetModelResult }
@@ -654,6 +681,8 @@ export const BRIDGE_METHODS = [
   'session.compact',
   'turn.send',
   'turn.cancel',
+  'agent.send',
+  'agent.interrupt',
   'approval.respond',
   'question.respond',
   'config.setModel',
@@ -804,6 +833,8 @@ export interface ClientEngine {
   compactSession(params: SessionCompactParams): Promise<SessionCompactResult>
   sendTurn(params: TurnSendParams): Promise<TurnSendResult>
   cancelTurn(params: TurnCancelParams): Promise<TurnCancelResult>
+  agentSend(params: AgentSendParams): Promise<AgentSendResult>
+  agentInterrupt(params: AgentInterruptParams): Promise<AgentInterruptResult>
   respondApproval(params: ApprovalRespondParams): Promise<ApprovalRespondResult>
   respondQuestion(params: QuestionRespondParams): Promise<QuestionRespondResult>
   setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>

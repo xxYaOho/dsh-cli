@@ -341,6 +341,163 @@ test('settled notice without closing marker omits closingText and dedupes repeat
   assert.deepEqual(h.events.map((event) => event.kind), ['turn.notice'])
 })
 
+test('identical aborted settlements with distinct message ids each emit subagent.finished', async () => {
+  const h = await createHarness()
+  h.emitSession({ type: 'turn/start', data: { turn: 1 } })
+  h.emitSession(delegationCall(1, 'call-a', 'calc'))
+  h.emitSession(catalog('child-1', 'calc'))
+  h.events.length = 0
+
+  const aborted = (id: string): DshSessionEvent => ({
+    type: 'user/message',
+    data: {
+      id,
+      turn: 1,
+      source: {
+        kind: 'subagent-settled',
+        form: 'notice',
+        summary: 'Background subagent calc was stopped before it finished.',
+        stopReason: 'aborted',
+        senderSessionId: 'child-1',
+      },
+      content: [{ type: 'text', text: 'Background subagent calc was stopped before it finished.' }],
+    },
+  })
+
+  h.emitSession(aborted('msg-1'))
+  h.emitSession(aborted('msg-1'))
+  h.emitSession(aborted('msg-2'))
+  h.emitSession(aborted('msg-2'))
+
+  const finished = h.events.filter(
+    (event): event is Extract<BridgeEvent, { kind: 'subagent.finished' }> => event.kind === 'subagent.finished',
+  )
+  assert.equal(finished.length, 2)
+  assert.deepEqual(
+    finished.map((event) => event.stopReason),
+    ['aborted', 'aborted'],
+  )
+  assert.equal(h.events.filter((event) => event.kind === 'turn.notice').length, 4)
+})
+
+test('settlement message ids dedupe non-adjacent repeats and keep bounded history', async () => {
+  const h = await createHarness()
+  h.emitSession({ type: 'turn/start', data: { turn: 1 } })
+  h.emitSession(delegationCall(1, 'call-a', 'calc'))
+  h.emitSession(catalog('child-1', 'calc'))
+  h.events.length = 0
+
+  const notice = (id: string): DshSessionEvent => ({
+    type: 'user/message',
+    data: {
+      id,
+      turn: 1,
+      source: { kind: 'subagent-settled', form: 'notice', summary: `${id} finished.`, stopReason: 'completed', senderSessionId: 'child-1' },
+      content: [{ type: 'text', text: `${id} finished.` }],
+    },
+  })
+  h.emitSession(notice('msg-1'))
+  h.emitSession(notice('msg-2'))
+  h.emitSession(notice('msg-1'))
+
+  const finished = h.events.filter(
+    (event): event is Extract<BridgeEvent, { kind: 'subagent.finished' }> => event.kind === 'subagent.finished',
+  )
+  assert.deepEqual(
+    finished.map((event) => event.summary),
+    ['msg-1 finished.', 'msg-2 finished.'],
+  )
+  assert.equal(h.events.filter((event) => event.kind === 'turn.notice').length, 3)
+
+  // Older ids outside the bounded window may emit again, keeping memory finite.
+  h.events.length = 0
+  for (let i = 3; i <= 40; i += 1) h.emitSession(notice(`msg-${i}`))
+  h.events.length = 0
+  h.emitSession(notice('msg-1'))
+  assert.equal(
+    h.events.filter((event) => event.kind === 'subagent.finished').length,
+    1,
+    'evicted id is no longer remembered',
+  )
+})
+
+test('no-id settlement dedupes only adjacent repeats, not a later identical round', async () => {
+  const h = await createHarness()
+  h.emitSession({ type: 'turn/start', data: { turn: 1 } })
+  h.emitSession(delegationCall(1, 'call-a', 'calc'))
+  h.emitSession(catalog('child-1', 'calc'))
+  h.events.length = 0
+
+  const child = h.childSession('child-1')
+  const message: DshSessionEvent = {
+    type: 'user/message',
+    data: {
+      turn: 1,
+      source: { kind: 'subagent-settled', form: 'notice', summary: 'stopped.', stopReason: 'aborted', senderSessionId: 'child-1' },
+      content: [{ type: 'text', text: 'stopped. It left no closing message.' }],
+    },
+  }
+  h.emitSession(message)
+  h.emitSession(message)
+  assert.equal(h.events.filter((event) => event.kind === 'subagent.finished').length, 1)
+
+  h.events.length = 0
+  h.emitSession(childTurnStart(2), child)
+  h.emitSession(childTurnEnd(2, { kind: 'aborted' }), child)
+  h.emitSession(message)
+  assert.equal(
+    h.events.filter((event) => event.kind === 'subagent.finished').length,
+    1,
+    'an identical settlement in a later round must still settle the subagent',
+  )
+})
+
+test('each distinct settlement emits subagent.finished while exact repeats stay deduped', async () => {
+  const h = await createHarness()
+  h.emitSession({ type: 'turn/start', data: { turn: 1 } })
+  h.emitSession(delegationCall(1, 'call-a', 'calc'))
+  h.emitSession(catalog('child-1', 'calc'))
+  h.events.length = 0
+
+  const first = settledNotice(1, {
+    summary: 'Background subagent calc finished.',
+    closing: 'CHILD_DONE 4',
+    sender: 'child-1',
+    stopReason: 'completed',
+  })
+  const second = settledNotice(1, {
+    summary: 'Background subagent calc finished.',
+    closing: 'SLOW2_DONE',
+    sender: 'child-1',
+    stopReason: 'completed',
+  })
+  const third = settledNotice(1, {
+    summary: 'Background subagent calc finished.',
+    closing: 'SLOW2_DONE',
+    sender: 'child-1',
+    stopReason: 'aborted',
+  })
+
+  h.emitSession(first)
+  h.emitSession(first)
+  h.emitSession(second)
+  h.emitSession(second)
+  h.emitSession(third)
+
+  const finished = h.events.filter(
+    (event): event is Extract<BridgeEvent, { kind: 'subagent.finished' }> => event.kind === 'subagent.finished',
+  )
+  assert.deepEqual(
+    finished.map((event) => [event.closingText, event.stopReason]),
+    [
+      ['CHILD_DONE 4', 'completed'],
+      ['SLOW2_DONE', 'completed'],
+      ['SLOW2_DONE', 'aborted'],
+    ],
+  )
+  assert.equal(h.events.filter((event) => event.kind === 'turn.notice').length, 5)
+})
+
 test('ordinary user prompts and unknown sessions emit nothing', async () => {
   const h = await createHarness()
   h.emitSession({

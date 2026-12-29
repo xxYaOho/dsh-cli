@@ -77,6 +77,7 @@ import {
 import {
   TurnProcessStore,
   type ProcessTurnEndReason,
+  type SubagentActivityRecord,
 } from './process-store.js'
 import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage, type QuoteItem } from './quote-store.js'
 import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey, type SidebarTab } from './sidebar.js'
@@ -311,6 +312,8 @@ export class DshTuiApp {
       onSendQuotes: (items) => this.handleDrawerSendQuotes(items),
       onClosed: (tab, reason) => this.handleDrawerClosed(tab, reason),
       onJumpToQuote: (item) => this.jumpToQuoteSource(item),
+      onSubagentPrompt: (record, text) => this.sendSubagentPrompt(record, text),
+      onSubagentInterrupt: (record) => this.interruptSubagent(record),
     })
     this.transcript = new TranscriptContainer()
     this.streamCoalescer = new StreamCoalescer((chunk) => {
@@ -818,6 +821,7 @@ export class DshTuiApp {
           name: event.name,
           ...(event.label === undefined ? {} : { label: event.label }),
           depth: event.depth,
+          mode: event.mode,
         })
         this.scheduleRender()
         break
@@ -854,9 +858,15 @@ export class DshTuiApp {
         break
       }
 
-      case 'subagent.turn.started':
+      case 'subagent.turn.started': {
+        // A steer/queue follow-up restarts the child; the node must say running again.
+        this.processStore.recordSubagentTurnStarted(event.agentSessionId)
+        this.scheduleRender()
+        break
+      }
+
       case 'subagent.turn.finished':
-        // Child turn boundaries are already visible through their text/tool events.
+        // Turn boundaries settle through subagent.finished, which maps the stop reason.
         break
 
       case 'subagent.finished': {
@@ -987,8 +997,13 @@ export class DshTuiApp {
         return { consume: true }
       }
       if (this.drawerActive && this.drawer.isFocused()) {
-        this.drawer.close('back')
-        return { consume: true }
+        if (!this.drawer.panelCapturesEscape()) {
+          this.drawer.close('back')
+          return { consume: true }
+        }
+        // A subagent modal (prompt editor / interrupt confirm) owns this Escape;
+        // let the focused panel cancel it and keep the drawer open.
+        return undefined
       }
       if (!this.drawerActive && this.tui.hasOverlay()) {
         this.tui.hideOverlay()
@@ -1121,6 +1136,34 @@ export class DshTuiApp {
     } catch (err) {
       this.cancellingState = false
       this.appendRpcFailure(err)
+    }
+  }
+
+  /** Deliver one user message from the drawer to a descendant subagent's inbox. */
+  private async sendSubagentPrompt(record: SubagentActivityRecord, text: string): Promise<void> {
+    try {
+      await this.engine.agentSend({
+        sessionId: this.currentSessionId,
+        agentSessionId: record.agentSessionId,
+        text,
+        delivery: 'steer',
+      })
+    } catch (err) {
+      this.appendRpcFailure(err)
+      throw err
+    }
+  }
+
+  /** Ask one descendant subagent to stop its current execution. */
+  private async interruptSubagent(record: SubagentActivityRecord): Promise<void> {
+    try {
+      await this.engine.agentInterrupt({
+        sessionId: this.currentSessionId,
+        agentSessionId: record.agentSessionId,
+      })
+    } catch (err) {
+      this.appendRpcFailure(err)
+      throw err
     }
   }
 
