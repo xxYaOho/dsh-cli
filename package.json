@@ -1,6 +1,6 @@
 {
   "name": "dsh-cli",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "description": "Minimalist inline terminal client for DeepSeek Harness",
   "private": true,
   "type": "module",
