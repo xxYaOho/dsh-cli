@@ -301,7 +301,9 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
     if (text === '') return
     const steps = turn.steps ?? (turn.steps = [])
     const last = steps[steps.length - 1]
-    if (last?.kind === kind) {
+    // Each assistant/message is one model step; keep adjacent steps separate so
+    // a steer continuation restores as the same multiple Markdown blocks as live view.
+    if (kind === 'thinking' && last?.kind === kind) {
       last.text += text
       return
     }
@@ -343,7 +345,9 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
       // Each user message (initial prompt or steer) may start with its own
       // tagged local-shell context; strip it before concatenating into the turn.
       const parsed = parseImageMapBlock(stripShellContextBlocks(messageText(message)))
-      turn.userText += parsed.text
+      if (parsed.text !== '') {
+        turn.userText = turn.userText === '' ? parsed.text : `${turn.userText}\n\n${parsed.text}`
+      }
       if (parsed.entries.length > 0) {
         const images = turn.images ?? (turn.images = [])
         for (const entry of parsed.entries) {
@@ -472,6 +476,8 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   let liveTurn: string | undefined
   let streamAttemptId: string | undefined
   let streamAttemptEmittedDelta = false
+  let cancelEpoch = 0
+  const trackedSteers = new Map<string, 'queued' | 'received'>()
   const subagentDescendants = new Map<string, SubagentDescendantRecord>()
   const openDelegationCalls = new Map<string, Map<string, { name?: string; seq: number }>>()
   const descendantToolNames = new Map<string, Map<string, string>>()
@@ -773,6 +779,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     liveTurn = undefined
     metrics.reset()
     resetStreamAttemptTracking()
+    trackedSteers.clear()
     clearSubagentTracking()
   }
 
@@ -782,8 +789,25 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     activeSession = installed
     metrics.reset()
     resetStreamAttemptTracking()
+    trackedSteers.clear()
     clearSubagentTracking()
     return installed
+  }
+
+  const retireUnqueuedSteers = (active: ActiveSession): void => {
+    if (trackedSteers.size === 0) return
+    const inbox = active.agent.inbox
+    if (inbox === undefined) return
+    const queuedIds = new Set<string>()
+    for (const message of [...(inbox.nextStep ?? []), ...(inbox.nextTurn ?? [])]) {
+      const messageId = nonEmptyIdOf(message?.id)
+      if (messageId !== undefined) queuedIds.add(messageId)
+    }
+    for (const messageId of [...trackedSteers.keys()]) {
+      if (queuedIds.has(messageId)) continue
+      trackedSteers.delete(messageId)
+      deps.emit({ kind: 'steer.discarded', messageId })
+    }
   }
 
   disposers.push(ctx.on('agent/assistant-stream', (event: DshAssistantStreamEvent) => {
@@ -834,7 +858,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       return
     }
     if (event.type === 'user/message') {
-      emitSettlementNotice((data ?? record(event) ?? event) as DshMessage)
+      const message = (data ?? record(event) ?? event) as DshMessage
+      const messageId = nonEmptyIdOf(message.id)
+      if (messageId !== undefined && trackedSteers.delete(messageId)) {
+        deps.emit({ kind: 'steer.claimed', messageId })
+      }
+      emitSettlementNotice(message)
       return
     }
     if (event.type === 'turn/start') {
@@ -842,6 +871,13 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       liveTurn = turnId
       resetStreamAttemptTracking()
       deps.emit({ kind: 'turn.started', sessionId: activeSession.sessionId, turnId })
+      return
+    }
+    if (event.type === 'step/start') {
+      const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
+      const step = typeof data?.step === 'number' ? data.step : undefined
+      resetStreamAttemptTracking()
+      if (step !== undefined) deps.emit({ kind: 'turn.step-started', turnId, step })
       return
     }
     if (event.type === 'tool/call') {
@@ -887,6 +923,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     if (event.type === 'turn/end') {
       const turnId = turnIdOf(data?.turn) ?? liveTurn ?? ''
       const mapped = mapTurnEndReason(data?.reason)
+      retireUnqueuedSteers(activeSession)
       deps.emit({
         kind: 'turn.finished',
         turnId,
@@ -897,6 +934,35 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (liveTurn === turnId) liveTurn = undefined
       resetStreamAttemptTracking()
     }
+  }))
+
+  const trackedSteerIdFromPayload = (payload: unknown): string | undefined => {
+    if (activeSession === undefined) return undefined
+    const data = record(payload)
+    const agent = record(data?.agent)
+    if (textOf(agent?.id) !== activeSession.sessionId) return undefined
+    const message = record(data?.message)
+    const messageId = textOf(message?.id)
+    return messageId !== undefined && trackedSteers.has(messageId) ? messageId : undefined
+  }
+
+  disposers.push(ctx.on('agent/inbox/inserted', (payload: unknown) => {
+    const messageId = trackedSteerIdFromPayload(payload)
+    if (messageId === undefined || trackedSteers.get(messageId) !== 'received') return
+    trackedSteers.set(messageId, 'queued')
+    deps.emit({ kind: 'steer.requeued', messageId })
+  }))
+  disposers.push(ctx.on('agent/inbox/claimed', (payload: unknown) => {
+    const messageId = trackedSteerIdFromPayload(payload)
+    if (messageId === undefined || trackedSteers.get(messageId) === 'received') return
+    trackedSteers.set(messageId, 'received')
+    deps.emit({ kind: 'steer.received', messageId })
+  }))
+  disposers.push(ctx.on('agent/inbox/discarded', (payload: unknown) => {
+    const messageId = trackedSteerIdFromPayload(payload)
+    if (messageId === undefined) return
+    trackedSteers.delete(messageId)
+    deps.emit({ kind: 'steer.discarded', messageId })
   }))
 
   return {
@@ -1104,27 +1170,47 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     },
 
     async send(params) {
+      if (params.messageId !== undefined && (typeof params.messageId !== 'string' || params.messageId.length === 0)) {
+        throw new ProtocolError('INVALID_PARAMS', 'messageId must be a non-empty string')
+      }
       const active = requireActive(params.sessionId)
+      const cancelEpochAtStart = cancelEpoch
       if (params.images !== undefined && params.images.length > 0) {
         await assertModelAcceptsImages(ctx, active)
       }
       const attachments = getOptionalService<DshAttachmentStore>(ctx, 'attachments')
       const imageRefs = await admitTurnImages(attachments, params.images)
+      if (activeSession !== active) {
+        throw new ProtocolError('SESSION_NOT_ACTIVE', `Session ${params.sessionId} is not the active Bridge session`)
+      }
+      if (params.mode === 'steer' && cancelEpoch !== cancelEpochAtStart) {
+        throw new ProtocolError('TURN_CANCELLED', 'Turn was cancelled before the steer was admitted')
+      }
       const content: DshContentBlock[] = [{ type: 'text', text: params.text }]
       for (const ref of imageRefs) content.push({ type: 'image', attachment: ref })
       const message: DshUserMessage = {
-        id: randomUUID(),
+        id: params.messageId ?? randomUUID(),
         role: 'user',
         content,
         source: { kind: 'user' },
       }
-      if (params.mode === 'steer') active.agent.steer(message)
-      else active.agent.followup(message)
-      return { accepted: true }
+      if (params.mode === 'steer') {
+        trackedSteers.set(message.id, 'queued')
+        try {
+          active.agent.steer(message)
+        } catch (error) {
+          trackedSteers.delete(message.id)
+          throw error
+        }
+      } else {
+        active.agent.followup(message)
+      }
+      return { accepted: true, messageId: message.id }
     },
 
     async cancel(params) {
       const active = requireActive(params.sessionId)
+      cancelEpoch += 1
       active.agent.cancel({ kind: 'user' })
       deps.clearPending?.(params.sessionId)
       await active.agent.whenIdle()

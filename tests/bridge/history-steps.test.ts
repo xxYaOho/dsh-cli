@@ -79,8 +79,25 @@ test('foldHistory strips shell context blocks from each user message before conc
     userMessage(`${context}\n\nsteer now`),
     { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
   ], 20)
-  assert.equal(history.turns[0]?.userText, 'initial promptsteer now')
+  assert.equal(history.turns[0]?.userText, 'initial prompt\n\nsteer now')
   assert.equal(history.turns[0]?.userText.includes('<local-shell-output'), false)
+})
+
+test('foldHistory restores steer continuation as separate user text paragraphs and assistant steps', () => {
+  const history = foldHistory([
+    { type: 'turn/start', data: { turn: 1 } },
+    userMessage('P1'),
+    { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'A1' }] } } },
+    userMessage('S1'),
+    { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: 'A2' }] } } },
+    { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+  ], 20)
+  assert.equal(history.turns[0]?.userText, 'P1\n\nS1')
+  assert.deepEqual(history.turns[0]?.steps?.map((step) => step.kind), ['assistant', 'assistant'])
+  assert.deepEqual(
+    history.turns[0]?.steps?.map((step) => step.kind === 'assistant' ? step.text : ''),
+    ['A1', 'A2'],
+  )
 })
 
 test('foldHistory keeps call order for parallel out-of-order results', () => {

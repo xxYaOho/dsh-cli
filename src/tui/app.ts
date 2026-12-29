@@ -1,3 +1,4 @@
+import { randomUUID } from 'node:crypto'
 import {
   Container,
   isKeyRelease,
@@ -91,6 +92,8 @@ import {
   TranscriptContainer,
   LiveActivityBar,
   type MutableBandBudget,
+  type SteerMessageStatus,
+  type UserMessageBlock,
 } from './renderers.js'
 import { StreamCoalescer } from './stream-coalescer.js'
 import { HintBar, McpStatusView, StatusBar, StatusDetailView } from './status-bar.js'
@@ -143,13 +146,33 @@ interface FollowUpItem {
   displayImages: ImageReference[]
 }
 
+interface SteerRecord {
+  state: SteerMessageStatus
+  historyEntry: QuoteHistoryMessage
+  historyIndex: number
+  messageId: string
+  block?: UserMessageBlock
+}
+
+const STEER_TRANSITIONS: Record<SteerMessageStatus, readonly SteerMessageStatus[]> = {
+  submitting: ['pending', 'received', 'requeued', 'claimed', 'discarded', 'failed'],
+  pending: ['received', 'requeued', 'claimed', 'discarded', 'failed'],
+  received: ['requeued', 'claimed', 'discarded'],
+  requeued: ['received', 'claimed', 'discarded'],
+  failed: ['received', 'requeued', 'claimed', 'discarded'],
+  claimed: [],
+  discarded: [],
+}
+
+const ACTIVE_STEER_STATES: readonly SteerMessageStatus[] = ['submitting', 'pending', 'received', 'requeued']
+
 type DeferredMainOp =
   | { kind: 'process-row'; view: Component }
   | { kind: 'process-remove'; view: Component }
   | { kind: 'process-collapse'; views: readonly Component[]; replacement: Component }
-  | { kind: 'assistant-delta'; text: string }
+  | { kind: 'assistant-delta'; text: string; segmentId?: number }
   | { kind: 'close-assistant' }
-  | { kind: 'user'; text: string; images?: ImageReference[] }
+  | { kind: 'user'; text: string; images?: ImageReference[]; steer?: SteerRecord }
   | { kind: 'notice'; text: string }
   | { kind: 'error'; text: string }
   | { kind: 'divider'; label: string }
@@ -193,6 +216,7 @@ export class DshTuiApp {
   private readonly options: DshTuiAppOptions
   private readonly processStore = new TurnProcessStore()
   private liveProcessEntries: LiveProcessEntry[] = []
+  private committedProcessEntryCount = 0
   private toolRowViews = new Map<string, ActiveToolRow>()
   private activeThinkingRow: ActiveThinkingRow | null = null
   private readonly cardSlot: InlineCardSlot
@@ -229,6 +253,10 @@ export class DshTuiApp {
   private readonly followUpQueue: FollowUpItem[] = []
   private activeOverlay: SelectOverlayController | null = null
   private readonly sessionHistory: QuoteHistoryMessage[] = []
+  private readonly steerRecords: SteerRecord[] = []
+  private readonly steerRecordsByMessageId = new Map<string, SteerRecord>()
+  private nextAssistantSegmentId = 1
+  private activeAssistantSegmentId = 1
   private readonly imageCatalog = new Map<number, string>()
   private readonly draftImageIndexes = new Set<number>()
   private nextImageNumber = 1
@@ -552,6 +580,7 @@ export class DshTuiApp {
 
   private resetTurnProcessViews(): void {
     this.liveProcessEntries = []
+    this.committedProcessEntryCount = 0
     this.toolRowViews.clear()
     this.activeThinkingRow = null
   }
@@ -653,6 +682,7 @@ export class DshTuiApp {
         this.assistantSegmentBaseText = ''
         this.activeHistoryAssistant = null
         this.assistantTurnText = ''
+        this.activeAssistantSegmentId = ++this.nextAssistantSegmentId
         this.processStore.startTurn(event.turnId, userText)
         this.resetTurnProcessViews()
         this.toolBox.setRunning(true)
@@ -685,10 +715,40 @@ export class DshTuiApp {
         break
       }
 
+      case 'turn.step-started': {
+        if (event.turnId !== this.turnId) break
+        this.finalizeThinkingRow()
+        this.finishAssistantSegment()
+        this.processStore.markStepBoundary()
+        this.committedProcessEntryCount = this.liveProcessEntries.length
+        this.scheduleRender()
+        break
+      }
+
       case 'turn.stream-reset': {
         if (this.turnId === null || event.turnId !== this.turnId) break
         this.resetActiveStreamAttempt()
         this.scheduleRender()
+        break
+      }
+
+      case 'steer.received': {
+        this.applySteerLifecycle(event.messageId, 'received')
+        break
+      }
+
+      case 'steer.requeued': {
+        this.applySteerLifecycle(event.messageId, 'requeued')
+        break
+      }
+
+      case 'steer.claimed': {
+        this.applySteerLifecycle(event.messageId, 'claimed')
+        break
+      }
+
+      case 'steer.discarded': {
+        this.applySteerLifecycle(event.messageId, 'discarded')
         break
       }
 
@@ -791,6 +851,7 @@ export class DshTuiApp {
         const finishKey = `${this.currentSessionId}:${event.turnId}`
         if (finishKey === this.lastFinishedTurnId) break
         this.lastFinishedTurnId = finishKey
+        if (event.reason === 'cancelled') this.discardPendingSteers()
         this.settleLocalTurn(event.reason, event.metrics)
         this.hintBar.setHint(null)
         if (event.reason === 'cancelled') {
@@ -900,6 +961,7 @@ export class DshTuiApp {
     this.followUpQueue.length = 0
     this.pendingShellContext.length = 0
     this.droppedShellContextCount = 0
+    this.discardPendingSteers()
     this.finishAssistantSegment()
     this.toolBox.setRunning(false)
     this.toolBox.clear()
@@ -1684,29 +1746,126 @@ export class DshTuiApp {
     }
   }
 
+  private createSteerRecord(text: string, messageId: string): SteerRecord {
+    const historyEntry: QuoteHistoryMessage = { role: 'user', text }
+    const record: SteerRecord = {
+      state: 'submitting',
+      historyEntry,
+      historyIndex: this.sessionHistory.length,
+      messageId,
+    }
+    this.steerRecords.push(record)
+    this.steerRecordsByMessageId.set(messageId, record)
+    this.sessionHistory.push(historyEntry)
+    return record
+  }
+
+  private updateSteerHint(preferred: SteerMessageStatus): void {
+    const active = this.steerRecords.filter((record) => ACTIVE_STEER_STATES.includes(record.state))
+    if (active.some((record) => record.state === 'submitting' || record.state === 'pending')) {
+      this.hintBar.setHint('已插话 · 当前步骤结束后生效')
+    } else if (active.some((record) => record.state === 'requeued')) {
+      this.hintBar.setHint('插话已退回队列 · 等待下一步')
+    } else if (active.some((record) => record.state === 'received')) {
+      this.hintBar.setHint('插话已接收 · 准备进入下一步')
+    } else if (preferred === 'claimed') {
+      this.hintBar.setHint('插话已读取')
+    } else if (preferred === 'discarded') {
+      this.hintBar.setHint('插话未读取 · 已取消')
+    } else if (preferred === 'failed') {
+      this.hintBar.setHint(null)
+    }
+  }
+
+  private setSteerState(record: SteerRecord, state: SteerMessageStatus): boolean {
+    if (!STEER_TRANSITIONS[record.state].includes(state)) return false
+    record.state = state
+    record.block?.setSteerStatus(state)
+    if (state === 'discarded' || state === 'failed') {
+      const index = this.sessionHistory.indexOf(record.historyEntry)
+      if (index !== -1) this.sessionHistory.splice(index, 1)
+    } else if (!this.sessionHistory.includes(record.historyEntry)) {
+      this.sessionHistory.splice(Math.min(record.historyIndex, this.sessionHistory.length), 0, record.historyEntry)
+    }
+    this.updateSteerHint(state)
+    this.scheduleRender()
+    return true
+  }
+
+  private applySteerLifecycle(messageId: string, state: 'received' | 'requeued' | 'claimed' | 'discarded'): void {
+    const record = this.steerRecordsByMessageId.get(messageId)
+    if (record === undefined) return
+    this.setSteerState(record, state)
+  }
+
+  private discardPendingSteers(): void {
+    for (const record of this.steerRecords) {
+      if (ACTIVE_STEER_STATES.includes(record.state)) this.setSteerState(record, 'discarded')
+    }
+  }
+
+  private resetSteerTracking(): void {
+    this.steerRecords.length = 0
+    this.steerRecordsByMessageId.clear()
+  }
+
   private async dispatchSteer(item: FollowUpItem): Promise<void> {
-    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages })
-    this.sessionHistory.push({ role: 'user', text: item.text })
+    const sessionIdAtSend = this.currentSessionId
+    const messageId = randomUUID()
+    const record = this.createSteerRecord(item.text, messageId)
+    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages, steer: record })
     this.editor.addToHistory(item.text)
-    this.hintBar.setHint('已插话 · 将在下一步读取')
+    this.updateSteerHint('submitting')
     this.scheduleRender()
     const shellContext = this.takeShellContext()
     const modelText = shellContext.block
       ? `${shellContext.block}\n\n${item.modelText}`
       : item.modelText
+    const sessionStale = (): boolean =>
+      this.disposed ||
+      this.currentSessionId !== sessionIdAtSend ||
+      this.steerRecordsByMessageId.get(record.messageId) !== record
+    const finalizeStaleRecord = (): void => {
+      if (!ACTIVE_STEER_STATES.includes(record.state)) return
+      record.state = 'discarded'
+      record.block?.setSteerStatus('discarded')
+    }
     try {
-      await this.engine.sendTurn({
-        sessionId: this.currentSessionId,
+      const result = await this.engine.sendTurn({
+        sessionId: sessionIdAtSend,
         text: modelText,
         files: item.files,
         ...(item.images.length > 0 ? { images: item.images } : {}),
+        messageId,
         mode: 'steer',
       })
+      if (sessionStale()) return
+      if (typeof result.messageId === 'string' && result.messageId !== record.messageId) {
+        this.steerRecordsByMessageId.delete(record.messageId)
+        record.messageId = result.messageId
+        this.steerRecordsByMessageId.set(result.messageId, record)
+      }
+      if (record.state === 'submitting') this.setSteerState(record, 'pending')
     } catch (err) {
+      if (sessionStale()) return
+      if (err instanceof ProtocolError && err.code === 'SESSION_NOT_ACTIVE') {
+        this.setSteerState(record, 'discarded')
+        this.scheduleRender()
+        return
+      }
       this.restoreShellContext(shellContext)
-      this.hintBar.setHint(null)
+      if (err instanceof ProtocolError && err.code === 'TURN_CANCELLED') {
+        this.setSteerState(record, 'discarded')
+        this.scheduleRender()
+        return
+      }
+      if (record.state === 'submitting' || record.state === 'pending') {
+        this.setSteerState(record, 'failed')
+      }
       this.appendRpcFailure(err)
       this.scheduleRender()
+    } finally {
+      if (sessionStale()) finalizeStaleRecord()
     }
   }
 
@@ -2172,6 +2331,7 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.resetSteerTracking()
       this.resetImageCatalog()
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
@@ -2259,6 +2419,7 @@ export class DshTuiApp {
       this.toolBox.clear()
       this.followUpQueue.length = 0
       this.sessionHistory.length = 0
+      this.resetSteerTracking()
       this.resetImageCatalog()
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
@@ -2322,6 +2483,7 @@ export class DshTuiApp {
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.sessionHistory.length = 0
+      this.resetSteerTracking()
       this.activeAssistantMd = null
       this.activeAssistantSegmentText = ''
       this.uncommittedAssistantBlocks.length = 0
@@ -2689,7 +2851,10 @@ export class DshTuiApp {
   private resetActiveStreamAttempt(): void {
     this.streamCoalescer.clear()
     for (let index = this.deferredMainOps.length - 1; index >= 0; index -= 1) {
-      if (this.deferredMainOps[index]?.kind === 'assistant-delta') this.deferredMainOps.splice(index, 1)
+      const op = this.deferredMainOps[index]
+      if (op?.kind === 'assistant-delta' && op.segmentId === this.activeAssistantSegmentId) {
+        this.deferredMainOps.splice(index, 1)
+      }
     }
     for (const block of this.uncommittedAssistantBlocks.splice(0)) {
       this.transcript.removeAssistantMarkdown(block)
@@ -2708,8 +2873,9 @@ export class DshTuiApp {
     for (let index = 0; index < this.liveProcessEntries.length; index += 1) {
       if (this.liveProcessEntries[index]?.kind === 'tool') lastToolIndex = index
     }
+    const committedToolIndex = Math.max(lastToolIndex, this.committedProcessEntryCount - 1)
     const removeTargets = this.liveProcessEntries.filter(
-      (entry, index) => index > lastToolIndex && entry.kind === 'thinking',
+      (entry, index) => index > committedToolIndex && entry.kind === 'thinking',
     )
     if (removeTargets.length > 0) {
       const removed = new Set(removeTargets)
@@ -2744,12 +2910,13 @@ export class DshTuiApp {
     this.assistantSegmentBaseText = ''
     this.assistantTurnText = ''
     this.activeHistoryAssistant = null
+    this.activeAssistantSegmentId = ++this.nextAssistantSegmentId
   }
 
   private dispatchMainOp(op: DeferredMainOp): void {
     if (op.kind === 'assistant-delta') {
       if (this.aboutActive) {
-        this.deferredMainOps.push(op)
+        this.deferredMainOps.push({ ...op, segmentId: this.activeAssistantSegmentId })
         return
       }
       this.streamCoalescer.push(op.text)
@@ -2785,9 +2952,14 @@ export class DshTuiApp {
         this.activeAssistantMd = null
         this.activeAssistantSegmentText = ''
         break
-      case 'user':
-        this.transcript.appendUserMessage(op.text, op.images ?? [])
+      case 'user': {
+        const block = this.transcript.appendUserMessage(op.text, op.images ?? [])
+        if (op.steer !== undefined) {
+          op.steer.block = block
+          block.setSteerStatus(op.steer.state)
+        }
         break
+      }
       case 'notice':
         this.transcript.appendNotice(op.text)
         break

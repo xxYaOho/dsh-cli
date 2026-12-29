@@ -75,11 +75,17 @@ export interface DshAgentModel {
   select(selection: DshModelSelection): void
 }
 
+export interface DshInbox {
+  readonly nextStep: readonly DshUserMessage[]
+  readonly nextTurn: readonly DshUserMessage[]
+}
+
 export interface DshAgent {
   readonly id: string
   readonly ctx: DshContext
   readonly session: DshSession
   readonly status: string
+  readonly inbox?: DshInbox
   readonly model: DshAgentModel
   followup(message: DshUserMessage): void
   steer(message: DshUserMessage): void

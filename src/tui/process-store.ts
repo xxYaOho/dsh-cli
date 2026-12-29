@@ -138,6 +138,8 @@ interface ActiveTurn {
   activeTools: Map<string, ActiveTool>
   toolDeltas: Map<string, { name?: string; text: string }>
   terminalTools: Set<string>
+  /** Number of leading steps already committed by a step boundary. */
+  committedStepCount: number
 }
 
 function nonNegativeElapsed(startedAt: number, endedAt: number): number {
@@ -296,7 +298,15 @@ export class TurnProcessStore {
       activeTools: new Map(),
       toolDeltas: new Map(),
       terminalTools: new Set(),
+      committedStepCount: 0,
     }
+  }
+
+  /** Commit completed steps at a step boundary so a later retry keeps prior steps. */
+  markStepBoundary(): void {
+    if (this.active === null) return
+    this.commitThinking()
+    this.active.committedStepCount = this.active.record.steps.length
   }
 
   appendThinkingDelta(text: string): ProcessBlock[] {
@@ -549,8 +559,9 @@ export class TurnProcessStore {
     if (text === '' || this.active === null) return []
     this.commitThinking()
     const block = this.active.phase.take(this.now())
-    const last = this.active.record.steps[this.active.record.steps.length - 1]
-    if (last?.kind === 'assistant') {
+    const lastIndex = this.active.record.steps.length - 1
+    const last = this.active.record.steps[lastIndex]
+    if (last?.kind === 'assistant' && lastIndex >= this.active.committedStepCount) {
       last.text += text
     } else {
       this.active.record.steps.push({ kind: 'assistant', text })
@@ -561,14 +572,14 @@ export class TurnProcessStore {
   discardCurrentAttemptSegment(): ProcessBlock[] {
     if (this.active === null) return []
     const active = this.active
-    let lastToolIndex = -1
-    for (let index = active.record.steps.length - 1; index >= 0; index -= 1) {
+    let boundaryIndex = active.committedStepCount - 1
+    for (let index = active.record.steps.length - 1; index > boundaryIndex; index -= 1) {
       if (active.record.steps[index]?.kind === 'tool') {
-        lastToolIndex = index
+        boundaryIndex = index
         break
       }
     }
-    active.record.steps.splice(lastToolIndex + 1)
+    active.record.steps.splice(boundaryIndex + 1)
     active.thinking = null
     for (const callId of [...active.toolDeltas.keys()]) {
       if (!active.activeTools.has(callId)) active.toolDeltas.delete(callId)

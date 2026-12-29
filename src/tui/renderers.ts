@@ -169,10 +169,30 @@ function styleUserMessageSegment(segment: string): string {
   return out
 }
 
-class UserMessageBlock implements Component {
+export type SteerMessageStatus =
+  | 'submitting'
+  | 'pending'
+  | 'received'
+  | 'requeued'
+  | 'claimed'
+  | 'discarded'
+  | 'failed'
+
+const STEER_STATUS_TEXT: Record<SteerMessageStatus, string> = {
+  submitting: '插话提交中…',
+  pending: '插话已提交 · 当前步骤结束后生效',
+  received: '插话已接收 · 准备进入下一步',
+  requeued: '插话已退回队列 · 等待下一步',
+  claimed: '插话已读取',
+  discarded: '插话未读取 · 已取消',
+  failed: '插话发送失败',
+}
+
+export class UserMessageBlock implements Component {
   private readonly textLines: readonly string[]
   private readonly images: readonly ImageReference[]
   private expanded: boolean
+  private steerStatus: SteerMessageStatus | null = null
   private cachedWidth = -1
   private cached: readonly string[] = []
 
@@ -184,6 +204,12 @@ class UserMessageBlock implements Component {
 
   invalidate(): void {
     this.cachedWidth = -1
+  }
+
+  setSteerStatus(status: SteerMessageStatus): void {
+    if (this.steerStatus === status) return
+    this.steerStatus = status
+    this.invalidate()
   }
 
   setImagesExpanded(expanded: boolean): void {
@@ -222,6 +248,20 @@ class UserMessageBlock implements Component {
     pushWrapped('Ctrl+O 收起图片路径', '    ', (segment) => semantic.processMuted(segment))
   }
 
+  private appendSteerStatus(out: string[], w: number): void {
+    if (this.steerStatus === null) return
+    const text = STEER_STATUS_TEXT[this.steerStatus]
+    const width = Math.max(1, w - 2)
+    const wrapped = wrapTextWithAnsi(text, width)
+    const failed = this.steerStatus === 'discarded' || this.steerStatus === 'failed'
+    const style = failed
+      ? (segment: string): string => paint(segment, { color: 1 })
+      : (segment: string): string => semantic.muted(segment)
+    for (const segment of wrapped.length > 0 ? wrapped : ['']) {
+      out.push(truncateToWidth(`  ${style(segment)}`, w, ''))
+    }
+  }
+
   render(width: number): readonly string[] {
     const w = Math.max(1, safeFloor(width, 1))
     if (this.cachedWidth === w) return this.cached
@@ -237,6 +277,7 @@ class UserMessageBlock implements Component {
         out.push(truncateToWidth(prefix + styleUserMessageSegment(seg), w, ''))
       }
     }
+    this.appendSteerStatus(out, w)
     this.appendImageFooter(out, w)
     if (out.length === 0) out.push('')
     this.cachedWidth = w
@@ -585,7 +626,7 @@ export class TranscriptContainer extends Container {
     return view
   }
 
-  appendUserMessage(text: string, images: readonly ImageReference[] = []): Component {
+  appendUserMessage(text: string, images: readonly ImageReference[] = []): UserMessageBlock {
     const block = new UserMessageBlock(text, images, this.imagePathsExpanded)
     if (images.length > 0) this.userImageBlocks.add(block)
     this.appendLogical(block)
