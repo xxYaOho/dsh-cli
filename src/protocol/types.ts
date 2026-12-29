@@ -36,6 +36,9 @@ export const PI_AI_PROTOCOL_OPTIONS = [
 
 export type ModelInputModality = 'text' | 'image'
 
+/** Provider-scoped per-model effort preview map (provider -> model -> level). */
+export type ModelEffortPreviewMap = Record<string, Record<string, string>>
+
 export type ImageMediaType = 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
 
 /** Session-scoped image identifier and its original host path. */
@@ -453,7 +456,24 @@ export interface ConfigSetModelParams {
 export interface ConfigSetModelResult {
   status: StatusSnapshot
   efforts: ReasoningEffortOption[]
+  /** Model catalog default effort reported by the provider; not the resolved selection. */
   defaultEffort?: string
+}
+
+export interface ModelEffortPreviewTarget {
+  provider: string
+  model: string
+  supported: string[]
+}
+
+export interface ConfigPreviewModelEffortsParams {
+  sessionId: string
+  targets: ModelEffortPreviewTarget[]
+}
+
+export interface ConfigPreviewModelEffortsResult {
+  /** Provider -> model -> resolved default effort for the current session state. */
+  efforts: ModelEffortPreviewMap
 }
 
 export interface ConfigSetEffortParams {
@@ -605,6 +625,7 @@ export interface BridgeMethodMap {
   'approval.respond': { params: ApprovalRespondParams; result: ApprovalRespondResult }
   'question.respond': { params: QuestionRespondParams; result: QuestionRespondResult }
   'config.setModel': { params: ConfigSetModelParams; result: ConfigSetModelResult }
+  'config.previewModelEfforts': { params: ConfigPreviewModelEffortsParams; result: ConfigPreviewModelEffortsResult }
   'config.setEffort': { params: ConfigSetEffortParams; result: ConfigSetEffortResult }
   'config.setPermission': { params: ConfigSetPermissionParams; result: ConfigSetPermissionResult }
   'config.setPlanMode': { params: ConfigSetPlanModeParams; result: ConfigSetPlanModeResult }
@@ -636,6 +657,7 @@ export const BRIDGE_METHODS = [
   'approval.respond',
   'question.respond',
   'config.setModel',
+  'config.previewModelEfforts',
   'config.setEffort',
   'config.setPermission',
   'config.setPlanMode',
@@ -785,6 +807,7 @@ export interface ClientEngine {
   respondApproval(params: ApprovalRespondParams): Promise<ApprovalRespondResult>
   respondQuestion(params: QuestionRespondParams): Promise<QuestionRespondResult>
   setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>
+  previewModelEfforts(params: ConfigPreviewModelEffortsParams): Promise<ConfigPreviewModelEffortsResult>
   setEffort(params: ConfigSetEffortParams): Promise<ConfigSetEffortResult>
   setPermission(params: ConfigSetPermissionParams): Promise<ConfigSetPermissionResult>
   setPlanMode(params: ConfigSetPlanModeParams): Promise<ConfigSetPlanModeResult>

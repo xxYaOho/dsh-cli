@@ -71,6 +71,58 @@ test('model-only CLI override wins over project, user, account, and fallback cus
   )
 })
 
+test('saved defaults effort fills provider selection when CLI/env effort is absent', () => {
+  const base = {
+    providers: [
+      catalog('proj-gw', ['pm1']),
+      catalog('user-gw', ['um1']),
+    ],
+    providerConfigs: {},
+    configuredRefs: new Set<string>(),
+  }
+  assert.deepEqual(
+    resolveDefaultProviderSelection({
+      ...base,
+      cliOverride: {},
+      projectDefaults: { provider: 'proj-gw', model: 'pm1', effort: 'high' },
+      userDefaults: { provider: 'user-gw', model: 'um1', effort: 'low' },
+      accountStatus: 'signed-out',
+    }),
+    { kind: 'selection', selection: { provider: 'proj-gw', model: 'pm1', effort: 'high' } },
+  )
+  assert.deepEqual(
+    resolveDefaultProviderSelection({
+      ...base,
+      cliOverride: {},
+      projectDefaults: { provider: 'proj-gw', model: 'pm1' },
+      userDefaults: { provider: 'user-gw', model: 'um1', effort: 'low' },
+      accountStatus: 'signed-out',
+    }),
+    { kind: 'selection', selection: { provider: 'proj-gw', model: 'pm1', effort: 'low' } },
+  )
+  assert.deepEqual(
+    resolveDefaultProviderSelection({
+      ...base,
+      cliOverride: { provider: 'proj-gw', model: 'pm1', effort: 'max' },
+      projectDefaults: { provider: 'proj-gw', model: 'pm1', effort: 'high' },
+      userDefaults: { provider: 'user-gw', model: 'um1', effort: 'low' },
+      accountStatus: 'signed-out',
+    }),
+    { kind: 'selection', selection: { provider: 'proj-gw', model: 'pm1', effort: 'max' } },
+  )
+  assert.deepEqual(
+    resolveDefaultProviderSelection({
+      ...base,
+      providers: [catalog('deepseek-account', ['ds'])],
+      cliOverride: {},
+      projectDefaults: {},
+      userDefaults: { effort: 'high' },
+      accountStatus: 'credential-stored',
+    }),
+    { kind: 'selection', selection: { provider: 'deepseek-account', model: 'ds', effort: 'high' } },
+  )
+})
+
 test('startup availability probe propagates accountState RPC failures instead of faking signed-out (T5)', async () => {
   const failure = new ProtocolError('INTERNAL', 'socket closed unexpectedly')
   await assert.rejects(

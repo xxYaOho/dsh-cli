@@ -776,6 +776,90 @@ test('Commands & prefs: /resume truncation, /models & /effort overlays, /status 
   }
 })
 
+test('Model switching keeps sticky desired effort, clamps by target and isolates off', async () => {
+  const level = (id: string) => ({ id, name: id })
+  const providers = [
+    {
+      id: 'gw',
+      displayName: 'GW',
+      models: [
+        { id: 'sonnet', name: 'Sonnet', reasoning: { efforts: [level('low'), level('medium'), level('high')] } },
+        { id: 'other', name: 'Other', reasoning: { efforts: [level('low'), level('medium'), level('high')] } },
+        { id: 'gapped', name: 'Gapped', reasoning: { efforts: [level('low'), level('medium'), level('xhigh')] } },
+        {
+          id: 'off-mixed',
+          name: 'Off Mixed',
+          reasoning: { efforts: [level('off'), level('low'), level('high')], defaultEffort: 'off' },
+        },
+        { id: 'low-only', name: 'Low Only', reasoning: { efforts: [level('low')] } },
+      ],
+    },
+  ]
+  const h = await createHarness({
+    cols: 100,
+    rows: 30,
+    engineOptions: {
+      providers,
+      initialStatus: { provider: 'gw', model: 'sonnet', effort: 'high' },
+    },
+  })
+  try {
+    // Switching from the explicit alias sonnet.high through the /models selector inherits high.
+    await h.app.submitPrompt('/models')
+    h.mt.emitInput('\x1b[B')
+    h.mt.emitInput('\r')
+    await waitFor(() => h.app.status.model === 'other' && h.app.status.effort === 'high', 1000, 'inherits alias high')
+
+    // Manual effort updates the global desired effort and stays sticky.
+    await h.app.submitPrompt('/effort low')
+    await waitFor(() => h.app.status.effort === 'low', 1000, 'manual low')
+    await h.app.submitPrompt('/models gw/sonnet')
+    await waitFor(() => h.app.status.model === 'sonnet' && h.app.status.effort === 'low', 1000, 'manual low sticky')
+
+    // A model exposing off with catalog defaultEffort off does not turn desired low into off.
+    await h.app.submitPrompt('/models gw/off-mixed')
+    await waitFor(
+      () => h.app.status.model === 'off-mixed' && h.app.status.effort === 'low',
+      1000,
+      'off does not infect desired effort',
+    )
+    await h.app.submitPrompt('/models gw/gapped')
+    await waitFor(() => h.app.status.model === 'gapped' && h.app.status.effort === 'low', 1000, 'clamped low')
+
+    // Manual medium stays sticky across models and is restored after a target clamps lower.
+    await h.app.submitPrompt('/effort medium')
+    await waitFor(() => h.app.status.effort === 'medium', 1000, 'manual medium')
+    await h.app.submitPrompt('/models gw/other')
+    await waitFor(() => h.app.status.model === 'other' && h.app.status.effort === 'medium', 1000, 'medium sticky')
+    await h.app.submitPrompt('/models gw/low-only')
+    await waitFor(() => h.app.status.model === 'low-only' && h.app.status.effort === 'low', 1000, 'clamped to low')
+    await h.app.submitPrompt('/models gw/gapped')
+    await waitFor(() => h.app.status.model === 'gapped' && h.app.status.effort === 'medium', 1000, 'desired restored')
+
+    // Desired high clamps to medium on gapped (highest <= high) and stays high on supporting models.
+    await h.app.submitPrompt('/models gw/other')
+    await waitFor(() => h.app.status.model === 'other' && h.app.status.effort === 'medium', 1000, 'other medium')
+    await h.app.submitPrompt('/effort high')
+    await waitFor(() => h.app.status.effort === 'high', 1000, 'manual high')
+    await h.app.submitPrompt('/models gw/gapped')
+    await waitFor(() => h.app.status.model === 'gapped' && h.app.status.effort === 'medium', 1000, 'high clamps to medium')
+    await h.app.submitPrompt('/models gw/off-mixed')
+    await waitFor(() => h.app.status.model === 'off-mixed' && h.app.status.effort === 'high', 1000, 'desired high restored')
+
+    // Manual off stays with the model that landed on it and does not spread.
+    await h.app.submitPrompt('/effort off')
+    await waitFor(() => h.app.status.effort === 'off', 1000, 'manual off')
+    await h.app.submitPrompt('/models gw/other')
+    await waitFor(() => h.app.status.model === 'other' && h.app.status.effort === 'low', 1000, 'off does not spread')
+    await h.app.submitPrompt('/models gw/off-mixed')
+    await waitFor(() => h.app.status.model === 'off-mixed' && h.app.status.effort === 'off', 1000, 'off restored on source')
+    await h.app.submitPrompt('/models gw/sonnet')
+    await waitFor(() => h.app.status.model === 'sonnet' && h.app.status.effort === 'low', 1000, 'off stays isolated')
+  } finally {
+    await h.close()
+  }
+})
+
 test('Follow-up queue: running prompt queues locally and flushes via turn.send mode followup after turn ends', async () => {
   const h = await createHarness({
     cols: 80,

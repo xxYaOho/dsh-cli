@@ -222,6 +222,7 @@ CLI 参数
       "models": [
         {
           "id": "gpt-4o",
+          "name": "GPT-4o",
           "contextWindow": 128000,
           "maxTokens": 8192,
           "reasoningEfforts": ["low", "medium", "high"],
@@ -287,6 +288,14 @@ CLI 参数
   - 未指定 `--reasoning-efforts` 且未传入 `--no-reasoning` 时，默认开启 `low,medium,high`。
   - 若同时传入 `-e <level>`（或 `DSH_CLI_EFFORT`）且 `<level>` 属于合法 `pi-ai` 级别（`off,minimal,low,medium,high,xhigh,max`），会自动将其纳入可用列表；若同时指定了 `--reasoning-efforts`，则 `-e` 必须位于该列表中，否则报错。
   - 来自 `.dsh-cli.json` 或 `prefs.json` 的旧 `effort` 若不兼容当前自定义路由约束，会被自动忽略而不会中断启动。
+- **推理强度继承与切换**：dsc 为每个会话维护一个全局期望档位，取自启动时生效的推理强度（`-e/--effort`、`DSH_CLI_EFFORT`、`settings.json` 的 `defaults.effort` 或启动选择的有效档位）或用户手动调整（`/effort` 或 `/models` 面板）。通过 `/models` 切换模型且未在面板中手动指定档位时，保持该期望档位不变并钳制到目标模型支持档位：取不高于期望档位的最高支持档位；若不存在则取最低支持档位（DSH 按从低到高提供档位，即列表第一个选项）。切回支持该期望档位的模型会恢复原档位，目标模型不支持推理时仅清空当前档位显示而不清除期望档位。继承与 `low` 回退不会选中 `off`/`none`，某个模型包含或手动选择 `off`/`none` 不会使其他模型默认变成 `off`/`none`；只有实际在该模型上选择过 `off`/`none` 时切回才恢复。显式启动档位与手动调整的档位按会话保持，不会被模型切换重置；恢复会话时不带显式覆盖会保留该会话的期望档位，带显式覆盖选择恢复会以覆盖后的有效档位重建；期望档位记忆保存在 Bridge 进程内，跨进程重启恢复会话时以恢复出的有效档位重新初始化。dsc 不提供逐模型默认档位配置，统一期望档位由启动参数、`DSH_CLI_EFFORT`、保存的默认值或手动选择确定。
+  - 通过环境变量注入示例（适合启动器统一传入全局期望档位）：
+  ```bash
+  export DSH_CLI_EFFORT=high
+  dsc --provider my-gateway -m claude-sonnet-5-6 --models claude-opus-5-5,gpt-5 \
+    --base-url https://api.example.com/v1 --api-key-env CUSTOM_GATEWAY_KEY
+  ```
+  - 持久化默认档位可用 `dsc setting default` 写入 `settings.json` 的 `defaults.effort`；启动器也可直接传 `-e high` 或 `DSH_CLI_EFFORT=high`。
 
 ### 示例：接入自定义 OpenAI-compatible 网关
 

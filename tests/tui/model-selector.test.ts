@@ -84,6 +84,7 @@ function mountSelector(
   current: { provider: string; model: string; effort?: string },
   locale: 'zh' | 'en',
   columns = 80,
+  options?: Parameters<typeof showModelSelector>[6],
 ): {
   list: SelectListLike
   close: () => void
@@ -111,6 +112,7 @@ function mountSelector(
       cancelCount += 1
     },
     locale,
+    options,
   )
   if (!captured) throw new Error('model selector overlay was not mounted')
   const list: SelectListLike = captured
@@ -489,6 +491,100 @@ test('model selector keeps arrow navigation, effort adjustment, Enter selection 
     assert.deepEqual(long.picked(), { provider: 'long', model: 'model-12' })
   } finally {
     long.close()
+  }
+})
+
+test('model selector previews inherited, clamped and off-isolated default efforts', () => {
+  const level = (id: string) => ({ id, name: id })
+  const init: RuntimeInitResult = {
+    ...buildInit(),
+    providers: [
+      {
+        id: 'gw',
+        displayName: 'Gateway',
+        models: [
+          { id: 'sonnet', name: 'Sonnet', reasoning: { efforts: [level('low'), level('medium'), level('high')] } },
+          { id: 'other', name: 'Other', reasoning: { efforts: [level('low'), level('medium'), level('high')] } },
+          { id: 'gapped', name: 'Gapped', reasoning: { efforts: [level('low'), level('medium'), level('xhigh')] } },
+          { id: 'off-mixed', name: 'Off Mixed', reasoning: { efforts: [level('off'), level('low'), level('high')], defaultEffort: 'off' } },
+        ],
+      },
+    ],
+  }
+  const currentHigh = { provider: 'gw', model: 'sonnet', effort: 'high' }
+
+  // Inherited high: row 2 ("other") previews high; left then Enter submits medium.
+  const inherited = mountSelector(init, currentHigh, 'zh')
+  try {
+    inherited.list.handleInput('\x1b[B')
+    inherited.list.handleInput('\x1b[D')
+    inherited.list.handleInput('\r')
+    assert.deepEqual(inherited.picked(), { provider: 'gw', model: 'other', effort: 'medium' })
+  } finally {
+    inherited.close()
+  }
+
+  // Clamped preview: high on low/medium/xhigh model previews medium; right submits xhigh.
+  const clamped = mountSelector(init, currentHigh, 'zh')
+  try {
+    clamped.list.handleInput('\x1b[B')
+    clamped.list.handleInput('\x1b[B')
+    clamped.list.handleInput('\x1b[C')
+    clamped.list.handleInput('\r')
+    assert.deepEqual(clamped.picked(), { provider: 'gw', model: 'gapped', effort: 'xhigh' })
+  } finally {
+    clamped.close()
+  }
+
+  // Off isolation: target exposing off with catalog defaultEffort off still previews inherited high.
+  const offIsolated = mountSelector(init, currentHigh, 'zh')
+  try {
+    offIsolated.list.handleInput('\x1b[B')
+    offIsolated.list.handleInput('\x1b[B')
+    offIsolated.list.handleInput('\x1b[B')
+    offIsolated.list.handleInput('\x1b[D')
+    offIsolated.list.handleInput('\r')
+    assert.deepEqual(offIsolated.picked(), { provider: 'gw', model: 'off-mixed', effort: 'low' })
+  } finally {
+    offIsolated.close()
+  }
+
+  // No obtainable effort falls back to low when supported; left from low stays low.
+  const fallback = mountSelector(init, { provider: 'gw', model: 'sonnet' }, 'zh')
+  try {
+    fallback.list.handleInput('\x1b[B')
+    fallback.list.handleInput('\x1b[D')
+    fallback.list.handleInput('\r')
+    assert.deepEqual(fallback.picked(), { provider: 'gw', model: 'other', effort: 'low' })
+  } finally {
+    fallback.close()
+  }
+
+  // Engine preview values drive the selector exactly (session resolved defaults).
+  const previewed = mountSelector(init, currentHigh, 'zh', 80, {
+    effortPreviews: { gw: { other: 'medium', 'off-mixed': 'low' } },
+  })
+  try {
+    previewed.list.handleInput('\x1b[B')
+    previewed.list.handleInput('\x1b[D')
+    previewed.list.handleInput('\r')
+    assert.deepEqual(previewed.picked(), { provider: 'gw', model: 'other', effort: 'low' })
+
+    const remembered = mountSelector(init, currentHigh, 'zh', 80, {
+      effortPreviews: { gw: { 'off-mixed': 'low' } },
+    })
+    try {
+      remembered.list.handleInput('\x1b[B')
+      remembered.list.handleInput('\x1b[B')
+      remembered.list.handleInput('\x1b[B')
+      remembered.list.handleInput('\x1b[D')
+      remembered.list.handleInput('\r')
+      assert.deepEqual(remembered.picked(), { provider: 'gw', model: 'off-mixed', effort: 'off' })
+    } finally {
+      remembered.close()
+    }
+  } finally {
+    previewed.close()
   }
 })
 

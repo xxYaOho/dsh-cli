@@ -15,11 +15,13 @@ import {
   type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { clampModelEffort, resolveModelDefaultEffort } from '../protocol/model-effort.js'
 import type {
   AgentModeEntry,
   ApprovalOutcome,
   AskUserQuestionAnswer,
   AskUserQuestionItem,
+  ModelEffortPreviewMap,
   PermissionCatalogEntry,
   ProviderCatalogEntry,
   ProviderModelEntry,
@@ -604,6 +606,7 @@ class ModelSelectorComponent implements SelectListLike {
   private selectedRowIndex = 0
   private query = ''
   private effortByModelKey = new Map<string, number>()
+  private readonly touchedEffortKeys = new Set<string>()
   private tabHitSpans: TabHitSpan[] = []
   private tabRowLineIndex = -1
 
@@ -615,6 +618,7 @@ class ModelSelectorComponent implements SelectListLike {
       onSelect: (choice: { provider: string; model: string; effort?: string }) => void
       onCancel: () => void
     },
+    private readonly selectorOptions: ModelSelectorOptions = {},
   ) {
     this.allProviders = init.providers.filter((p) => p.models.length > 0)
     if (this.allProviders.length > 1) {
@@ -635,8 +639,20 @@ class ModelSelectorComponent implements SelectListLike {
         const efforts = m.reasoning?.efforts ?? []
         if (efforts.length > 0) {
           const isCur = p.id === current.provider && m.id === current.model
-          const preferred = isCur ? (current.effort ?? m.reasoning?.defaultEffort) : m.reasoning?.defaultEffort
-          const idx = preferred ? efforts.findIndex((e) => e.id === preferred) : 0
+          const supported = efforts.map((e) => e.id)
+          const preview = this.selectorOptions.effortPreviews?.[p.id]?.[m.id]
+          let effective: string | undefined
+          if (preview !== undefined && efforts.some((e) => e.id === preview)) {
+            effective = preview
+          } else if (isCur && current.effort !== undefined) {
+            effective = clampModelEffort(current.effort, supported)
+          } else {
+            effective = resolveModelDefaultEffort({
+              supported,
+              ...(current.effort === undefined ? {} : { desired: current.effort }),
+            })
+          }
+          const idx = effective !== undefined ? efforts.findIndex((e) => e.id === effective) : -1
           this.effortByModelKey.set(`${p.id}/${m.id}`, idx >= 0 ? idx : 0)
         }
       }
@@ -758,6 +774,7 @@ class ModelSelectorComponent implements SelectListLike {
             ? Math.max(0, cur - 1)
             : Math.min(efforts.length - 1, cur + 1)
           this.effortByModelKey.set(key, next)
+          this.touchedEffortKeys.add(key)
         }
       }
       return
@@ -767,7 +784,9 @@ class ModelSelectorComponent implements SelectListLike {
         const efforts = active.model.reasoning?.efforts ?? []
         const key = `${active.providerId}/${active.model.id}`
         const effortIdx = this.effortByModelKey.get(key)
-        const chosenEffort = effortIdx !== undefined ? efforts[effortIdx]?.id : undefined
+        const chosenEffort = this.touchedEffortKeys.has(key) && effortIdx !== undefined
+          ? efforts[effortIdx]?.id
+          : undefined
         this.callbacks.onSelect({
           provider: active.providerId,
           model: active.model.id,
@@ -1099,6 +1118,11 @@ export function showModeSelector(
   return ctrl
 }
 
+export interface ModelSelectorOptions {
+  /** Provider -> model -> resolved default effort supplied by the engine for this session. */
+  effortPreviews?: ModelEffortPreviewMap
+}
+
 export function showModelSelector(
   tui: TUI,
   init: RuntimeInitResult,
@@ -1106,6 +1130,7 @@ export function showModelSelector(
   onSelect: (choice: { provider: string; model: string; effort?: string }) => void,
   onCancel?: () => void,
   locale: UiLocale = detectTerminalLocale(),
+  options?: ModelSelectorOptions,
 ): SelectOverlayController {
   let ctrl!: SelectOverlayController
   const view = new ModelSelectorComponent(init, current, locale, {
@@ -1117,7 +1142,7 @@ export function showModelSelector(
       ctrl.close()
       onCancel?.()
     },
-  })
+  }, options ?? {})
   ctrl = mountOverlay(tui, view, 24)
   return ctrl
 }

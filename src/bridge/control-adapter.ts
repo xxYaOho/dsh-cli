@@ -4,6 +4,7 @@ import { promisify } from 'node:util'
 import { randomUUID } from 'node:crypto'
 import { getOptionalService } from './dsh-types.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { ModelEffortPolicy } from '../protocol/model-effort-policy.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
@@ -19,6 +20,8 @@ import {
   type AskUserQuestionAnswer,
   type AskUserQuestionItem,
   type BridgeEvent,
+  type ConfigPreviewModelEffortsParams,
+  type ConfigPreviewModelEffortsResult,
   type ConfigSetEffortParams,
   type ConfigSetEffortResult,
   type ConfigSetModelParams,
@@ -107,6 +110,7 @@ export interface ControlAdapterDeps {
   readonly logoutGraceMs?: number
   readonly accountDetailsTimeoutMs?: number
   readonly providerCatalogTimeoutMs?: number
+  readonly effortPolicy?: ModelEffortPolicy
 }
 
 export interface ControlAdapter {
@@ -116,6 +120,7 @@ export interface ControlAdapter {
   respondApproval(requestId: string, outcome: ApprovalOutcome): Promise<{ ok: true }>
   respondQuestion(requestId: string, answer: AskUserQuestionAnswer): Promise<{ ok: true }>
   setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>
+  previewModelEfforts(params: ConfigPreviewModelEffortsParams): ConfigPreviewModelEffortsResult
   setEffort(params: ConfigSetEffortParams): Promise<ConfigSetEffortResult>
   setPermission(params: ConfigSetPermissionParams): Promise<ConfigSetPermissionResult>
   setPlanMode(params: ConfigSetPlanModeParams): Promise<ConfigSetPlanModeResult>
@@ -371,6 +376,7 @@ function isManagedPoolPath(repositoryRoot: string, candidate: string): boolean {
 
 export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps): ControlAdapter {
   const disposers: DshDisposer[] = []
+  const effortPolicy = deps.effortPolicy ?? new ModelEffortPolicy()
   const approvals = new Map<string, PendingApproval>()
   const questions = new Map<string, PendingQuestion>()
   const lifecycle = new AbortController()
@@ -906,17 +912,39 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     async setModel(params) {
       const active = requireActive(params.sessionId)
       const resolved = await ctx.llm.resolveModelInfo(params.provider, params.model, AbortSignal.timeout(5_000))
-      const currentEffort = active.agent.model.current()?.reasoningEffort
+      const current = active.agent.model.current()
+      if (current !== undefined) {
+        effortPolicy.rememberSelection(params.sessionId, {
+          provider: current.provider,
+          model: current.model,
+          ...(current.reasoningEffort === undefined ? {} : { reasoningEffort: current.reasoningEffort }),
+        })
+      }
       const reasoning = resolved.reasoning
+      const supported = reasoning?.efforts.map((effort) => effort.id) ?? []
       let reasoningEffort: string | undefined
       if (reasoning !== undefined) {
-        if (currentEffort !== undefined && reasoning.efforts.some((effort) => effort.id === currentEffort)) {
-          reasoningEffort = currentEffort
-        } else if (reasoning.defaultEffort !== undefined) {
-          reasoningEffort = reasoning.defaultEffort
-        }
+        reasoningEffort = effortPolicy.resolveSelection({
+          sessionId: params.sessionId,
+          ...(current === undefined
+            ? {}
+            : {
+                current: {
+                  provider: current.provider,
+                  model: current.model,
+                  ...(current.reasoningEffort === undefined ? {} : { effort: current.reasoningEffort }),
+                },
+              }),
+          target: { provider: params.provider, model: params.model },
+          supported,
+        })
       }
       active.agent.model.select({
+        provider: params.provider,
+        model: params.model,
+        ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
+      })
+      effortPolicy.rememberSelection(params.sessionId, {
         provider: params.provider,
         model: params.model,
         ...(reasoningEffort === undefined ? {} : { reasoningEffort }),
@@ -932,6 +960,42 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
       }
     },
 
+    previewModelEfforts(params) {
+      const active = requireActive(params.sessionId)
+      if (!Array.isArray(params.targets)) {
+        throw new ProtocolError('INVALID_ARG', 'targets must be an array')
+      }
+      const current = active.agent.model.current()
+      const currentSelection = current === undefined
+        ? undefined
+        : {
+            provider: current.provider,
+            model: current.model,
+            ...(current.reasoningEffort === undefined ? {} : { effort: current.reasoningEffort }),
+          }
+      const efforts: ConfigPreviewModelEffortsResult['efforts'] = {}
+      for (const target of params.targets) {
+        if (
+          typeof target?.provider !== 'string' || target.provider.length === 0 ||
+          typeof target?.model !== 'string' || target.model.length === 0 ||
+          !Array.isArray(target?.supported) ||
+          !target.supported.every((level) => typeof level === 'string')
+        ) {
+          throw new ProtocolError('INVALID_ARG', 'targets entries must have provider, model, and supported string levels')
+        }
+        const resolved = effortPolicy.resolveSelection({
+          sessionId: params.sessionId,
+          ...(currentSelection === undefined ? {} : { current: currentSelection }),
+          target: { provider: target.provider, model: target.model },
+          supported: target.supported,
+        })
+        if (resolved === undefined) continue
+        const providerEfforts = efforts[target.provider] ?? (efforts[target.provider] = {})
+        providerEfforts[target.model] = resolved
+      }
+      return { efforts }
+    },
+
     async setEffort(params) {
       const active = requireActive(params.sessionId)
       const current = active.agent.model.current()
@@ -941,6 +1005,7 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
         throw new ProtocolError('INVALID_EFFORT', `Effort ${params.effort} is not supported by ${current.provider}/${current.model}`)
       }
       active.agent.model.select({ provider: current.provider, model: current.model, reasoningEffort: params.effort })
+      effortPolicy.rememberExplicit(params.sessionId, current.provider, current.model, params.effort)
       return { status: await buildStatus(active.agent, active.session) }
     },
 

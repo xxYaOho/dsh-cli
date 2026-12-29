@@ -1,6 +1,6 @@
 /**
  * High-level ClientEngine adapter over NdjsonSocketClient.
- * Exposes all 25 typed Bridge RPCs, event subscriptions, and disconnect handling.
+ * Exposes all 27 typed Bridge RPCs, event subscriptions, and disconnect handling.
  */
 
 import type { NdjsonSocketClient } from './ndjson.js'
@@ -12,6 +12,7 @@ import type {
   ApprovalRespondParams,
   BridgeEvent,
   ClientEngine,
+  ConfigPreviewModelEffortsParams,
   ConfigSetEffortParams,
   ConfigSetModelParams,
   ConfigSetPermissionParams,
@@ -74,6 +75,9 @@ export function createSocketClientEngine(client: NdjsonSocketClient): ClientEngi
     },
     setModel(params: ConfigSetModelParams) {
       return client.request('config.setModel', params)
+    },
+    previewModelEfforts(params: ConfigPreviewModelEffortsParams) {
+      return client.request('config.previewModelEfforts', params)
     },
     setEffort(params: ConfigSetEffortParams) {
       return client.request('config.setEffort', params)

@@ -26,7 +26,7 @@ const sampleStatus: StatusSnapshot = {
   branch: 'main',
 }
 
-test('createSocketClientEngine covers all 26 Bridge RPC methods and event dispatch over Unix Socket', async () => {
+test('createSocketClientEngine covers all 27 Bridge RPC methods and event dispatch over Unix Socket', async () => {
   const runDir = createPrivateSocketPath('dsh-eng-')
   const server = new NdjsonSocketServer(runDir.socketPath)
   const calledMethods: BridgeMethod[] = []
@@ -68,6 +68,8 @@ test('createSocketClientEngine covers all 26 Bridge RPC methods and event dispat
         return { ok: true } as never
       case 'config.setModel':
         return { status: sampleStatus, efforts: [{ id: 'low', name: 'Low' }], defaultEffort: 'low' } as never
+      case 'config.previewModelEfforts':
+        return { efforts: { p: { m: 'low' } } } as never
       case 'config.setEffort':
         return { status: { ...sampleStatus, effort: 'high' } } as never
       case 'config.setPermission':
@@ -143,6 +145,13 @@ test('createSocketClientEngine covers all 26 Bridge RPC methods and event dispat
       true,
     )
     assert.equal((await engine.setModel({ sessionId: 's1', provider: 'p', model: 'm' })).efforts.length, 1)
+    assert.deepEqual(
+      (await engine.previewModelEfforts({
+        sessionId: 's1',
+        targets: [{ provider: 'p', model: 'm', supported: ['low', 'high'] }],
+      })).efforts,
+      { p: { m: 'low' } },
+    )
     assert.equal((await engine.setEffort({ sessionId: 's1', effort: 'high' })).status.effort, 'high')
     assert.equal((await engine.setPermission({ sessionId: 's1', preset: 'auto' })).status.permission, 'auto')
     assert.equal((await engine.setPlanMode({ sessionId: 's1', active: true })).result, 'committed')

@@ -20,6 +20,8 @@ import {
   type AskUserQuestionItem,
   type BridgeEvent,
   type ClientEngine,
+  type ConfigPreviewModelEffortsParams,
+  type ConfigPreviewModelEffortsResult,
   type ConfigSetEffortParams,
   type ConfigSetModelParams,
   type ConfigSetPermissionParams,
@@ -60,6 +62,7 @@ import {
   type WorktreeListParams,
 } from './types.js'
 import { parseImageMapBlock } from './image-refs.js'
+import { ModelEffortPolicy } from './model-effort-policy.js'
 
 export interface MockTurnContext {
   sessionId: string
@@ -246,6 +249,7 @@ export class MockEngine implements ClientEngine {
   private readonly onDiscoverModels?: MockEngineOptions['onDiscoverModels']
   private readonly onRefreshProviders?: () => ProviderCatalogEntry[]
   private readonly turnMetrics?: { outputTokens: number; decodeMs: number }
+  private readonly effortPolicy: ModelEffortPolicy
 
   readonly sentTurns: TurnSendParams[] = []
   readonly discoverModelCalls: ProviderDiscoverModelsParams[] = []
@@ -338,6 +342,7 @@ export class MockEngine implements ClientEngine {
     this.onDiscoverModels = options.onDiscoverModels
     this.onRefreshProviders = options.onRefreshProviders
     this.turnMetrics = options.turnMetrics === undefined ? undefined : { ...options.turnMetrics }
+    this.effortPolicy = new ModelEffortPolicy()
   }
 
   private buildTurnMetrics(): TurnMetrics | undefined {
@@ -414,6 +419,13 @@ export class MockEngine implements ClientEngine {
       planPending: undefined,
     }
     this.sessions.set(sessionId, { status, history: [], images: new Map() })
+    if (status.effort !== undefined) {
+      this.effortPolicy.rememberSelection(sessionId, {
+        provider: status.provider,
+        model: status.model,
+        reasoningEffort: status.effort,
+      })
+    }
     this.worktrees.set(sessionId, [
       { path: params.cwd, branch: status.branch ?? 'main', active: true, managed: false },
     ])
@@ -438,10 +450,23 @@ export class MockEngine implements ClientEngine {
     if (!record) {
       throw new ProtocolError('SESSION_NOT_FOUND', `Session ${params.sessionId} not found`)
     }
+    const overrideHasSelection = params.overrideSelection !== undefined && (
+      params.overrideSelection.provider !== undefined ||
+      params.overrideSelection.model !== undefined ||
+      params.overrideSelection.effort !== undefined
+    )
     if (params.overrideSelection) {
       if (params.overrideSelection.provider) record.status.provider = params.overrideSelection.provider
       if (params.overrideSelection.model) record.status.model = params.overrideSelection.model
       if (params.overrideSelection.effort !== undefined) record.status.effort = params.overrideSelection.effort
+    }
+    if (overrideHasSelection) this.effortPolicy.clearSession(params.sessionId)
+    if (record.status.effort !== undefined) {
+      this.effortPolicy.rememberSelection(params.sessionId, {
+        provider: record.status.provider,
+        model: record.status.model,
+        reasoningEffort: record.status.effort,
+      })
     }
     if (params.overridePermission) {
       record.status.permission = params.overridePermission
@@ -666,21 +691,64 @@ export class MockEngine implements ClientEngine {
     const modelMeta = this.findModelMeta(params.provider, params.model)
     const efforts = modelMeta?.reasoning?.efforts ?? []
     const defaultEffort = modelMeta?.reasoning?.defaultEffort
+    const current = {
+      provider: record.status.provider,
+      model: record.status.model,
+      ...(record.status.effort === undefined ? {} : { effort: record.status.effort }),
+    }
+    this.effortPolicy.rememberSelection(params.sessionId, {
+      provider: record.status.provider,
+      model: record.status.model,
+      ...(record.status.effort === undefined ? {} : { reasoningEffort: record.status.effort }),
+    })
+    const resolvedEffort = efforts.length === 0
+      ? undefined
+      : this.effortPolicy.resolveSelection({
+          sessionId: params.sessionId,
+          current,
+          target: { provider: params.provider, model: params.model },
+          supported: efforts.map((effort) => effort.id),
+        })
     record.status.provider = params.provider
     record.status.model = params.model
-    if (efforts.length === 0) {
-      record.status.effort = undefined
-    } else if (!record.status.effort || !efforts.some((e) => e.id === record.status.effort)) {
-      record.status.effort = defaultEffort ?? efforts[0]?.id
-    }
+    record.status.effort = resolvedEffort
+    this.effortPolicy.rememberSelection(params.sessionId, {
+      provider: params.provider,
+      model: params.model,
+      ...(resolvedEffort === undefined ? {} : { reasoningEffort: resolvedEffort }),
+    })
     this.emit({ kind: 'status.updated', status: { ...record.status } })
-    return { status: { ...record.status }, efforts, defaultEffort }
+    return { status: { ...record.status }, efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) }
+  }
+
+  async previewModelEfforts(params: ConfigPreviewModelEffortsParams): Promise<ConfigPreviewModelEffortsResult> {
+    this.assertOpen()
+    const record = this.requireSession(params.sessionId)
+    const current = {
+      provider: record.status.provider,
+      model: record.status.model,
+      ...(record.status.effort === undefined ? {} : { effort: record.status.effort }),
+    }
+    const efforts: ConfigPreviewModelEffortsResult['efforts'] = {}
+    for (const target of params.targets) {
+      const resolved = this.effortPolicy.resolveSelection({
+        sessionId: params.sessionId,
+        current,
+        target: { provider: target.provider, model: target.model },
+        supported: target.supported,
+      })
+      if (resolved === undefined) continue
+      const providerEfforts = efforts[target.provider] ?? (efforts[target.provider] = {})
+      providerEfforts[target.model] = resolved
+    }
+    return { efforts }
   }
 
   async setEffort(params: ConfigSetEffortParams) {
     this.assertOpen()
     const record = this.requireSession(params.sessionId)
     record.status.effort = params.effort
+    this.effortPolicy.rememberExplicit(params.sessionId, record.status.provider, record.status.model, params.effort)
     this.emit({ kind: 'status.updated', status: { ...record.status } })
     return { status: { ...record.status } }
   }

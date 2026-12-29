@@ -13,6 +13,7 @@ import {
   type Terminal,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { clampModelEffort, resolveModelDefaultEffort } from '../protocol/model-effort.js'
 import {
   ProtocolError,
   type AgentModeEntry,
@@ -23,6 +24,8 @@ import {
   type ImageMapEntry,
   type ImageReference,
   type McpServerStatus,
+  type ModelEffortPreviewMap,
+  type ModelEffortPreviewTarget,
   type ModelInputModality,
   type ReasoningEffortOption,
   type RuntimeInitResult,
@@ -1701,6 +1704,29 @@ export class DshTuiApp {
           if (provider && model) await this.applyModelChoice(provider, model)
           return
         }
+        const targets: ModelEffortPreviewTarget[] = []
+        for (const provider of this.initResult.providers) {
+          for (const model of provider.models) {
+            const efforts = model.reasoning?.efforts ?? []
+            if (efforts.length === 0) continue
+            targets.push({
+              provider: provider.id,
+              model: model.id,
+              supported: efforts.map((effort) => effort.id),
+            })
+          }
+        }
+        let effortPreviews: ModelEffortPreviewMap | undefined
+        if (targets.length > 0) {
+          try {
+            effortPreviews = (await this.engine.previewModelEfforts({
+              sessionId: this.currentSessionId,
+              targets,
+            })).efforts
+          } catch {
+            effortPreviews = this.buildFallbackEffortPreviews()
+          }
+        }
         this.activeOverlay = showModelSelector(
           this.tui,
           this.initResult,
@@ -1713,6 +1739,7 @@ export class DshTuiApp {
             this.activeOverlay = null
           },
           locale,
+          effortPreviews === undefined ? undefined : { effortPreviews },
         )
         this.scheduleRender()
         return
@@ -1926,16 +1953,34 @@ export class DshTuiApp {
     )
   }
 
+  private buildFallbackEffortPreviews(): ModelEffortPreviewMap {
+    const previews: ModelEffortPreviewMap = {}
+    for (const provider of this.initResult.providers) {
+      for (const model of provider.models) {
+        const efforts = model.reasoning?.efforts ?? []
+        if (efforts.length === 0) continue
+        const supported = efforts.map((effort) => effort.id)
+        const isCur = provider.id === this.currentStatus.provider && model.id === this.currentStatus.model
+        const resolved = isCur && this.currentStatus.effort !== undefined
+          ? clampModelEffort(this.currentStatus.effort, supported)
+          : resolveModelDefaultEffort({
+              supported,
+              ...(this.currentStatus.effort === undefined ? {} : { desired: this.currentStatus.effort }),
+            })
+        if (resolved === undefined) continue
+        const providerPreviews = previews[provider.id] ?? (previews[provider.id] = {})
+        providerPreviews[model.id] = resolved
+      }
+    }
+    return previews
+  }
+
   private async applyModelChoice(provider: string, model: string, effort?: string): Promise<void> {
     try {
       const res = await this.engine.setModel({ sessionId: this.currentSessionId, provider, model })
       this.currentStatus = { ...res.status }
       this.lastModelEfforts = { provider, model, efforts: res.efforts }
-      if (
-        effort !== undefined &&
-        effort !== this.currentStatus.effort &&
-        res.efforts.some((e) => e.id === effort)
-      ) {
+      if (effort !== undefined && res.efforts.some((e) => e.id === effort)) {
         const effRes = await this.engine.setEffort({ sessionId: this.currentSessionId, effort })
         this.currentStatus = { ...effRes.status }
       }

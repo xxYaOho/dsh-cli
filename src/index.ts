@@ -153,7 +153,8 @@ export type ProviderResolution =
  */
 export function resolveDefaultProviderSelection(input: ProviderResolutionInput): ProviderResolution {
   const byId = new Map(input.providers.map((entry) => [entry.id, entry]))
-  const effortPatch = input.cliOverride.effort !== undefined ? { effort: input.cliOverride.effort } : {}
+  const effort = input.cliOverride.effort ?? input.projectDefaults.effort ?? input.userDefaults.effort
+  const effortPatch = effort !== undefined ? { effort } : {}
 
   const customUsable = (providerId: string): boolean => {
     if (providerId === 'deepseek-account' || providerId === 'deepseek-official') return false
@@ -1052,11 +1053,31 @@ export async function runCli(
     )
 
     const loadedUser = loadUserSettings(activeConfig.configDir, { legacyPrefsPath })
+    const projectDefaults = loadedProject.settings.defaults ?? {}
+    const userDefaults = loadedUser.settings.defaults ?? {}
+    // parseCliArgs already applied saved defaults and custom-route effort constraints
+    // (--reasoning-efforts / --no-reasoning). Reuse its validated saved effort so
+    // provider resolution cannot reintroduce an effort that args.ts ignored.
+    const dropEffort = (defaults: SettingsDefaults): SettingsDefaults => {
+      const { effort: _effort, ...rest } = defaults
+      return rest
+    }
+    const validatedSavedEffort = cliOverride.effort === undefined
+      ? activeConfig.selection.effort
+      : undefined
+    const resolutionProjectDefaults = cliOverride.effort !== undefined
+      ? projectDefaults
+      : (validatedSavedEffort === undefined
+          ? dropEffort(projectDefaults)
+          : { ...dropEffort(projectDefaults), effort: validatedSavedEffort })
+    const resolutionUserDefaults = cliOverride.effort !== undefined
+      ? userDefaults
+      : dropEffort(userDefaults)
     const resolution = resolveDefaultProviderSelection({
       providers,
       cliOverride,
-      projectDefaults: loadedProject.settings.defaults ?? {},
-      userDefaults: loadedUser.settings.defaults ?? {},
+      projectDefaults: resolutionProjectDefaults,
+      userDefaults: resolutionUserDefaults,
       providerConfigs,
       accountStatus: accountState.status,
       configuredRefs,

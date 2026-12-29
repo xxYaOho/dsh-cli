@@ -1002,7 +1002,10 @@ test(`full production CLI -> Bridge -> TUI end-to-end suite on real dsh ${DSH_VE
             api: 'openai-completions',
             baseURL: `http://127.0.0.1:${mock.port}/v1`,
             apiKeyEnv: 'PERSISTED_GW_KEY',
-            models: [{ id: 'gw-model', reasoningEfforts: ['low', 'high'] }],
+            models: [
+              { id: 'gw-model', reasoningEfforts: ['low', 'high'] },
+              { id: 'gw-model-2', reasoningEfforts: ['low', 'high'] },
+            ],
           },
         },
       }),
@@ -1073,6 +1076,7 @@ test(`full production CLI -> Bridge -> TUI end-to-end suite on real dsh ${DSH_VE
     assert.ok(runPersisted.app)
     assert.equal(runPersisted.app.status.provider, 'persisted-gw')
     assert.equal(runPersisted.app.status.model, 'gw-model')
+    assert.equal(runPersisted.app.status.effort, 'high', 'saved defaults.effort initializes startup selection')
     assert.ok(
       runPersisted.app.skills.some((s) => s.name === 'user-agents-skill'),
       `expected ~/.agents/skills entry "user-agents-skill", got: ${runPersisted.app.skills.map((s) => s.name).join(', ')}`,
@@ -1082,6 +1086,13 @@ test(`full production CLI -> Bridge -> TUI end-to-end suite on real dsh ${DSH_VE
     const gwReq = mock.requests.find((r) => r.model === 'gw-model')
     assert.ok(gwReq, 'expected request routed through persisted-gw/gw-model')
     assert.equal(gwReq.authHeader, 'Bearer sk-persisted-secret-value-123456')
+    assert.equal(gwReq.reasoningEffort, 'high', 'startup request uses saved defaults.effort')
+    await runPersisted.app.submitPrompt('/models persisted-gw/gw-model-2')
+    await waitUntil(
+      () => runPersisted.app!.status.model === 'gw-model-2' && runPersisted.app!.status.effort === 'high',
+      5000,
+      'first model switch keeps saved defaults.effort',
+    )
     await runPersisted.close()
     activeRun = null
   } finally {

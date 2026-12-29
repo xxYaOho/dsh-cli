@@ -58,6 +58,8 @@ export interface SessionAdapterDeps {
   buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
   listSkillsFor?(agent: DshAgent, cwd?: string): Promise<SkillCatalogEntry[]>
   clearPending?(sessionId?: string): void
+  rememberSelection?(sessionId: string, selection: DshModelSelection): void
+  clearSessionSelection?(sessionId: string): void
 }
 
 export interface SessionAdapter {
@@ -884,6 +886,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       }
       const installed = installActive(sessionId, handle)
       installed.agent.model.select(selection)
+      if (selection.reasoningEffort !== undefined) deps.rememberSelection?.(sessionId, selection)
       if (params.initialPermission !== undefined) {
         const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')
         if (permissionPresets === undefined) {
@@ -952,10 +955,22 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         const current = installed.agent.model.current()
         const fallback = ctx.agentDefaultModel.currentSelection()
         const selection = mergeSelection(params.overrideSelection, current, fallback)
-        const needsSelection = hasSelection(params.overrideSelection)
+        const overrideHasSelection = hasSelection(params.overrideSelection)
+        const needsSelection = overrideHasSelection
           || current?.provider === undefined
           || current?.model === undefined
-        if (needsSelection && selection !== undefined) installed.agent.model.select(selection)
+        const selectApplied = needsSelection && selection !== undefined
+        if (selectApplied) installed.agent.model.select(selection)
+        // An explicit selection override starts a fresh desired-effort baseline;
+        // resuming without one keeps the session's sticky desired effort.
+        if (overrideHasSelection) deps.clearSessionSelection?.(params.sessionId)
+        // Remember only the selection actually in effect on the session: a resume
+        // that skipped select must not record a fallback effort that was never
+        // applied to the current model.
+        const effectiveSelection = selectApplied ? selection : current
+        if (effectiveSelection?.reasoningEffort !== undefined) {
+          deps.rememberSelection?.(params.sessionId, effectiveSelection)
+        }
 
         if (params.overridePermission !== undefined) {
           const permissionPresets = getOptionalService<DshPermissionPresets>(ctx, 'permissionPresets')

@@ -9,6 +9,7 @@ import type {
   RuntimeInitResult,
   RuntimeShutdownResult,
 } from '../protocol/types.js'
+import { ModelEffortPolicy } from '../protocol/model-effort-policy.js'
 import { NdjsonSocketServer } from '../protocol/ndjson.js'
 import { applyAuxiliaryRows } from './auxiliary-adapter.js'
 import { registerBundledSkills } from './bundled-skills.js'
@@ -153,6 +154,7 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
   }
   const routeSource = config.routeSource ?? 'dsh-default'
   const dshVersion = resolveDshVersion(config.dshVersion)
+  const effortPolicy = new ModelEffortPolicy()
   const disposeBundledSkills = registerBundledSkills(ctx)
   const server = new NdjsonSocketServer(config.socketPath)
   const emit = (event: Parameters<NdjsonSocketServer['emitEvent']>[0]): void => {
@@ -171,12 +173,19 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
       return control.listSkillsFor(agent, cwd)
     },
     clearPending: (sessionId) => control?.clearPending(sessionId),
+    rememberSelection: (sessionId, selection) => {
+      effortPolicy.rememberSelection(sessionId, selection)
+    },
+    clearSessionSelection: (sessionId) => {
+      effortPolicy.clearSession(sessionId)
+    },
   })
   control = createControlAdapter(ctx, {
     sessions,
     emit,
     routeSource,
     dshVersion,
+    effortPolicy,
   })
 
   const initRuntime = async (params: RuntimeInitParams): Promise<RuntimeInitResult> => {
@@ -254,6 +263,10 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
       }
       case 'config.setModel':
         return await control.setModel(params as BridgeMethodMap['config.setModel']['params']) as BridgeMethodMap[M]['result']
+      case 'config.previewModelEfforts':
+        return control.previewModelEfforts(
+          params as BridgeMethodMap['config.previewModelEfforts']['params'],
+        ) as BridgeMethodMap[M]['result']
       case 'config.setEffort':
         return await control.setEffort(params as BridgeMethodMap['config.setEffort']['params']) as BridgeMethodMap[M]['result']
       case 'config.setPermission':

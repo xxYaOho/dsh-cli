@@ -74,6 +74,181 @@ test('collectRuntimeCatalog exposes resolved inputModalities on provider models'
   }
 })
 
+test('setModel keeps one sticky desired effort, clamps deterministically and does not spread off', async () => {
+  const { createControlAdapter } = await import('../../dist/bridge/control-adapter.js')
+  const { ModelEffortPolicy } = await import('../../dist/protocol/model-effort-policy.js')
+  const level = (id: string) => ({ id, name: id })
+  const modelInfo = (id: string, effortIds?: string[], defaultEffort?: string) => ({
+    provider: 'p',
+    id,
+    name: id,
+    ...(effortIds === undefined
+      ? {}
+      : {
+          reasoning: {
+            efforts: effortIds.map(level),
+            ...(defaultEffort === undefined ? {} : { defaultEffort }),
+          },
+        }),
+  })
+  const models: Record<string, ReturnType<typeof modelInfo>> = {
+    'sonnet': modelInfo('sonnet', ['low', 'medium', 'high']),
+    'opus': modelInfo('opus', ['low', 'medium', 'high']),
+    'low-only': modelInfo('low-only', ['low']),
+    'mid-low': modelInfo('mid-low', ['low', 'medium']),
+    'off-mixed': modelInfo('off-mixed', ['off', 'low', 'medium', 'high'], 'off'),
+    'off-low': modelInfo('off-low', ['off', 'low'], 'off'),
+    'off-high': modelInfo('off-high', ['off', 'high'], 'off'),
+    'high-max': modelInfo('high-max', ['high', 'max']),
+    'max-model': modelInfo('max-model', ['low', 'medium', 'high', 'max']),
+    'none-model': modelInfo('none-model', ['none', 'low', 'high']),
+    'target': modelInfo('target', ['low', 'medium', 'high']),
+    'fresh': modelInfo('fresh', ['off', 'low', 'high']),
+    'no-reason': modelInfo('no-reason'),
+  }
+  let selection: { provider: string; model: string; reasoningEffort?: string } = {
+    provider: 'p',
+    model: 'sonnet',
+    reasoningEffort: 'high',
+  }
+  const session = { id: 's1' }
+  const agent = {
+    id: 's1',
+    ctx: {},
+    session,
+    status: 'idle',
+    model: {
+      current: () => selection,
+      select: (next: { provider: string; model: string; reasoningEffort?: string }) => {
+        selection = { ...next }
+      },
+    },
+  }
+  const ctx = {
+    on: () => () => {},
+    get: () => undefined,
+    llm: {
+      listProviders: () => [{ id: 'p', name: 'P' }],
+      listModels: async () => [],
+      resolveModelInfo: async (_provider: string, model: string) => {
+        const info = models[model]
+        if (info === undefined) throw new Error(`unknown model ${model}`)
+        return info
+      },
+    },
+    skills: { list: async () => [] },
+    workingDirectory: { get: () => '/tmp', ensure: async () => '/tmp', set: async () => {} },
+  } as never
+  const policy = new ModelEffortPolicy()
+  const active = { sessionId: 's1', session, agent }
+  const control = createControlAdapter(ctx, {
+    sessions: { active: () => active, requireActive: () => active } as never,
+    emit: () => {},
+    routeSource: 'test',
+    dshVersion: '0.4.0',
+    effortPolicy: policy,
+  })
+  // Session creation records the startup alias effort as the global desired effort.
+  policy.rememberSelection('s1', { provider: 'p', model: 'sonnet', reasoningEffort: 'high' })
+  try {
+    const inherited = await control.setModel({ sessionId: 's1', provider: 'p', model: 'opus' })
+    assert.equal(inherited.status.effort, 'high')
+
+    const clamped = await control.setModel({ sessionId: 's1', provider: 'p', model: 'mid-low' })
+    assert.equal(clamped.status.effort, 'medium')
+
+    // Desired high is restored on a supporting model after clamping.
+    const restored = await control.setModel({ sessionId: 's1', provider: 'p', model: 'off-mixed' })
+    assert.equal(restored.status.effort, 'high', 'desired high clamps to high on a supporting off-mixed model, not off')
+    assert.equal(restored.defaultEffort, 'off', 'defaultEffort keeps catalog semantics')
+
+    const aliasBack = await control.setModel({ sessionId: 's1', provider: 'p', model: 'sonnet' })
+    assert.equal(aliasBack.status.effort, 'high')
+
+    // Preview RPC uses the same resolver and session state as setModel.
+    const previewBefore = control.previewModelEfforts({
+      sessionId: 's1',
+      targets: [
+        { provider: 'p', model: 'sonnet', supported: ['low', 'medium', 'high'] },
+        { provider: 'p', model: 'target', supported: ['low', 'medium', 'high'] },
+        { provider: 'p', model: 'mid-low', supported: ['low', 'medium'] },
+        { provider: 'p', model: 'low-only', supported: ['low'] },
+        { provider: 'p', model: 'off-high', supported: ['off', 'high'] },
+        { provider: 'p', model: 'no-reason', supported: [] },
+      ],
+    })
+    assert.deepEqual(previewBefore.efforts, {
+      p: {
+        'sonnet': 'high',
+        'target': 'high',
+        'mid-low': 'medium',
+        'low-only': 'low',
+        'off-high': 'high',
+      },
+    })
+    const previewedTarget = await control.setModel({ sessionId: 's1', provider: 'p', model: 'target' })
+    assert.equal(previewedTarget.status.effort, previewBefore.efforts.p?.target)
+
+    // Non-reasoning model clears effort; switching away keeps desired high.
+    const plain = await control.setModel({ sessionId: 's1', provider: 'p', model: 'no-reason' })
+    assert.equal(plain.status.effort, undefined)
+    const offLow = await control.setModel({ sessionId: 's1', provider: 'p', model: 'off-low' })
+    assert.equal(offLow.status.effort, 'low', 'desired high clamps down to low, not off')
+    const offHigh = await control.setModel({ sessionId: 's1', provider: 'p', model: 'off-high' })
+    assert.equal(offHigh.status.effort, 'high')
+
+    // Manual effort updates the global desired effort and survives model switches.
+    await control.setModel({ sessionId: 's1', provider: 'p', model: 'opus' })
+    await control.setEffort({ sessionId: 's1', effort: 'low' })
+    const sonnetAfterManualLow = await control.setModel({ sessionId: 's1', provider: 'p', model: 'sonnet' })
+    assert.equal(sonnetAfterManualLow.status.effort, 'low', 'manual low stays sticky across models')
+    const opusAfterManualLow = await control.setModel({ sessionId: 's1', provider: 'p', model: 'opus' })
+    assert.equal(opusAfterManualLow.status.effort, 'low')
+
+    // Manual max keeps max, clamps down on lower models, and restores max on a supporting model.
+    await control.setModel({ sessionId: 's1', provider: 'p', model: 'max-model' })
+    await control.setEffort({ sessionId: 's1', effort: 'max' })
+    const opusClamped = await control.setModel({ sessionId: 's1', provider: 'p', model: 'opus' })
+    assert.equal(opusClamped.status.effort, 'high')
+    const maxRestored = await control.setModel({ sessionId: 's1', provider: 'p', model: 'max-model' })
+    assert.equal(maxRestored.status.effort, 'max')
+
+    // Target without any supported level <= desired picks its lowest supported level,
+    // and that fallback does not overwrite the desired effort.
+    await control.setModel({ sessionId: 's1', provider: 'p', model: 'sonnet' })
+    await control.setEffort({ sessionId: 's1', effort: 'low' })
+    const highMaxSelection = await control.setModel({ sessionId: 's1', provider: 'p', model: 'high-max' })
+    assert.equal(highMaxSelection.status.effort, 'high')
+    const sonnetRestoredLow = await control.setModel({ sessionId: 's1', provider: 'p', model: 'sonnet' })
+    assert.equal(sonnetRestoredLow.status.effort, 'low')
+
+    // Manual off/none stays with the model that actually landed on it and never spreads.
+    await control.setModel({ sessionId: 's1', provider: 'p', model: 'off-mixed' })
+    await control.setEffort({ sessionId: 's1', effort: 'off' })
+    const afterOff = await control.setModel({ sessionId: 's1', provider: 'p', model: 'fresh' })
+    assert.equal(afterOff.status.effort, 'low', 'off source does not propagate to another model that supports off')
+    const offBack = await control.setModel({ sessionId: 's1', provider: 'p', model: 'off-mixed' })
+    assert.equal(offBack.status.effort, 'off', 'returning to the off model restores its actual off')
+
+    await control.setModel({ sessionId: 's1', provider: 'p', model: 'none-model' })
+    const noneModelFallback = selection
+    assert.equal(noneModelFallback.reasoningEffort, 'low', 'off does not spread into none-model defaults')
+    await control.setEffort({ sessionId: 's1', effort: 'none' })
+    const afterNone = await control.setModel({ sessionId: 's1', provider: 'p', model: 'fresh' })
+    assert.equal(afterNone.status.effort, 'low', 'none source does not propagate to another model')
+    const noneBack = await control.setModel({ sessionId: 's1', provider: 'p', model: 'none-model' })
+    assert.equal(noneBack.status.effort, 'none', 'returning to the none model restores its actual none')
+
+    // Same model with no effort and a fresh policy uses the low fallback.
+    policy.clearSession('s1')
+    selection = { provider: 'p', model: 'target' }
+    const sameNoEffort = await control.setModel({ sessionId: 's1', provider: 'p', model: 'target' })
+    assert.equal(sameNoEffort.status.effort, 'low')
+  } finally {
+    control.dispose()
+  }
+})
+
 test('collectRuntimeCatalog filters broken presets and uses upstream custom preset labels (T8)', async () => {
   const { createControlAdapter } = await import('../../dist/bridge/control-adapter.js')
   const presetsService = {

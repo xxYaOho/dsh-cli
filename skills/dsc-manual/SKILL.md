@@ -78,6 +78,7 @@ whenToUse: 当用户提及 dsh-cli、dsc、设置/配置模型或提供商、Dee
   }
   ```
   完成后提醒用户通过 `dsc setting provider` 写入对应 `MY_PROVIDER_API_KEY` 凭据（或在启动时导出同名环境变量并附加 `--env-credentials`）。
+- **模型切换推理强度**：会话维护一个全局期望档位，来自 `-e/--effort`、`DSH_CLI_EFFORT`、保存的 `defaults.effort` 或手动 `/effort`。切换模型时保持期望档位并钳制到目标支持档位（取不高于期望的最高支持档位，无则取最低支持档位，即从低到高列表的第一个选项）；无法取得期望档位时回退 `low`。`off`/`none` 不会扩散到其他模型，显式启动档位与手动调整不会被切换重置。dsc 不提供逐模型默认档位配置；需要统一默认档位时用 `export DSH_CLI_EFFORT=high` 或 `dsc setting default`。
 - **会话内临时切换**：使用 `/models`、`/effort`、`/permission`、`/mode`、`/plan`。
 - **本地 Shell 命令**：输入框以 `!` 开头（如 `! git status`）时切换为洋红色 `Shell` 全包框，删除前缀、提交或按 `Esc` 取消草稿后恢复普通输入框；命令在当前会话工作目录本地执行，不发送给模型；执行中流式显示并可用 `Esc`/`Ctrl+C` 中断。完成后显示退出码与耗时，长输出折叠并可用 `/shell` 全屏查看；默认随下一条消息进入上下文。默认超时 120 秒，可用 `DSH_CLI_SHELL_TIMEOUT_MS` 覆盖，且不保留后台子进程。
 
