@@ -1074,6 +1074,78 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       await sendAndComplete(fixture, currentSessionId, 'AFTER_CANCEL')
     })
 
+    await t.test('7b steer reports lifecycle at the next step and discards on cancel on real DSH', async () => {
+      const from = fixture.events.length
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'WAIT_COMPLETE', files: [], mode: 'followup' })
+      await waitForEvent(
+        fixture.events,
+        (event) => event.kind === 'text.delta' && event.channel === 'assistant' && event.text.includes('wait-before'),
+        from,
+      )
+      const steer = await fixture.engine.sendTurn({
+        sessionId: currentSessionId,
+        text: 'STEER_STEP_HINT',
+        files: [],
+        mode: 'steer',
+      })
+      assert.ok(steer.messageId.length > 0)
+      const claimed = await waitForEvent(
+        fixture.events,
+        (event) => event.kind === 'steer.claimed' && event.messageId === steer.messageId,
+        from,
+      )
+      assert.equal(claimed.kind, 'steer.claimed')
+      const finished = await waitForEvent(fixture.events, (event) => event.kind === 'turn.finished', from)
+      assert.equal(finished.kind, 'turn.finished')
+      assert.equal(finished.reason, 'completed')
+      const turnEvents = fixture.events.slice(from)
+      const receivedIndex = turnEvents.findIndex(
+        (event) => event.kind === 'steer.received' && event.messageId === steer.messageId,
+      )
+      const stepTwoIndex = turnEvents.findIndex(
+        (event) => event.kind === 'turn.step-started' && event.step >= 2,
+      )
+      const claimedIndex = turnEvents.findIndex(
+        (event) => event.kind === 'steer.claimed' && event.messageId === steer.messageId,
+      )
+      assert.ok(stepTwoIndex !== -1, 'steer continuation emits a second step boundary')
+      assert.ok(receivedIndex !== -1 && receivedIndex < stepTwoIndex, 'pre-step claim is only a received hint')
+      assert.ok(claimedIndex > stepTwoIndex, 'steer.claimed settles only after user/message in the new step')
+      assert.equal(
+        turnEvents.some((event) => event.kind === 'turn.stream-reset'),
+        false,
+        'a new step must not be reported as a retry reset',
+      )
+      const steeredRequest = fixture.requests.findLast(
+        (entry) => entry.marker === 'WAIT_COMPLETE' && entry.allText.includes('STEER_STEP_HINT'),
+      )
+      assert.ok(steeredRequest, 'steer text reached the next model request')
+
+      const cancelFrom = fixture.events.length
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'CANCEL_STREAM', files: [], mode: 'followup' })
+      await waitForEvent(
+        fixture.events,
+        (event) => event.kind === 'text.delta' && event.channel === 'assistant' && event.text.includes('cancel-before'),
+        cancelFrom,
+      )
+      const pendingSteer = await fixture.engine.sendTurn({
+        sessionId: currentSessionId,
+        text: 'STEER_DROP_HINT',
+        files: [],
+        mode: 'steer',
+      })
+      await fixture.engine.cancelTurn({ sessionId: currentSessionId })
+      const discarded = await waitForEvent(
+        fixture.events,
+        (event) => event.kind === 'steer.discarded' && event.messageId === pendingSteer.messageId,
+        cancelFrom,
+      )
+      assert.equal(discarded.kind, 'steer.discarded')
+      const cancelled = await waitForEvent(fixture.events, (event) => event.kind === 'turn.finished', cancelFrom)
+      assert.equal(cancelled.kind, 'turn.finished')
+      assert.equal(cancelled.reason, 'cancelled')
+    })
+
     await t.test('8 approval waterfall resolves allowed-once and cancels without executing the tool', async () => {
       await fixture.engine.setPermission({ sessionId: currentSessionId, preset: 'workspace-write' })
       let from = fixture.events.length

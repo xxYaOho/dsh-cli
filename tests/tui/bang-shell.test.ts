@@ -850,13 +850,14 @@ test('bang shell: foldHistory removes steer shell context before appendResumeHis
     ] as Parameters<typeof foldHistory>[0],
     20,
   )
-  assert.equal(folded.turns[0]?.userText, 'initial promptsteer now')
+  assert.equal(folded.turns[0]?.userText, 'initial prompt\n\nsteer now')
   assert.equal(folded.turns[0]?.userText.includes('<local-shell-output'), false)
 
   const h = await createHarness({ locale: 'en', resumeTurns: folded.turns })
   try {
     const text = transcriptPlain(h.app)
-    assert.ok(text.includes('initial promptsteer now'))
+    assert.ok(text.includes('initial prompt'))
+    assert.ok(text.includes('steer now'))
     assert.ok(text.includes('answer'))
     assert.ok(!text.includes('<local-shell-output'))
   } finally {

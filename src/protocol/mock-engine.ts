@@ -254,6 +254,7 @@ export class MockEngine implements ClientEngine {
   private readonly effortPolicy: ModelEffortPolicy
 
   readonly sentTurns: TurnSendParams[] = []
+  readonly sentMessageIds: string[] = []
   readonly discoverModelCalls: ProviderDiscoverModelsParams[] = []
 
   constructor(options: MockEngineOptions = {}) {
@@ -506,8 +507,10 @@ export class MockEngine implements ClientEngine {
     this.assertOpen()
     const record = this.requireSession(params.sessionId)
     this.sentTurns.push(params)
+    const messageId = params.messageId ?? `mock-message-${this.sentTurns.length}`
+    this.sentMessageIds.push(messageId)
     if (params.mode === 'steer' && this.activeTurnId !== null) {
-      return { accepted: true as const }
+      return { accepted: true as const, messageId }
     }
 
     this.nextTurnNum += 1
@@ -645,7 +648,7 @@ export class MockEngine implements ClientEngine {
         }
       })
 
-    return { accepted: true as const }
+    return { accepted: true as const, messageId }
   }
 
   async cancelTurn(params: TurnCancelParams) {

@@ -76,6 +76,7 @@ async function createHarness(options: HarnessOptions = {}) {
           ctx,
           session,
           status: 'idle',
+          inbox: { nextStep: [], nextTurn: [] },
           model: {
             current: () => ({ provider: 'test-provider', model: 'test-model' }),
             select: () => {},
@@ -138,6 +139,9 @@ async function createHarness(options: HarnessOptions = {}) {
     buildStatusCalls: () => buildStatusCalls,
     emitSession(event: DshSessionEvent, session: DshSession = createdSession as DshSession): void {
       emitListener('session/event', session, event)
+    },
+    emitAgentEvent(event: string, payload: unknown): void {
+      emitListener(event, payload)
     },
     emitStream(
       frame: DshAssistantStreamEvent['frame'],
@@ -408,19 +412,214 @@ test('compact still resolves successfully when status refresh throws', async () 
 
 test('turn.send routes mode steer to agent.steer and followup to agent.followup', async () => {
   const h = await createHarness()
-  const calls: Array<{ mode: 'steer' | 'followup'; text: string }> = []
+  const calls: Array<{ mode: 'steer' | 'followup'; text: string; id: string }> = []
   const agent = h.agent()
   agent.steer = (message) => {
-    calls.push({ mode: 'steer', text: message.content[0]?.text ?? '' })
+    calls.push({ mode: 'steer', text: message.content[0]?.text ?? '', id: message.id })
   }
   agent.followup = (message) => {
-    calls.push({ mode: 'followup', text: message.content[0]?.text ?? '' })
+    calls.push({ mode: 'followup', text: message.content[0]?.text ?? '', id: message.id })
   }
 
-  await h.adapter.send({ sessionId: h.sessionId, text: '插话当前轮', files: [], mode: 'steer' })
-  await h.adapter.send({ sessionId: h.sessionId, text: '排队下一轮', files: [], mode: 'followup' })
-  assert.deepEqual(calls, [
+  const steerResult = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '插话当前轮',
+    files: [],
+    messageId: 'client-steer-1',
+    mode: 'steer',
+  })
+  const followResult = await h.adapter.send({ sessionId: h.sessionId, text: '排队下一轮', files: [], mode: 'followup' })
+  assert.deepEqual(calls.map(({ mode, text }) => ({ mode, text })), [
     { mode: 'steer', text: '插话当前轮' },
     { mode: 'followup', text: '排队下一轮' },
   ])
+  assert.equal(steerResult.messageId, 'client-steer-1')
+  assert.equal(calls[0]?.id, 'client-steer-1')
+  assert.equal(followResult.messageId, calls[1]?.id)
+  assert.ok(calls.every((call) => call.id.length > 0))
+})
+
+test('step/start emits turn.step-started, resets attempt tracking, and keeps same-step retry resets', async () => {
+  const h = await createHarness()
+  turnStart(h, 1)
+  h.emitSession({ type: 'step/start', data: { turn: 1, step: 1 } })
+  h.emitStream({ type: 'chunk', attemptId: 'a1', revision: 1, chunk: { type: 'text-delta', text: 'step one' } })
+  // Same step retry still resets the current attempt.
+  h.emitStream({ type: 'chunk', attemptId: 'a2', revision: 2, chunk: { type: 'text-delta', text: ' retry' } })
+  h.emitSession({ type: 'step/start', data: { turn: 1, step: 2 } })
+  h.emitStream({ type: 'chunk', attemptId: 'b1', revision: 3, chunk: { type: 'text-delta', text: ' step two' } })
+
+  assert.deepEqual(resetsOf(h.events), [{ kind: 'turn.stream-reset', turnId: '1' }])
+  assert.deepEqual(
+    h.events.map((event) => event.kind),
+    ['turn.started', 'turn.step-started', 'text.delta', 'turn.stream-reset', 'text.delta', 'turn.step-started', 'text.delta'],
+  )
+  assert.deepEqual(
+    h.events.filter((event) => event.kind === 'turn.step-started'),
+    [
+      { kind: 'turn.step-started', turnId: '1', step: 1 },
+      { kind: 'turn.step-started', turnId: '1', step: 2 },
+    ],
+  )
+  assert.equal(textOf(h.events), 'step one retry step two')
+})
+
+function setInbox(h: Harness, queues: { nextStep?: unknown[]; nextTurn?: unknown[] }): void {
+  ;(h.agent() as unknown as { inbox: { nextStep: readonly unknown[]; nextTurn: readonly unknown[] } }).inbox = {
+    nextStep: queues.nextStep ?? [],
+    nextTurn: queues.nextTurn ?? [],
+  }
+}
+
+test('steer inbox events stay non-terminal until user/message and discard still wins after received', async () => {
+  const h = await createHarness()
+  const steered: Array<{ id: string }> = []
+  const followed: Array<{ id: string }> = []
+  const agent = h.agent()
+  agent.steer = (message) => {
+    steered.push({ id: message.id })
+  }
+  agent.followup = (message) => {
+    followed.push({ id: message.id })
+  }
+
+  const first = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '第一条插话',
+    files: [],
+    messageId: 'steer-client-1',
+    mode: 'steer',
+  })
+  const followup = await h.adapter.send({ sessionId: h.sessionId, text: '排队消息', files: [], mode: 'followup' })
+  assert.equal(first.messageId, 'steer-client-1')
+  assert.equal(steered[0]?.id, 'steer-client-1')
+  assert.equal(followup.messageId, followed[0]?.id)
+
+  // Ignore other sessions, follow-up messages, and unknown message ids.
+  h.emitAgentEvent('agent/inbox/claimed', { agent: { id: 'other-session' }, message: { id: first.messageId }, turn: 1 })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: { id: h.sessionId }, message: { id: followup.messageId }, turn: 1 })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: { id: h.sessionId }, message: { id: 'unknown-message' }, turn: 1 })
+  assert.equal(h.events.length, 0)
+
+  // Pre-step claim is only an intermediate receipt; it is not a terminal read.
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: first.messageId }, turn: 1 })
+  assert.deepEqual(h.events, [{ kind: 'steer.received', messageId: first.messageId }])
+
+  // A message received then discarded (for example cancelled during pre-step) is terminal.
+  h.emitAgentEvent('agent/inbox/discarded', { agent: h.agent(), message: { id: first.messageId } })
+  assert.deepEqual(h.events, [
+    { kind: 'steer.received', messageId: first.messageId },
+    { kind: 'steer.discarded', messageId: first.messageId },
+  ])
+  const afterDiscard = h.events.length
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: first.messageId }, turn: 2 })
+  h.emitAgentEvent('agent/inbox/inserted', { agent: h.agent(), message: { id: first.messageId } })
+  assert.equal(h.events.length, afterDiscard)
+
+  // A failed pre-step returns the message to the queue; a later claim + user/message settles the read.
+  h.events.length = 0
+  const second = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '第二条插话',
+    files: [],
+    messageId: 'steer-client-2',
+    mode: 'steer',
+  })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: second.messageId }, turn: 1 })
+  h.emitAgentEvent('agent/inbox/inserted', { agent: h.agent(), message: { id: second.messageId } })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: second.messageId }, turn: 2 })
+  assert.deepEqual(h.events, [
+    { kind: 'steer.received', messageId: second.messageId },
+    { kind: 'steer.requeued', messageId: second.messageId },
+    { kind: 'steer.received', messageId: second.messageId },
+  ])
+  h.emitSession({
+    type: 'user/message',
+    data: {
+      id: second.messageId,
+      role: 'user',
+      content: [{ type: 'text', text: '第二条插话' }],
+      source: { kind: 'user' },
+    },
+  })
+  assert.deepEqual(h.events.at(-1), { kind: 'steer.claimed', messageId: second.messageId })
+  const afterClaim = h.events.length
+  h.emitAgentEvent('agent/inbox/discarded', { agent: h.agent(), message: { id: second.messageId } })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: second.messageId }, turn: 3 })
+  assert.equal(h.events.length, afterClaim, 'user/message settles the steer read state')
+})
+
+test('turn/end discards tracked steers missing from inbox queues and keeps queued ones', async () => {
+  const h = await createHarness()
+  h.agent().steer = () => {}
+
+  const missing = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '静默丢弃的插话',
+    files: [],
+    messageId: 'steer-missing',
+    mode: 'steer',
+  })
+  const queued = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '归还队列的插话',
+    files: [],
+    messageId: 'steer-queued',
+    mode: 'steer',
+  })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: missing.messageId }, turn: 1 })
+  h.events.length = 0
+  setInbox(h, { nextTurn: [{ id: queued.messageId }] })
+  h.emitSession({ type: 'turn/end', data: { turn: 1, reason: { kind: 'aborted' } } })
+  assert.deepEqual(
+    h.events.map((event) => event.kind === 'steer.discarded' ? `discard:${event.messageId}` : event.kind),
+    [`discard:${missing.messageId}`, 'turn.finished'],
+  )
+  assert.equal(h.events[0]?.kind === 'steer.discarded' ? h.events[0].messageId : '', missing.messageId)
+
+  // The queued identity survives turn/end and settles on its later user/message.
+  h.emitSession({
+    type: 'user/message',
+    data: {
+      id: queued.messageId,
+      role: 'user',
+      content: [{ type: 'text', text: '归还队列的插话' }],
+      source: { kind: 'user' },
+    },
+  })
+  assert.deepEqual(h.events.at(-1), { kind: 'steer.claimed', messageId: queued.messageId })
+
+  // A received message missing from both queues at turn/end is discarded (claim cancelled during pre-step).
+  const cancelledInPreStep = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '预占后取消的插话',
+    files: [],
+    messageId: 'steer-pre-step-cancel',
+    mode: 'steer',
+  })
+  h.emitAgentEvent('agent/inbox/claimed', { agent: h.agent(), message: { id: cancelledInPreStep.messageId }, turn: 2 })
+  h.events.length = 0
+  setInbox(h, {})
+  h.emitSession({ type: 'turn/end', data: { turn: 2, reason: { kind: 'aborted' } } })
+  assert.deepEqual(
+    h.events.map((event) => event.kind === 'steer.discarded' ? `discard:${event.messageId}` : event.kind),
+    [`discard:${cancelledInPreStep.messageId}`, 'turn.finished'],
+  )
+})
+
+test('switching sessions drops pending steer tracking from the previous session', async () => {
+  const h = await createHarness()
+  h.agent().steer = () => {}
+  const steer = await h.adapter.send({
+    sessionId: h.sessionId,
+    text: '切换前的插话',
+    files: [],
+    messageId: 'steer-before-switch',
+    mode: 'steer',
+  })
+  await h.adapter.create({ cwd: '/tmp/other-cwd' })
+  h.events.length = 0
+  h.emitAgentEvent('agent/inbox/claimed', { agent: { id: h.sessionId }, message: { id: steer.messageId }, turn: 1 })
+  h.emitAgentEvent('agent/inbox/discarded', { agent: { id: h.sessionId }, message: { id: steer.messageId } })
+  assert.equal(h.events.length, 0)
 })

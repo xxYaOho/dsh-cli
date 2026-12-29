@@ -271,6 +271,108 @@ test('turn.send attaches admitted images after the text block and preserves orde
   }
 })
 
+test('steer cancelled during image admission rejects TURN_CANCELLED without reaching agent.steer', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-bridge-images-'))
+  const pngPath = path.join(root, 'shot.png')
+  fs.writeFileSync(pngPath, PNG)
+  let releaseSave!: () => void
+  let markStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    releaseSave = resolve
+  })
+  const store: DshAttachmentStore = {
+    async saveImages() {
+      markStarted()
+      await gate
+      return [{
+        attachmentId: `sha256:${'1'.repeat(64)}`,
+        mediaType: 'image/png',
+        bytes: PNG.byteLength,
+        width: 1,
+        height: 1,
+        name: 'shot.png',
+      }]
+    },
+  }
+  const h = await createHarness({ attachments: store, inputModalities: ['text', 'image'] })
+  try {
+    const pending = h.adapter.send({
+      sessionId: h.sessionId,
+      text: 'steer [image-1]',
+      files: [],
+      images: [{ index: 1, path: pngPath }],
+      messageId: 'steer-image-cancel',
+      mode: 'steer',
+    })
+    await started
+    await h.adapter.cancel({ sessionId: h.sessionId })
+    releaseSave()
+    await assert.rejects(
+      pending,
+      (error: unknown) => error instanceof ProtocolError && error.code === 'TURN_CANCELLED',
+    )
+    assert.equal(h.steers.length, 0, 'cancelled steer must not be admitted to the agent after cancel')
+  } finally {
+    releaseSave()
+    await h.adapter.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('steer awaiting image admission rejects SESSION_NOT_ACTIVE after the session switches', async () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-bridge-images-'))
+  const pngPath = path.join(root, 'shot.png')
+  fs.writeFileSync(pngPath, PNG)
+  let releaseSave!: () => void
+  let markStarted!: () => void
+  const started = new Promise<void>((resolve) => {
+    markStarted = resolve
+  })
+  const gate = new Promise<void>((resolve) => {
+    releaseSave = resolve
+  })
+  const store: DshAttachmentStore = {
+    async saveImages() {
+      markStarted()
+      await gate
+      return [{
+        attachmentId: `sha256:${'2'.repeat(64)}`,
+        mediaType: 'image/png',
+        bytes: PNG.byteLength,
+        width: 1,
+        height: 1,
+        name: 'shot.png',
+      }]
+    },
+  }
+  const h = await createHarness({ attachments: store, inputModalities: ['text', 'image'] })
+  try {
+    const pending = h.adapter.send({
+      sessionId: h.sessionId,
+      text: 'steer [image-1]',
+      files: [],
+      images: [{ index: 1, path: pngPath }],
+      messageId: 'steer-image-switch',
+      mode: 'steer',
+    })
+    await started
+    await h.adapter.create({ cwd: '/tmp/other-cwd' })
+    releaseSave()
+    await assert.rejects(
+      pending,
+      (error: unknown) => error instanceof ProtocolError && error.code === 'SESSION_NOT_ACTIVE',
+    )
+    assert.equal(h.steers.length, 0, 'steer from the replaced session must not reach any agent')
+  } finally {
+    releaseSave()
+    await h.adapter.dispose()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('turn.send without images stays text-only and does not require an attachment store', async () => {
   const h = await createHarness()
   try {

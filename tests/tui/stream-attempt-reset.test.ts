@@ -81,6 +81,10 @@ function assistantDelta(app: DshTuiApp, turnId: string, text: string): void {
   app.handleEvent({ kind: 'text.delta', turnId, channel: 'assistant', text })
 }
 
+function stepStarted(app: DshTuiApp, turnId: string, step: number): void {
+  app.handleEvent({ kind: 'turn.step-started', turnId, step })
+}
+
 test('turn.stream-reset clears uncommitted attempt while preserving completed tool step and earlier text', async () => {
   const h = await createHarness()
   try {
@@ -174,6 +178,111 @@ test('turn.stream-reset clears uncommitted attempt while preserving completed to
       { role: 'assistant', text: 'FIRST_ANSWER' },
       { role: 'assistant', text: 'NEW_ATTEMPT' },
     ])
+  } finally {
+    await h.close()
+  }
+})
+
+test('turn.step-started commits step one and a same-step retry later only clears the new step attempt', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    turnStarted(app, 'turn-1')
+    stepStarted(app, 'turn-1', 1)
+    app.handleEvent({ kind: 'text.delta', turnId: 'turn-1', channel: 'thinking', text: '# STEP1_THINK' })
+    assistantDelta(app, 'turn-1', 'STEP1_ANSWER')
+    app.tui.renderNow()
+    assert.ok(transcriptPlain(app).includes('STEP1_ANSWER'))
+    assert.ok(transcriptPlain(app).includes('STEP1_THINK'))
+
+    stepStarted(app, 'turn-1', 2)
+    assistantDelta(app, 'turn-1', 'STEP2_OLD_ATTEMPT')
+    app.tui.renderNow()
+    const bothSteps = transcriptPlain(app)
+    assert.ok(bothSteps.includes('STEP1_ANSWER'), bothSteps)
+    assert.ok(bothSteps.includes('STEP1_THINK'), bothSteps)
+    assert.ok(bothSteps.includes('STEP2_OLD_ATTEMPT'), bothSteps)
+    assert.deepEqual(sessionHistory(app), [
+      { role: 'assistant', text: 'STEP1_ANSWER' },
+      { role: 'assistant', text: 'STEP2_OLD_ATTEMPT' },
+    ])
+
+    app.handleEvent({ kind: 'turn.stream-reset', turnId: 'turn-1' })
+    const afterReset = transcriptPlain(app)
+    assert.ok(afterReset.includes('STEP1_ANSWER'), afterReset)
+    assert.ok(afterReset.includes('STEP1_THINK'), afterReset)
+    assert.ok(!afterReset.includes('STEP2_OLD_ATTEMPT'), afterReset)
+    assert.deepEqual(sessionHistory(app), [{ role: 'assistant', text: 'STEP1_ANSWER' }])
+
+    assistantDelta(app, 'turn-1', 'STEP2_NEW_ATTEMPT')
+    app.tui.renderNow()
+    const final = transcriptPlain(app)
+    assert.ok(final.includes('STEP1_ANSWER'), final)
+    assert.ok(final.includes('STEP2_NEW_ATTEMPT'), final)
+    assert.deepEqual(sessionHistory(app), [
+      { role: 'assistant', text: 'STEP1_ANSWER' },
+      { role: 'assistant', text: 'STEP2_NEW_ATTEMPT' },
+    ])
+    assert.deepEqual(
+      processTurns(app)[0]?.steps.map((step) => step.kind === 'assistant' ? step.text : step.kind),
+      ['thinking', 'STEP1_ANSWER', 'STEP2_NEW_ATTEMPT'],
+    )
+
+    app.handleEvent({ kind: 'turn.finished', turnId: 'turn-1', reason: 'completed' })
+    assert.ok(transcriptPlain(app).includes('STEP1_ANSWER'))
+    assert.ok(transcriptPlain(app).includes('STEP2_NEW_ATTEMPT'))
+  } finally {
+    await h.close()
+  }
+})
+
+test('turn.step-started inside /about keeps committed deferred step text through a step-two retry', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    turnStarted(app, 'turn-about-step')
+    stepStarted(app, 'turn-about-step', 1)
+    assistantDelta(app, 'turn-about-step', 'STEP1_PART1')
+    app.tui.renderNow()
+    assert.ok(transcriptPlain(app).includes('STEP1_PART1'))
+
+    app.openAboutScreen()
+    await waitFor(() => app.isAboutOpen, 2000, 'about open')
+    assistantDelta(app, 'turn-about-step', '_STEP1_PART2')
+    stepStarted(app, 'turn-about-step', 2)
+    assistantDelta(app, 'turn-about-step', 'STEP2_ATTEMPT1')
+    app.handleEvent({ kind: 'turn.stream-reset', turnId: 'turn-about-step' })
+    assistantDelta(app, 'turn-about-step', 'STEP2_ATTEMPT2')
+
+    h.mt.emitInput('q')
+    await waitFor(() => !app.isAboutOpen, 2000, 'about closed')
+    const final = transcriptPlain(app)
+    assert.ok(final.includes('STEP1_PART1'), final)
+    assert.ok(final.includes('_STEP1_PART2'), final)
+    assert.ok(final.includes('STEP2_ATTEMPT2'), final)
+    assert.ok(!final.includes('STEP2_ATTEMPT1'), final)
+    assert.deepEqual(sessionHistory(app), [
+      { role: 'assistant', text: 'STEP1_PART1_STEP1_PART2' },
+      { role: 'assistant', text: 'STEP2_ATTEMPT2' },
+    ])
+
+    app.handleEvent({ kind: 'turn.finished', turnId: 'turn-about-step', reason: 'completed' })
+  } finally {
+    await h.close()
+  }
+})
+
+test('turn.step-started ignores stale turn ids', async () => {
+  const h = await createHarness()
+  try {
+    const { app } = h
+    turnStarted(app, 'turn-1')
+    assistantDelta(app, 'turn-1', 'CURRENT_STEP_CONTENT')
+    stepStarted(app, 'stale-turn', 2)
+    app.tui.renderNow()
+    assert.ok(transcriptPlain(app).includes('CURRENT_STEP_CONTENT'))
+    assert.deepEqual(sessionHistory(app), [{ role: 'assistant', text: 'CURRENT_STEP_CONTENT' }])
+    app.handleEvent({ kind: 'turn.finished', turnId: 'turn-1', reason: 'completed' })
   } finally {
     await h.close()
   }
