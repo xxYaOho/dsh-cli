@@ -8,6 +8,12 @@ import test, { type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { NdjsonSocketClient } from '../../dist/protocol/ndjson.js'
 import { createSocketClientEngine } from '../../dist/protocol/socket-engine.js'
+import {
+  findLockFileOpeners,
+  inspectSessionLock,
+  reclaimOrphanedSessionLock,
+  resolveSessionLockPath,
+} from '../../dist/cli/session-lock.js'
 import type {
   BridgeEvent,
   ClientEngine,
@@ -1341,6 +1347,35 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
         assert.equal(restored.effectiveModels?.[titleRowId], 'primary')
         assertConfigFilesUnchanged(initialConfigFiles)
       }
+    })
+
+    await t.test('11c real DSH session lock is attributed to the live backend and never reclaimed', async () => {
+      await fixture.engine.resumeSession({ sessionId: currentSessionId })
+      const lockPath = resolveSessionLockPath(fixture.home, currentSessionId, fixture.workDir)
+      assert.ok(lockPath, 'expected a real session.lock for the active DSH session')
+      const openers = findLockFileOpeners(lockPath)
+      assert.ok(openers?.includes(fixture.child.pid as number), 'live DSH process must hold the lock file')
+      const stateDir = path.join(fixture.root, 'lock-state')
+      fs.mkdirSync(stateDir, { mode: 0o700 })
+      fs.chmodSync(stateDir, 0o700)
+      const inspection = inspectSessionLock({
+        dshHome: fixture.home,
+        sessionId: currentSessionId,
+        cwd: fixture.workDir,
+        stateDir,
+      })
+      assert.equal(inspection.status, 'active')
+      assert.equal(inspection.holderPid, fixture.child.pid)
+      const reclaimed = await reclaimOrphanedSessionLock({
+        dshHome: fixture.home,
+        sessionId: currentSessionId,
+        cwd: fixture.workDir,
+        stateDir,
+        sigtermGraceMs: 200,
+      })
+      assert.equal(reclaimed.status, 'active')
+      assert.equal(reclaimed.holderPid, fixture.child.pid)
+      assert.equal(isProcessAlive(fixture.child.pid as number), true)
     })
 
     await t.test('12 runtime.shutdown exits zero and removes socket/MCP processes', async () => {

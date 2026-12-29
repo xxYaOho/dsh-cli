@@ -107,6 +107,7 @@ import {
   type SelectOverlayController,
 } from './overlays.js'
 import { editorTheme, inferAppearanceFromBackground, type AppAppearance } from './theme.js'
+import { resumeSessionWithReclaim } from '../cli/session-lock.js'
 
 export interface SavePrefsPayload {
   provider?: string
@@ -123,6 +124,7 @@ export interface DshTuiAppOptions {
   onSavePrefs?: (prefs: SavePrefsPayload) => Promise<void> | void
   onRequestExit?: () => Promise<void> | void
   homeDir?: string
+  dshHome?: string
   presetFiles?: string[]
   readClipboard?: () => string
   writeClipboard?: (text: string) => boolean
@@ -191,6 +193,7 @@ export class DshTuiApp {
   private readonly engine: ClientEngine
   private readonly initResult: RuntimeInitResult
   private readonly options: DshTuiAppOptions
+  private readonly dshHome: string | undefined
   private readonly processStore = new TurnProcessStore()
   private liveProcessEntries: LiveProcessEntry[] = []
   private toolRowViews = new Map<string, ActiveToolRow>()
@@ -271,6 +274,7 @@ export class DshTuiApp {
     this.engine = engine
     this.initResult = initResult
     this.options = options
+    this.dshHome = options.dshHome
     this.locale = options.locale ?? detectTerminalLocale()
     this.shellEnv = options.shellEnv ?? process.env
     this.currentSessionId = initialSession.sessionId
@@ -2314,7 +2318,15 @@ export class DshTuiApp {
     }
     this.sessionSwitching = true
     try {
-      const res = await this.engine.resumeSession({ sessionId: id })
+      const { result: res } = await resumeSessionWithReclaim(
+        this.engine,
+        { sessionId: id },
+        {
+          ...(this.dshHome !== undefined ? { dshHome: this.dshHome } : {}),
+          cwd: this.currentStatus.cwd,
+          locale: this.locale,
+        },
+      )
       this.currentSessionId = res.sessionId
       this.lastFinishedTurnId = null
       this.pendingPlanTarget = null

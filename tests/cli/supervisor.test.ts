@@ -1,3 +1,4 @@
+import '../setup-state-dir.mjs'
 import assert from 'node:assert/strict'
 import fs from 'node:fs'
 import os from 'node:os'
@@ -14,20 +15,12 @@ import {
   probeDshVersion,
 } from '../../dist/cli/supervisor.js'
 import { readDshCompatMetadata } from '../../dist/cli/dsh-compat.js'
+import { isProcessAlive as isPidAlive } from '../../dist/cli/process-lifecycle.js'
 
 const NDJSON_MODULE = path.resolve(import.meta.dirname, '../../dist/protocol/ndjson.js')
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
-}
-
-function isPidAlive(pid: number): boolean {
-  try {
-    process.kill(pid, 0)
-    return true
-  } catch (err) {
-    return (err as NodeJS.ErrnoException).code === 'EPERM'
-  }
 }
 
 test('DshSupervisor: normal handshake + cwd check + graceful shutdown + zero temp leftover', async () => {

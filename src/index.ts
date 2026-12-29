@@ -49,6 +49,7 @@ import {
   upsertUserProvider,
 } from './cli/settings-store.js'
 import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
+import { resumeSessionWithReclaim } from './cli/session-lock.js'
 import {
   AUXILIARY_MANAGED_ROW_IDS,
   diffAuxiliaryRows,
@@ -102,6 +103,18 @@ export interface RunCliOptions {
   openUrl?: (url: string) => Promise<boolean>
   /** Explicit TTY decision for first-run onboarding (default: options.terminal present or real stdio TTY). */
   isTty?: boolean
+}
+
+function writeFatalError(text: string): void {
+  try {
+    fs.writeSync(2, text)
+  } catch {
+    try {
+      process.stderr.write(text)
+    } catch {
+      // stderr may be gone with the terminal
+    }
+  }
 }
 
 export interface RunCliResult {
@@ -231,27 +244,36 @@ export function resolveDefaultProviderSelection(input: ProviderResolutionInput):
 async function initializeSession(
   backend: RunningBackend,
   config: LaunchConfig,
+  locale: 'zh' | 'en',
 ): Promise<SessionCreateResult | SessionResumeResult> {
   const selection = hasAnySelection(config.selection) ? config.selection : undefined
   const permission = config.permission
+  const resume = async (sessionId: string): Promise<SessionResumeResult> => {
+    const outcome = await resumeSessionWithReclaim(
+      backend.engine,
+      {
+        sessionId,
+        overrideSelection: selection,
+        overridePermission: permission,
+      },
+      {
+        dshHome: config.dshHome,
+        cwd: config.resolvedCwd,
+        locale,
+      },
+    )
+    return outcome.result
+  }
 
   let session: SessionCreateResult | SessionResumeResult
   if (config.resumeSessionId !== undefined) {
-    session = await backend.engine.resumeSession({
-      sessionId: config.resumeSessionId,
-      overrideSelection: selection,
-      overridePermission: permission,
-    })
+    session = await resume(config.resumeSessionId)
   } else if (config.continueLatest) {
     const listed = await backend.engine.listSessions()
     // Subagent child sessions are internal workspaces of a parent turn; never continue one.
     const latest = listed.sessions.find((item) => item.origin !== 'subagent')
     if (latest) {
-      session = await backend.engine.resumeSession({
-        sessionId: latest.id,
-        overrideSelection: selection,
-        overridePermission: permission,
-      })
+      session = await resume(latest.id)
     } else {
       session = await backend.engine.createSession({
         cwd: config.resolvedCwd,
@@ -351,35 +373,72 @@ async function runAuthMode(
     keepLogsOnExit: options.keepLogsOnExit,
     enableWebServer: needsWebServer,
   })
-  const backend = await supervisor.start()
 
   let closed = false
+  let backend: RunningBackend | null = null
+  let activeFlow: AccountSignInFlowHandle | null = null
   const shutdownOnce = async (): Promise<void> => {
     if (closed) return
     closed = true
-    await backend.shutdown()
+    if (backend) {
+      await backend.shutdown()
+    } else {
+      await supervisor.shutdown()
+    }
   }
-
-  let activeFlow: AccountSignInFlowHandle | null = null
   const removeSignalHandlers = (): void => {
     if (!attachHandlers) return
     process.off('SIGINT', onSignal)
     process.off('SIGTERM', onSignal)
     process.off('SIGHUP', onSignal)
   }
-  const onSignal = (): void => {
-    void (async () => {
-      if (activeFlow) await activeFlow.cancel().catch(() => null)
-      removeSignalHandlers()
-      await shutdownOnce()
-    })().finally(() => {
-      process.exitCode = 1
-    })
+  let exitingAfterSignal = false
+  const finishSignalExit = (): void => {
+    if (exitingAfterSignal) return
+    exitingAfterSignal = true
+    try {
+      supervisor.shutdownSync()
+    } catch {
+      // Best-effort emergency teardown
+    }
+    process.exit(1)
+  }
+  const onSignal = (signal: NodeJS.Signals): void => {
+    removeSignalHandlers()
+    const flow = activeFlow
+    activeFlow = null
+    if (!flow || signal === 'SIGHUP') {
+      if (flow) void flow.cancel().catch(() => null)
+      finishSignalExit()
+      return
+    }
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      finishSignalExit()
+    }, 500)
+    void flow
+      .cancel()
+      .catch(() => null)
+      .finally(() => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        finishSignalExit()
+      })
   }
   if (attachHandlers) {
     process.once('SIGINT', onSignal)
     process.once('SIGTERM', onSignal)
     process.once('SIGHUP', onSignal)
+  }
+
+  try {
+    backend = await supervisor.start()
+  } catch (err) {
+    removeSignalHandlers()
+    throw err
   }
 
   const finishEarly = async (
@@ -511,16 +570,7 @@ async function runSettingMode(
   // `dsc setting path` inspects local filesystem paths instantly without spawning DSH.
   const needsBackend = section !== 'path'
   let backend: RunningBackend | undefined
-  if (needsBackend) {
-    const supervisor = new DshSupervisor({
-      config: { ...config, enableWebServer: true },
-      mcpServers: compiledMcp.servers,
-      env: options.env,
-      keepLogsOnExit: options.keepLogsOnExit,
-      enableWebServer: true,
-    })
-    backend = await supervisor.start()
-  }
+  let activeSupervisor: DshSupervisor | null = null
 
   let resolveDone!: () => void
   const done = new Promise<void>((r) => {
@@ -529,7 +579,6 @@ async function runSettingMode(
 
   let closingPromise: Promise<void> | null = null
   let fatalReported = false
-  let fatalMessage: string | null = null
   let settingAppRef: DshSettingApp | null = null
 
   const removeSignalHandlers = (): void => {
@@ -552,31 +601,36 @@ async function runSettingMode(
       } finally {
         if (backend) {
           await backend.shutdown()
+        } else if (activeSupervisor) {
+          await activeSupervisor.shutdown()
         }
       }
     })().finally(() => {
-      if (fatalMessage !== null) {
-        writeErr(fatalMessage)
-        process.exitCode = 1
-      }
       resolveDone()
     })
     return closingPromise
   }
 
+  const emergencyExit = (exitCode: number): void => {
+    removeSignalHandlers()
+    try {
+      activeSupervisor?.shutdownSync()
+    } catch {
+      // Best-effort emergency teardown
+    }
+    process.exit(exitCode)
+  }
+
   const onSigTerm = (): void => {
-    void closeAll().finally(() => {
-      process.exitCode = 0
-    })
+    emergencyExit(0)
   }
 
   const onFatal = (err: unknown): void => {
     if (fatalReported) return
     fatalReported = true
-    process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    fatalMessage = `\ndsc setting fatal error: ${msg}\n`
-    void closeAll().catch(() => undefined)
+    writeFatalError(`\ndsc setting fatal error: ${msg}\n`)
+    emergencyExit(1)
   }
 
   if (attachHandlers) {
@@ -585,6 +639,23 @@ async function runSettingMode(
     process.once('SIGHUP', onSigTerm)
     process.once('uncaughtException', onFatal)
     process.once('unhandledRejection', onFatal)
+  }
+
+  if (needsBackend) {
+    const supervisor = new DshSupervisor({
+      config: { ...config, enableWebServer: true },
+      mcpServers: compiledMcp.servers,
+      env: options.env,
+      keepLogsOnExit: options.keepLogsOnExit,
+      enableWebServer: true,
+    })
+    activeSupervisor = supervisor
+    try {
+      backend = await supervisor.start()
+    } catch (err) {
+      removeSignalHandlers()
+      throw err
+    }
   }
 
   const saveDefaults = (patch: SettingsDefaults): DshCliSettings => {
@@ -693,6 +764,7 @@ async function runAboutMode(
   let closingPromise: Promise<void> | null = null
   let controllerRef: AboutScreenController | null = null
   let backendRef: RunningBackend | null = null
+  let activeSupervisor: DshSupervisor | null = null
 
   const removeSignalHandlers = (): void => {
     if (!attachHandlers) return
@@ -720,9 +792,21 @@ async function runAboutMode(
   }
 
   const onSignal = (): void => {
-    void closeAll().finally(() => {
-      process.exitCode = 0
-    })
+    removeSignalHandlers()
+    closed = true
+    try {
+      controllerRef?.dispose()
+    } catch {
+      // Best-effort UI teardown
+    }
+    controllerRef = null
+    backendRef = null
+    try {
+      activeSupervisor?.shutdownSync()
+    } catch {
+      // Best-effort emergency teardown
+    }
+    process.exit(0)
   }
 
   if (attachHandlers) {
@@ -764,6 +848,7 @@ async function runAboutMode(
     keepLogsOnExit: options.keepLogsOnExit,
     enableWebServer: true,
   })
+  activeSupervisor = supervisor
 
   void supervisor
     .start()
@@ -960,19 +1045,9 @@ export async function runCli(
     cliProvider === undefined &&
     !fs.existsSync(credentialsPath)
 
-  const startBackend = async (enableWebServer: boolean): Promise<RunningBackend> => {
-    const supervisor = new DshSupervisor({
-      config: { ...config, enableWebServer },
-      mcpServers: compiledMcp.servers,
-      env: options.env,
-      keepLogsOnExit: options.keepLogsOnExit,
-      enableWebServer,
-    })
-    return supervisor.start()
-  }
-
-  let activeBackend = await startBackend(preemptiveWebServer)
   let activeConfig: LaunchConfig = config
+  let activeBackend: RunningBackend | null = null
+  let activeSupervisor: DshSupervisor | null = null
 
   let resolveDone!: () => void
   const done = new Promise<void>((r) => {
@@ -981,7 +1056,6 @@ export async function runCli(
 
   let closingPromise: Promise<void> | null = null
   let fatalReported = false
-  let fatalMessage: string | null = null
   let appRef: DshTuiApp | null = null
   let onboardingAboutRef: AboutScreenController | null = null
 
@@ -1007,31 +1081,47 @@ export async function runCli(
           await appRef.dispose()
         }
       } finally {
-        await activeBackend.shutdown()
+        if (activeBackend) {
+          await activeBackend.shutdown()
+        } else if (activeSupervisor) {
+          await activeSupervisor.shutdown()
+        }
+        activeBackend = null
       }
     })().finally(() => {
-      if (fatalMessage !== null) {
-        writeErr(fatalMessage)
-        process.exitCode = 1
-      }
       resolveDone()
     })
     return closingPromise
   }
 
+  // Signal/exit paths must kill the backend synchronously before returning
+  // to the event loop: terminal hangup can wedge libuv TTY teardown.
+  const currentSupervisor = (): DshSupervisor | null => activeSupervisor
+  const emergencyExit = (exitCode: number): void => {
+    removeSignalHandlers()
+    try {
+      currentSupervisor()?.shutdownSync()
+    } catch {
+      // Best-effort emergency teardown
+    }
+    process.exit(exitCode)
+  }
+
   const onSigTerm = (): void => {
-    void closeAll().finally(() => {
-      process.exitCode = 0
-    })
+    emergencyExit(0)
   }
 
   const onFatal = (err: unknown): void => {
     if (fatalReported) return
     fatalReported = true
-    process.exitCode = 1
     const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    fatalMessage = `\ndsc fatal error: ${msg}\n`
-    void closeAll().catch(() => undefined)
+    writeFatalError(`\ndsc fatal error: ${msg}\n`)
+    try {
+      void appRef?.dispose().catch(() => undefined)
+    } catch {
+      // Best-effort UI teardown before the synchronous backend reap.
+    }
+    emergencyExit(1)
   }
 
   if (attachHandlers) {
@@ -1042,12 +1132,36 @@ export async function runCli(
     process.once('unhandledRejection', onFatal)
   }
 
+  const startBackend = async (enableWebServer: boolean): Promise<RunningBackend> => {
+    const supervisor = new DshSupervisor({
+      config: { ...config, enableWebServer },
+      mcpServers: compiledMcp.servers,
+      env: options.env,
+      keepLogsOnExit: options.keepLogsOnExit,
+      enableWebServer,
+    })
+    activeSupervisor = supervisor
+    const backend = await supervisor.start()
+    activeBackend = backend
+    return backend
+  }
+
   let sessionConfig: LaunchConfig
+  let backend: RunningBackend
   try {
-    const providers = activeBackend.initResult.providers
+    try {
+      backend = await startBackend(preemptiveWebServer)
+      activeBackend = backend
+    } catch (err) {
+      removeSignalHandlers()
+      const supervisor = currentSupervisor()
+      if (supervisor) await supervisor.shutdown().catch(() => undefined)
+      throw err
+    }
+    const providers = backend.initResult.providers
     const providerConfigs = activeConfig.providers ?? {}
     const { accountState, configuredRefs } = await probeStartupAvailability(
-      activeBackend.engine,
+      backend.engine,
       providers,
       providerConfigs,
     )
@@ -1107,13 +1221,16 @@ export async function runCli(
           ).join('\n'),
         )
         removeSignalHandlers()
-        await activeBackend.shutdown()
+        await backend.shutdown()
+        activeBackend = null
         return { exitCode: 1, earlyExit: true, config: activeConfig, done: Promise.resolve(), close: async () => {} }
       }
 
       if (!accountState.webServerReady) {
-        await activeBackend.shutdown()
-        activeBackend = await startBackend(true)
+        await backend.shutdown()
+        activeBackend = null
+        backend = await startBackend(true)
+        activeBackend = backend
       }
 
       const terminal = options.terminal ?? new ProcessTerminal()
@@ -1121,11 +1238,11 @@ export async function runCli(
         let didLogin = false
         const aboutController = new AboutScreenController(terminal, {
           version: readCliVersion(),
-          coreVersion: activeBackend.initResult.dshVersion,
+          coreVersion: backend.initResult.dshVersion,
           manageAltScreen: true,
           env: options.env,
           auth: createAboutAuthAdapter({
-            getEngine: () => activeBackend.engine,
+            getEngine: () => backend.engine,
             initialState: 'signed-out',
             closeLabel: 'Esc',
             closeOnLoginSuccess: true,
@@ -1155,11 +1272,12 @@ export async function runCli(
         }
       }
 
-      const refreshed = await activeBackend.engine.refreshProviders()
-      activeBackend = {
-        ...activeBackend,
-        initResult: { ...activeBackend.initResult, providers: refreshed.providers },
+      const refreshed = await backend.engine.refreshProviders()
+      backend = {
+        ...backend,
+        initResult: { ...backend.initResult, providers: refreshed.providers },
       }
+      activeBackend = backend
       const accountModel =
         refreshed.providers.find((p) => p.id === 'deepseek-account')?.models[0]?.id ?? 'deepseek-flash'
       sessionConfig = {
@@ -1168,14 +1286,14 @@ export async function runCli(
       }
     }
 
-    const initialSession = await initializeSession(activeBackend, sessionConfig)
+    const initialSession = await initializeSession(backend, sessionConfig, locale)
     const initialAuxiliaryRows = activeConfig.auxiliaryInitialRows ?? []
     const resolvedAuxiliary = resolveFinalAuxiliaryRows({
       ...(activeConfig.auxiliarySettings !== undefined ? { settings: activeConfig.auxiliarySettings } : {}),
       ...(activeConfig.auxiliaryEnv !== undefined ? { env: activeConfig.auxiliaryEnv } : {}),
       initialRows: initialAuxiliaryRows,
       userPatchRowIds: collectUserConfiguredAuxiliaryRowIds(activeConfig.dshHome),
-      catalogProviders: activeBackend.initResult.providers,
+      catalogProviders: backend.initResult.providers,
       primaryProvider: initialSession.status.provider,
     })
     const startupNotices = [...resolvedAuxiliary.warnings]
@@ -1184,7 +1302,7 @@ export async function runCli(
 
     if (diffRows.length > 0) {
       const diffIds = new Set(diffRows.map((row) => row.id))
-      const res = await activeBackend.engine
+      const res = await backend.engine
         .applyAuxiliary({ rows: diffRows })
         .catch((): RuntimeApplyAuxiliaryResult => ({ applied: [], missing: diffRows.map((row) => row.id) }))
       const appliedIds = new Set(res.applied.filter((id) => !res.missing.includes(id)))
@@ -1206,11 +1324,11 @@ export async function runCli(
         config: res.appliedRawConfigs?.[row.id] ?? row.config,
       }))
       try {
-        const patchPath = path.join(activeBackend.runDir, 'runtime.patch.json')
+        const patchPath = path.join(backend.runDir, 'runtime.patch.json')
         const doc: unknown = JSON.parse(fs.readFileSync(patchPath, 'utf8'))
         if (Array.isArray(doc)) {
           const nextDoc = mergeAuxiliaryRowsIntoPatchDocument(doc, patchRows, managedIds)
-          const tmpPatchPath = path.join(activeBackend.runDir, `.runtime.patch.json.${process.pid}.tmp`)
+          const tmpPatchPath = path.join(backend.runDir, `.runtime.patch.json.${process.pid}.tmp`)
           fs.writeFileSync(tmpPatchPath, `${JSON.stringify(nextDoc, null, 2)}\n`, { mode: 0o600 })
           fs.chmodSync(tmpPatchPath, 0o600)
           fs.renameSync(tmpPatchPath, patchPath)
@@ -1221,12 +1339,13 @@ export async function runCli(
       }
     }
 
-    const app = new DshTuiApp(activeBackend.engine, activeBackend.initResult, initialSession, {
+    const app = new DshTuiApp(backend.engine, backend.initResult, initialSession, {
       version: readCliVersion(),
       terminal: options.terminal,
       locale,
       ephemeral: activeConfig.ephemeral,
       homeDir: options.homedir,
+      dshHome: activeConfig.dshHome,
       presetFiles: options.presetFiles,
       ...(startupNotices.length > 0 ? { startupNotices } : {}),
       onSavePrefs: (prefs) => {
@@ -1244,8 +1363,8 @@ export async function runCli(
     // Only take over TTY once every startup check, handshake and session init succeeded
     app.start()
 
-    if (activeBackend.warnings.length > 0) {
-      for (const warning of activeBackend.warnings) {
+    if (backend.warnings.length > 0) {
+      for (const warning of backend.warnings) {
         app.transcript.appendNotice(`[warn] ${warning}`)
       }
       app.tui.requestRender()
@@ -1255,7 +1374,7 @@ export async function runCli(
       exitCode: 0,
       earlyExit: false,
       config: activeConfig,
-      backend: activeBackend,
+      backend,
       app,
       done,
       close: closeAll,

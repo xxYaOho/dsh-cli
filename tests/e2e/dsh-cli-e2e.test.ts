@@ -1,3 +1,4 @@
+import '../setup-state-dir.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import crypto from 'node:crypto'
