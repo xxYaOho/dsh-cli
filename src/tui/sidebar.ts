@@ -25,7 +25,7 @@ import {
   type ProcessTreeNode,
 } from './process-tree-model.js'
 import { classifyToolActivity } from './activity-wave.js'
-import { subagentStatusLabel, type ProcessTurnRecord } from './process-store.js'
+import { subagentStatusLabel, type ProcessTurnRecord, type SubagentActivityRecord } from './process-store.js'
 import type { QuoteItem, QuoteStore } from './quote-store.js'
 import {
   BRAND_PRIMARY_HEX,
@@ -148,6 +148,10 @@ export interface SidebarPanelOptions {
   onRequestSend: (items: QuoteItem[]) => void
   onToggleZoom: () => void
   onRequestJumpToQuote?: (item: QuoteItem) => void
+  /** Deliver one user message to the focused subagent's inbox. */
+  onSubagentPrompt?: (record: SubagentActivityRecord, text: string) => Promise<void> | void
+  /** Ask the focused subagent to stop its current execution. */
+  onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
   appearance?: AppAppearance
 }
 
@@ -160,6 +164,8 @@ export interface DrawerOptions {
   onSendQuotes: (items: QuoteItem[]) => void
   onClosed: (tab: SidebarTab, reason: DrawerCloseReason) => void
   onJumpToQuote?: (item: QuoteItem) => void
+  onSubagentPrompt?: (record: SubagentActivityRecord, text: string) => Promise<void> | void
+  onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
   appearance?: AppAppearance
 }
 
@@ -245,8 +251,20 @@ function subagentNodeState(node: ProcessTreeNode): { label: string; styled: stri
   return { label: 'failed', styled: semantic.error('✗ failed') }
 }
 
+/** Footer hint candidates for a focused subagent, widest first; firstFitting picks one. */
+function subagentActionHints(record: SubagentActivityRecord, canPrompt: boolean): string[] {
+  const actions: string[] = [canPrompt ? 'i 插话' : '不可插话']
+  if (record.status === 'running') actions.push('x 中断')
+  const prefix = actions.join(' · ')
+  return [
+    `${theme.muted}${prefix} · ↑↓ Enter · e/c · f 全屏 · Esc 关闭${RESET}`,
+    `${theme.muted}${prefix} · e/c · f${RESET}`,
+    `${theme.muted}${prefix}${RESET}`,
+  ]
+}
+
 export class SidebarPanel implements Component {
-  focused = false
+  private _focused = false
   active = false
   activeTab: SidebarTab = 'process'
   quoteZone: QuoteFocusZone = 'list'
@@ -286,6 +304,9 @@ export class SidebarPanel implements Component {
   private processMaxScroll = 0
   private processRevealFocus = true
   private lastProcessBodyH = 1
+  private processInputMode = false
+  private processInputText = ''
+  private processInterruptConfirm = false
   private layoutCardRanges: { startRow: number; endRow: number }[] = []
   private lastBodyTop = 2
   private headerHits: HeaderHitMap = emptyHeaderHits()
@@ -314,6 +335,19 @@ export class SidebarPanel implements Component {
     this.zoomed = zoomed
     if (this.activeTab === 'process') this.processRevealFocus = true
     this.markDirty()
+  }
+
+  get focused(): boolean {
+    return this._focused
+  }
+
+  set focused(value: boolean) {
+    if (this._focused === value) return
+    this._focused = value
+    if (!value && this.capturesEscape()) {
+      this.resetProcessModal()
+      this.markDirty()
+    }
   }
 
   get focusedNodeId(): string | undefined {
@@ -348,6 +382,7 @@ export class SidebarPanel implements Component {
     this.clearConfirm = false
     this.lastDeleted = null
     this.toast = ''
+    this.resetProcessModal()
     this.rightScroll = 0
     this.processScroll = 0
     this.processMaxScroll = 0
@@ -362,8 +397,16 @@ export class SidebarPanel implements Component {
     this.active = false
     this.editingCard = false
     this.headerHits = emptyHeaderHits()
+    this.resetProcessModal()
     this.clearTimers()
     this.markDirty()
+  }
+
+  /** Drop any in-flight subagent prompt draft or interrupt confirmation. */
+  private resetProcessModal(): void {
+    this.processInputMode = false
+    this.processInputText = ''
+    this.processInterruptConfirm = false
   }
 
   private clearTimers(): void {
@@ -392,6 +435,7 @@ export class SidebarPanel implements Component {
       this.repaint()
     }, ms)
     this.toastTimer.unref()
+    this.repaint()
   }
 
   private cancelClearConfirm(): void {
@@ -406,6 +450,7 @@ export class SidebarPanel implements Component {
     if (this.activeTab === tab) return
     this.editingCard = false
     this.cancelClearConfirm()
+    this.resetProcessModal()
     this.activeTab = tab
     if (tab === 'quotes') {
       this.quoteZone = this.store.size > 0 ? 'list' : 'tabs'
@@ -818,7 +863,20 @@ export class SidebarPanel implements Component {
       this.processMaxScroll = viewport.maxScroll
       this.processRevealFocus = false
 
+      const focusedSubagent = this.processInputMode ? undefined : this.focusedSubagentRecord()
       const procHint = firstFitting(sideInnerW, [
+        ...(this.processInputMode
+          ? [this.buildSubagentPromptLine(sideInnerW)]
+          : focusedSubagent !== undefined && this.processInterruptConfirm
+            ? [this.buildSubagentInterruptLine(focusedSubagent, sideInnerW)]
+            : this.toast !== ''
+              ? [truncateToWidth(`${theme.amber}${this.toast}${RESET}`, sideInnerW, '…')]
+              : focusedSubagent !== undefined
+                ? subagentActionHints(
+                    focusedSubagent,
+                    this.canPromptFocusedSubagent(focusedSubagent),
+                  )
+                : []),
         `${theme.muted}↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭${RESET}`,
         `${theme.muted}↑↓ Enter · e/c · f 全屏 · Esc 关闭${RESET}`,
         `${theme.muted}↑↓/Enter · f 全屏 · Esc 关闭${RESET}`,
@@ -900,6 +958,15 @@ export class SidebarPanel implements Component {
   }
 
   private buildZoomFooter(cols: number): string {
+    if (this.processInputMode) return truncateToWidth(this.buildSubagentPromptLine(cols), cols, '')
+    const focusedSubagent = this.focusedSubagentRecord()
+    if (focusedSubagent !== undefined && this.processInterruptConfirm) {
+      return this.buildSubagentInterruptLine(focusedSubagent, cols)
+    }
+    if (this.toast !== '') return truncateToWidth(`${theme.amber}${this.toast}${RESET}`, cols, '')
+    if (focusedSubagent !== undefined) {
+      return firstFitting(cols, subagentActionHints(focusedSubagent, this.canPromptFocusedSubagent(focusedSubagent)))
+    }
     const text = this.options.isRunning()
       ? '↑↓/jk move · Space/Enter expand · e/c all · PgUp/PgDn scroll · Ctrl+C cancel · f drawer · Esc close'
       : '↑↓/jk move · Space/Enter expand · e/c all · PgUp/PgDn scroll · f drawer · Esc close'
@@ -1062,6 +1129,8 @@ export class SidebarPanel implements Component {
 
   handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
     if (!this.active) return undefined
+    // Register the press target so the terminal can synthesize the click on release.
+    if (event.type === 'press' && event.button === 'left') return { handled: true, render: false }
     if (event.type === 'wheel') {
       const raw = event.wheelDelta ?? 0
       if (raw === 0) return undefined
@@ -1113,6 +1182,23 @@ export class SidebarPanel implements Component {
 
     if (this.editingCard) {
       this.handleEditingKey(data)
+      return
+    }
+
+    if (this.processInputMode) {
+      this.handleSubagentPromptKey(data)
+      return
+    }
+
+    if (this.processInterruptConfirm) {
+      const decoded = decodePrintableKey(data) ?? data
+      if (decoded === 'x' || decoded === 'X') {
+        this.requestSubagentInterrupt()
+        return
+      }
+      this.processInterruptConfirm = false
+      this.showToast('已取消中断')
+      this.repaint()
       return
     }
 
@@ -1415,6 +1501,108 @@ export class SidebarPanel implements Component {
       this.repaint()
       return
     }
+    if (key === 'i') {
+      this.beginSubagentPrompt()
+      return
+    }
+    if (key === 'x') {
+      this.requestSubagentInterrupt()
+      return
+    }
+  }
+
+  /** The focused node's live subagent activity, when focus is on a subagent node. */
+  private focusedSubagentRecord(): SubagentActivityRecord | undefined {
+    const node = this.processNodes.find((n) => n.id === this.processFocusId)
+    return node?.kind === 'subagent' ? node.subagent : undefined
+  }
+
+  /** Whether a subagent modal (prompt editor or interrupt confirm) owns the next Escape. */
+  capturesEscape(): boolean {
+    return this.processInputMode || this.processInterruptConfirm
+  }
+
+  private canPromptFocusedSubagent(record: SubagentActivityRecord): boolean {
+    return this.options.onSubagentPrompt !== undefined && record.mode === 'continuable'
+  }
+
+  private beginSubagentPrompt(): void {
+    const record = this.focusedSubagentRecord()
+    if (record === undefined || !this.canPromptFocusedSubagent(record)) return
+    this.processInterruptConfirm = false
+    this.processInputMode = true
+    this.processInputText = ''
+    this.repaint()
+  }
+
+  private handleSubagentPromptKey(data: string): void {
+    if (data === '\x1b' || matchesKey(data, 'escape')) {
+      this.processInputMode = false
+      this.processInputText = ''
+      this.repaint()
+      return
+    }
+    if (data === '\r' || data === '\n' || matchesKey(data, 'enter')) {
+      const record = this.focusedSubagentRecord()
+      const text = this.processInputText.trim()
+      this.processInputMode = false
+      this.processInputText = ''
+      this.repaint()
+      if (record === undefined || text === '') return
+      void Promise.resolve(this.options.onSubagentPrompt?.(record, text)).then(
+        () => this.showToast(`已发送至 Subagent ${record.name}`),
+        (error: unknown) => this.showToast(`发送失败：${error instanceof Error ? error.message : String(error)}`),
+      )
+      return
+    }
+    if (data === '\x7f' || data === '\b' || matchesKey(data, 'backspace')) {
+      this.processInputText = [...this.processInputText].slice(0, -1).join('')
+      this.repaint()
+      return
+    }
+    const decoded = decodePrintableKey(data)
+    const input = decoded ?? (!data.startsWith('\x1b') && !/[\x00-\x1f\x7f]/.test(data) ? data : '')
+    if (input) {
+      this.processInputText += input
+      this.repaint()
+    }
+  }
+
+  private requestSubagentInterrupt(): void {
+    const record = this.focusedSubagentRecord()
+    if (record === undefined || record.status !== 'running' || this.options.onSubagentInterrupt === undefined) {
+      this.processInterruptConfirm = false
+      return
+    }
+    if (!this.processInterruptConfirm) {
+      this.processInterruptConfirm = true
+      this.repaint()
+      return
+    }
+    this.processInterruptConfirm = false
+    void Promise.resolve(this.options.onSubagentInterrupt(record)).then(
+      () => this.showToast(`已请求中断 ${record.name}`),
+      (error: unknown) => this.showToast(`中断失败：${error instanceof Error ? error.message : String(error)}`),
+    )
+    this.repaint()
+  }
+
+  private buildSubagentPromptLine(width: number): string {
+    const record = this.focusedSubagentRecord()
+    const name = record?.name ?? 'subagent'
+    return truncateToWidth(
+      `${theme.accentBold}插话 ${name}${RESET} > ${this.processInputText}▏ Enter 发送 · Esc 取消`,
+      width,
+      '…',
+    )
+  }
+
+  private buildSubagentInterruptLine(record: SubagentActivityRecord, width: number): string {
+    return truncateToWidth(
+      `${theme.amberBold}再次按 x 中断 Subagent ${record.name}${RESET} · Esc 取消`,
+      width,
+      '…',
+    )
   }
 
   private cancelEdit(): void {
@@ -1473,6 +1661,8 @@ export class DrawerController {
       getRows: options.getRows,
       requestRender: options.requestRender,
       ...(options.appearance === undefined ? {} : { appearance: options.appearance }),
+      ...(options.onSubagentPrompt === undefined ? {} : { onSubagentPrompt: options.onSubagentPrompt }),
+      ...(options.onSubagentInterrupt === undefined ? {} : { onSubagentInterrupt: options.onSubagentInterrupt }),
       onRequestClose: () => this.close('back'),
       onRequestSend: (items) => this.closeWithSend(items),
       onToggleZoom: () => this.toggleZoom(),
@@ -1494,6 +1684,11 @@ export class DrawerController {
 
   isFocused(): boolean {
     return this.handle?.isFocused() ?? false
+  }
+
+  /** Whether the panel has a modal state that should handle Escape itself and keep the drawer open. */
+  panelCapturesEscape(): boolean {
+    return this.panel.capturesEscape()
   }
 
   getBounds(): OverlayBounds | undefined {

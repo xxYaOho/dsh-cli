@@ -49,6 +49,25 @@ test('delegation step gains a subagent record bound by parentCallId and appears 
   assert.equal(processTreeNodeTitle(node), 'Subagent calc · running')
 })
 
+test('recordSubagentStarted persists the delegation mode without changing the title', () => {
+  const store = new TurnProcessStore()
+  store.startTurn('1', 'delegate')
+  store.recordToolStarted(delegationStarted('call-a'))
+  store.recordSubagentStarted({
+    agentSessionId: 'child-1',
+    parentCallId: 'call-a',
+    name: 'calc',
+    depth: 1,
+    mode: 'continuable',
+  })
+
+  const toolStep = store.turns[0]?.steps.find((step): step is ProcessToolStep => step.kind === 'tool')
+  assert.equal(toolStep?.subagent?.mode, 'continuable')
+  const node = findSubagentNode(buildProcessTreeNodes(store.turns))
+  assert.ok(node)
+  assert.equal(processTreeNodeTitle(node), 'Subagent calc · running')
+})
+
 test('child text, tools and completion stream into the record and update the tree title', () => {
   const store = new TurnProcessStore()
   store.startTurn('1', 'delegate')
@@ -189,4 +208,25 @@ test('subagentStatusLabel maps every status', () => {
   assert.equal(subagentStatusLabel('cancelled'), 'cancelled')
   assert.equal(subagentStatusLabel('error'), 'failed')
   assert.equal(subagentStatusLabel(undefined), 'running')
+})
+
+test('a follow-up turn wakes a settled subagent back to running', () => {
+  const store = new TurnProcessStore()
+  store.startTurn('1', 'delegate')
+  store.recordToolStarted(delegationStarted('call-a'))
+  store.recordSubagentStarted({ agentSessionId: 'child-1', parentCallId: 'call-a', name: 'calc', depth: 1 })
+  store.recordSubagentFinished('child-1', { closingText: 'CHILD_DONE 4', stopReason: 'completed' })
+
+  store.recordSubagentTurnStarted('child-1')
+  const toolStep = store.turns[0]?.steps.find((step): step is ProcessToolStep => step.kind === 'tool')
+  assert.equal(toolStep?.subagent?.status, 'running', 'follow-up turn restarts the running state')
+  const wokenNode = findSubagentNode(buildProcessTreeNodes(store.turns))
+  assert.ok(wokenNode)
+  assert.equal(processTreeNodeTitle(wokenNode), 'Subagent calc · running')
+
+  store.recordSubagentFinished('child-1', { stopReason: 'aborted' })
+  assert.equal(toolStep?.subagent?.status, 'cancelled', 'the new turn settles through the stop reason')
+
+  store.recordSubagentTurnStarted('missing-child')
+  assert.equal(toolStep?.subagent?.status, 'cancelled', 'unknown ids leave records untouched')
 })

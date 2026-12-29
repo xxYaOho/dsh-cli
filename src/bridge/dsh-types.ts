@@ -492,6 +492,32 @@ export interface DshAssistantStreamEvent {
       }
 }
 
+/** One text part addressed to a subagent inbox; images are not sent from the CLI control path. */
+export interface DshSubagentPromptPart {
+  readonly type: 'text'
+  readonly text: string
+}
+
+/**
+ * User-authority control face of the DSH subagent runtime
+ * (`SubagentRuntime.prompt` / `interruptByUser`). Present when the runtime's
+ * subagent service is composed.
+ */
+export interface DshSubagents {
+  /** Deliver one human message to a continuable child's inbox. */
+  prompt(
+    request: {
+      readonly requestId: string
+      readonly childSessionId: string
+      readonly delivery: 'queue' | 'steer'
+      readonly content: readonly DshSubagentPromptPart[]
+    },
+    signal: AbortSignal,
+  ): Promise<{ readonly messageId: string }>
+  /** Ask a child to stop its current execution; idle or absent targets are no-ops. */
+  interruptByUser(childSessionId: string): { readonly accepted: true }
+}
+
 export interface DshContext {
   on(event: string, listener: (...args: never[]) => unknown): DshDisposer
   get?(name: string): unknown
@@ -515,6 +541,7 @@ export interface DshContext {
   readonly loader?: DshLoader
   readonly deepseekAccount?: DshDeepSeekAccount
   readonly webServer?: DshWebServer
+  readonly subagents?: DshSubagents
 }
 
 export function getOptionalService<T>(ctx: DshContext, key: string): T | undefined {

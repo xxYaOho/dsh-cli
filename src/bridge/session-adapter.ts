@@ -5,6 +5,10 @@ import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import { admitTurnImages } from './image-attachments.js'
 import { getOptionalService } from './dsh-types.js'
 import type {
+  AgentInterruptParams,
+  AgentInterruptResult,
+  AgentSendParams,
+  AgentSendResult,
   BridgeEvent,
   FileDiff,
   HistoryToolEntry,
@@ -42,6 +46,7 @@ import type {
   DshSessionEvent,
   DshCompaction,
   DshPermissionPresets,
+  DshSubagents,
   DshUserMessage,
 } from './dsh-types.js'
 import { SessionMetricsTracker } from './session-metrics.js'
@@ -67,6 +72,8 @@ export interface SessionAdapter {
   compact(params: SessionCompactParams): Promise<SessionCompactResult>
   send(params: TurnSendParams): Promise<TurnSendResult>
   cancel(params: TurnCancelParams): Promise<TurnCancelResult>
+  agentSend(params: AgentSendParams): Promise<AgentSendResult>
+  agentInterrupt(params: AgentInterruptParams): Promise<AgentInterruptResult>
   active(): ActiveSession | undefined
   requireActive(sessionId: string): ActiveSession
   getCacheHitPercent?(session: DshSession): number | undefined
@@ -245,6 +252,10 @@ function declaredDelegationName(argumentsJson: string | undefined): string | und
 }
 
 const SETTLED_CLOSING_MARKER = 'Its closing message:'
+/** Bridge-side cap for `agent.send`; the socket client waits longer so this error arrives first. */
+const SUBAGENT_SEND_TIMEOUT_MS = 10_000
+/** Bound on remembered settlement message ids per subagent. */
+const MAX_TRACKED_SETTLE_IDS = 32
 
 function closingTextFromNotice(text: string): string | undefined {
   const index = text.indexOf(SETTLED_CLOSING_MARKER)
@@ -261,7 +272,8 @@ interface SubagentDescendantRecord {
   depth: number
   mode: 'one-shot' | 'continuable' | 'external' | 'unknown'
   parentCallId?: string
-  settled?: boolean
+  seenSettleIds?: string[]
+  lastNoIdSettleKey?: string
 }
 
 export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
@@ -426,6 +438,30 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
   }
 }
 
+function requireSubagentControl(ctx: DshContext): DshSubagents {
+  const subagents = getOptionalService<DshSubagents>(ctx, 'subagents')
+  if (subagents === undefined) {
+    throw new ProtocolError(
+      'SUBAGENT_CONTROL_UNAVAILABLE',
+      'The DSH subagent control service is unavailable in this backend',
+    )
+  }
+  return subagents
+}
+
+/** Map DSH subagent control failures onto stable protocol error codes. */
+function mapSubagentControlError(error: unknown): ProtocolError {
+  if (error instanceof ProtocolError) return error
+  const rawCode = typeof (error as { code?: unknown } | null)?.code === 'string'
+    ? (error as { code: string }).code
+    : undefined
+  const message = error instanceof Error ? error.message : String(error)
+  if (rawCode !== undefined && rawCode !== '') {
+    return new ProtocolError(rawCode.replace(/[^a-zA-Z0-9]+/g, '_').toUpperCase(), message, { cause: error })
+  }
+  return new ProtocolError('SUBAGENT_CONTROL_FAILED', message, { cause: error })
+}
+
 export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps): SessionAdapter {
   let activeSession: ActiveSession | undefined
   const disposers: DshDisposer[] = []
@@ -449,6 +485,19 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     openDelegationCalls.clear()
     descendantToolNames.clear()
     delegationCallSeq = 0
+  }
+
+  /** Verify one target is a registered descendant of the active session's subagent tree. */
+  const requireTreeDescendant = (active: ActiveSession, agentSessionId: string): SubagentDescendantRecord => {
+    let cursor = subagentDescendants.get(agentSessionId)
+    while (cursor !== undefined) {
+      if (cursor.parentSessionId === active.sessionId) return cursor
+      cursor = subagentDescendants.get(cursor.parentSessionId)
+    }
+    throw new ProtocolError(
+      'SUBAGENT_NOT_FOUND',
+      `Subagent session ${agentSessionId} is not registered with session ${active.sessionId}`,
+    )
   }
 
   const trackOpenDelegation = (sessionId: string, callId: string, declaredName: string | undefined): void => {
@@ -546,18 +595,36 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     const stopReason = textOf(source.stopReason)
     const closingText = closingTextFromNotice(messageText(message))
     const entry = senderSessionId === undefined ? undefined : subagentDescendants.get(senderSessionId)
-    if (entry !== undefined && entry.settled !== true) {
-      entry.settled = true
-      deps.emit({
-        kind: 'subagent.finished',
-        agentSessionId: entry.agentSessionId,
-        parentSessionId: activeSession?.sessionId ?? entry.parentSessionId,
-        name: entry.name,
-        ...(entry.label === undefined ? {} : { label: entry.label }),
-        ...(summary === undefined ? {} : { summary }),
-        ...(closingText === undefined ? {} : { closingText }),
-        ...(stopReason === undefined ? {} : { stopReason }),
-      })
+    if (entry !== undefined) {
+      let duplicate = false
+      const messageId = message.id !== undefined && message.id !== '' ? message.id : undefined
+      if (messageId !== undefined) {
+        const seen = entry.seenSettleIds ?? (entry.seenSettleIds = [])
+        duplicate = seen.includes(messageId)
+        if (!duplicate) {
+          seen.push(messageId)
+          if (seen.length > MAX_TRACKED_SETTLE_IDS) seen.shift()
+        }
+        entry.lastNoIdSettleKey = undefined
+      } else {
+        // Without a message id, merge only an adjacent repeat and let child
+        // turn boundaries break the window so identical later rounds still emit.
+        const key = `${summary ?? ''}\u0000${stopReason ?? ''}\u0000${closingText ?? ''}`
+        duplicate = entry.lastNoIdSettleKey === key
+        entry.lastNoIdSettleKey = key
+      }
+      if (!duplicate) {
+        deps.emit({
+          kind: 'subagent.finished',
+          agentSessionId: entry.agentSessionId,
+          parentSessionId: activeSession?.sessionId ?? entry.parentSessionId,
+          name: entry.name,
+          ...(entry.label === undefined ? {} : { label: entry.label }),
+          ...(summary === undefined ? {} : { summary }),
+          ...(closingText === undefined ? {} : { closingText }),
+          ...(stopReason === undefined ? {} : { stopReason }),
+        })
+      }
     }
     deps.emit({
       kind: 'turn.notice',
@@ -585,6 +652,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       return
     }
     if (event.type === 'turn/start') {
+      descendant.lastNoIdSettleKey = undefined
       deps.emit({
         kind: 'subagent.turn.started',
         agentSessionId: sessionId,
@@ -593,6 +661,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       return
     }
     if (event.type === 'turn/end') {
+      descendant.lastNoIdSettleKey = undefined
       const mapped = mapTurnEndReason(data?.reason)
       deps.emit({
         kind: 'subagent.turn.finished',
@@ -1045,6 +1114,67 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       deps.clearPending?.(params.sessionId)
       await active.agent.whenIdle()
       return { cancelled: true }
+    },
+
+    async agentSend(params) {
+      const active = requireActive(params.sessionId)
+      const entry = requireTreeDescendant(active, params.agentSessionId)
+      if (entry.mode !== 'continuable') {
+        throw new ProtocolError(
+          'SUBAGENT_NOT_CONTINUABLE',
+          `Subagent ${entry.name} is ${entry.mode} and cannot receive messages`,
+        )
+      }
+      if (typeof params.text !== 'string' || params.text.trim() === '') {
+        throw new ProtocolError('INVALID_PARAMS', 'Subagent message text must not be empty')
+      }
+      if (params.delivery !== 'queue' && params.delivery !== 'steer') {
+        throw new ProtocolError('INVALID_PARAMS', 'Subagent delivery must be queue or steer')
+      }
+      const subagents = requireSubagentControl(ctx)
+      const controller = new AbortController()
+      let timer: ReturnType<typeof setTimeout> | undefined
+      const timeout = new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          // Reject before aborting: DSH rejects the prompt synchronously from
+          // its abort listener with gateway/cancelled, which must not mask the timeout.
+          reject(
+            new ProtocolError(
+              'SUBAGENT_SEND_TIMEOUT',
+              `Subagent ${entry.name} did not accept the message within ${SUBAGENT_SEND_TIMEOUT_MS}ms`,
+            ),
+          )
+          controller.abort()
+        }, SUBAGENT_SEND_TIMEOUT_MS)
+      })
+      try {
+        const receipt = await Promise.race([
+          subagents.prompt({
+            requestId: randomUUID(),
+            childSessionId: params.agentSessionId,
+            delivery: params.delivery,
+            content: [{ type: 'text', text: params.text }],
+          }, controller.signal),
+          timeout,
+        ])
+        return { messageId: receipt.messageId }
+      } catch (error) {
+        throw mapSubagentControlError(error)
+      } finally {
+        if (timer !== undefined) clearTimeout(timer)
+      }
+    },
+
+    async agentInterrupt(params) {
+      const active = requireActive(params.sessionId)
+      requireTreeDescendant(active, params.agentSessionId)
+      const subagents = requireSubagentControl(ctx)
+      try {
+        subagents.interruptByUser(params.agentSessionId)
+        return { accepted: true }
+      } catch (error) {
+        throw mapSubagentControlError(error)
+      }
     },
 
     async dispose() {
