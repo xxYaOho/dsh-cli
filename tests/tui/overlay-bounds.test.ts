@@ -146,6 +146,11 @@ test('DshEditor quote box renders within narrow widths (T9)', () => {
   for (const w of NARROW_WIDTHS) {
     assertLinesFit(ed.render(w), w, `quote box @${w}`)
   }
+  ed.setQuoteMode(null)
+  ed.setText('! echo 一段本地 Shell 命令')
+  for (const w of [...NARROW_WIDTHS, 27, 28, 58]) {
+    assertLinesFit(ed.render(w), w, `shell box @${w}`)
+  }
 })
 
 test('drawerWidthFor covers the three width ranges and never exceeds the terminal', () => {

@@ -35,6 +35,8 @@ async function createHarness(opts: {
   shellTimeoutMs?: number
   engineOptions?: ConstructorParameters<typeof MockEngine>[0]
   resumeTurns?: HistoryTurn[]
+  presetFiles?: string[]
+  readClipboard?: () => string
 } = {}) {
   const cwd = opts.cwd ?? process.cwd()
   const mt = new MemoryTerminal(120, 32, false)
@@ -62,6 +64,8 @@ async function createHarness(opts: {
     shell: '/bin/sh',
     shellEnv: { ...process.env, SHELL: '/bin/sh' },
     ...(opts.shellTimeoutMs !== undefined ? { shellTimeoutMs: opts.shellTimeoutMs } : {}),
+    ...(opts.presetFiles !== undefined ? { presetFiles: opts.presetFiles } : {}),
+    ...(opts.readClipboard !== undefined ? { readClipboard: opts.readClipboard } : {}),
   })
   app.start()
   app.tui.renderNow()
@@ -94,6 +98,20 @@ function hintPlain(app: DshTuiApp): string {
 
 async function waitForTranscript(app: DshTuiApp, needle: string, timeoutMs = 4000): Promise<void> {
   await waitFor(() => transcriptPlain(app).includes(needle), timeoutMs, `transcript to include ${needle}`)
+}
+
+function editorPlain(app: DshTuiApp, width = 80): string[] {
+  return app.editor.render(width).map((line) => stripTerminalSequences(line))
+}
+
+function hasShellFrame(app: DshTuiApp, width = 80): boolean {
+  const lines = editorPlain(app, width)
+  return (
+    lines[0] !== undefined &&
+    lines[0].startsWith('╭─ Shell ') &&
+    lines.at(-1)?.startsWith('╰') === true &&
+    lines.some((line) => line.startsWith('│') && line.endsWith('│'))
+  )
 }
 
 test('bang shell: executes locally in session cwd, never sends a model turn, and shows exit status', async () => {
@@ -909,6 +927,262 @@ test('bang shell: keys during the shell cleanup window are consumed, clear the l
     releaseTurn()
     await h.app.dispose()
     fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shell input frame: leading ! toggles the frame and submitting or deleting the prefix restores the normal editor', async () => {
+  const h = await createHarness({ locale: 'en' })
+  try {
+    h.mt.emitInput('!')
+    assert.equal(h.app.editor.getText(), '!')
+    assert.equal(h.app.editor.isShellInputMode(), true)
+    assert.equal(hasShellFrame(h.app), true)
+
+    h.mt.emitInput('\x7f')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+
+    for (const ch of '!echo frame-ok') h.mt.emitInput(ch)
+    assert.equal(h.app.editor.getText(), '!echo frame-ok')
+    assert.equal(hasShellFrame(h.app), true)
+    h.mt.emitInput('\r')
+    await waitForTranscript(h.app, 'exit 0')
+    assert.ok(transcriptPlain(h.app).includes('frame-ok'))
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+    assert.equal(h.engine.sentTurns.length, 0)
+
+    h.app.editor.setText('  !echo ws')
+    assert.equal(hasShellFrame(h.app), true)
+    h.app.editor.handleInput('\x01')
+    h.app.editor.handleInput('\x1b[C')
+    h.app.editor.handleInput('\x1b[C')
+    h.app.editor.handleInput('\x1b[3~')
+    assert.equal(h.app.editor.getText(), '  echo ws')
+    assert.equal(hasShellFrame(h.app), false)
+
+    h.app.editor.setText('!')
+    h.mt.emitInput('\r')
+    assert.ok(hintPlain(h.app).includes('Usage: ! <command>'))
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+    assert.equal(h.engine.sentTurns.length, 0)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('shell input frame: Esc closes completion below the frame first, then clears the draft without cancelling a running turn', async () => {
+  let cancelCalls = 0
+  const h = await createHarness({
+    locale: 'en',
+    presetFiles: ['src/index.ts', 'README.md'],
+    driver: async (ctx) => {
+      await new Promise<void>((resolve) => {
+        ctx.signal.addEventListener('abort', () => resolve(), { once: true })
+      })
+    },
+  })
+  const originalCancel = h.engine.cancelTurn.bind(h.engine)
+  h.engine.cancelTurn = async (params) => {
+    cancelCalls += 1
+    return originalCancel(params)
+  }
+  try {
+    await h.app.submitPrompt('long running turn')
+    assert.equal(h.app.isRunning, true)
+    for (const ch of '! cat @src') h.app.editor.handleInput(ch)
+    await waitFor(() => h.app.editor.isShowingAutocomplete(), 1500, 'completion menu')
+    const menuFrame = editorPlain(h.app)
+    const bottomIdx = menuFrame.findIndex((line) => line.startsWith('╰'))
+    assert.ok(bottomIdx >= 0, menuFrame.join('\n'))
+    assert.ok(
+      menuFrame.slice(bottomIdx + 1).some((line) => line.includes('src/index.ts')),
+      menuFrame.join('\n'),
+    )
+
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.editor.isShowingAutocomplete(), false)
+    assert.equal(h.app.editor.getText(), '! cat @src', 'first Esc closes only the completion menu')
+    assert.equal(hasShellFrame(h.app), true)
+
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.editor.getText(), '', 'second Esc clears the shell draft')
+    assert.equal(hasShellFrame(h.app), false)
+    assert.equal(h.app.isRunning, true, 'clearing the shell draft must not cancel the model turn')
+    assert.equal(cancelCalls, 0)
+
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning, 3000, 'turn cancelled by next Esc')
+    assert.equal(cancelCalls, 1)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('shell input frame: Esc interrupts an active shell command before clearing a shell draft', async () => {
+  const h = await createHarness({ locale: 'en' })
+  try {
+    await h.app.submitPrompt('! sleep 5')
+    await waitForTranscript(h.app, 'running')
+    h.app.editor.setText('! echo draft-kept')
+    h.mt.emitInput('\x1b')
+    await waitForTranscript(h.app, 'interrupted')
+    assert.equal(h.app.editor.getText(), '! echo draft-kept')
+    assert.equal(hasShellFrame(h.app), true)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('shell input frame: Quote Mode takes precedence and restores a ! draft with the frame', async () => {
+  const h = await createHarness({ locale: 'en', readClipboard: () => 'quoted text' })
+  try {
+    h.app.editor.setText('! echo draft-before-quote')
+    assert.equal(hasShellFrame(h.app), true)
+
+    h.mt.emitInput('\x0c')
+    assert.equal(h.app.isQuoteModeActive, true)
+    let plain = editorPlain(h.app)
+    assert.ok(plain[0]?.includes('Quote #1'), plain[0])
+    assert.ok(!plain.some((line) => line.includes('Shell')), 'Quote Mode must win while active')
+
+    h.app.editor.setText('! note')
+    plain = editorPlain(h.app)
+    assert.ok(plain[0]?.includes('Quote #1'))
+    assert.ok(!plain.some((line) => line.includes('Shell')), '! comment inside Quote Mode keeps quote styling')
+
+    h.mt.emitInput('\r')
+    assert.equal(h.app.isQuoteModeActive, false)
+    assert.equal(h.app.quoteStore.items[0]?.comment, '! note')
+    assert.equal(h.app.editor.getText(), '! echo draft-before-quote')
+    assert.equal(hasShellFrame(h.app), true, 'restored ! draft returns to the shell frame')
+    assert.equal(h.engine.sentTurns.length, 0)
+  } finally {
+    await h.app.dispose()
+  }
+})
+
+test('shell input frame: image placeholders stay atomic inside the frame and history recall toggles back to it', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsc-shell-frame-img-'))
+  const shot = path.join(dir, 'shot one.png')
+  fs.writeFileSync(
+    shot,
+    Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==',
+      'base64',
+    ),
+  )
+  const h = await createHarness({ locale: 'en', cwd: dir })
+  try {
+    h.app.editor.handleInput(`\x1b[200~! cat ${shot.replace(/ /g, '\\ ')}\x1b[201~`)
+    assert.equal(h.app.editor.getText(), '! cat [image-1]')
+    assert.equal(hasShellFrame(h.app), true)
+    const frame = editorPlain(h.app)
+    assert.ok(frame.some((line) => line.includes('! cat [image-1]')), frame.join('\n'))
+    assert.ok(!frame.join('\n').includes(shot))
+
+    h.app.editor.handleInput('\x1b[D')
+    assert.equal(h.app.editor.getCursor().col, '! cat '.length)
+    h.app.editor.handleInput('\x1b[C')
+    assert.equal(h.app.editor.getCursor().col, '! cat [image-1]'.length)
+    h.app.editor.handleInput('\x7f')
+    assert.equal(h.app.editor.getText(), '! cat ')
+    h.app.editor.handleInput('\x1f')
+    assert.equal(h.app.editor.getText(), '! cat [image-1]')
+    assert.ok(editorPlain(h.app).some((line) => line.includes('! cat [image-1]')))
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+
+    h.app.editor.setText('! echo history-one')
+    h.mt.emitInput('\r')
+    await waitForTranscript(h.app, 'exit 0')
+    assert.ok(transcriptPlain(h.app).includes('history-one'))
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(hasShellFrame(h.app), false)
+
+    h.app.editor.handleInput('\x1b[A')
+    assert.equal(h.app.editor.getText(), '! echo history-one')
+    assert.equal(h.app.editor.isShellInputMode(), true)
+    assert.equal(hasShellFrame(h.app), true)
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.editor.getText(), '')
+
+    await h.app.submitPrompt('plain history prompt')
+    await waitFor(() => h.engine.sentTurns.length === 1 && !h.app.isRunning, 2000, 'plain turn done')
+    h.app.editor.handleInput('\x1b[A')
+    assert.equal(h.app.editor.getText(), 'plain history prompt')
+    assert.equal(hasShellFrame(h.app), false)
+    h.app.editor.handleInput('\x1b[A')
+    assert.equal(h.app.editor.getText(), '! echo history-one')
+    assert.equal(hasShellFrame(h.app), true)
+  } finally {
+    await h.app.dispose()
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('shell input frame: an active approval card owns Esc while preserving the framed draft', async () => {
+  let releaseApproval!: () => void
+  const approvalGate = new Promise<void>((resolve) => {
+    releaseApproval = resolve
+  })
+  const h = await createHarness({
+    locale: 'en',
+    driver: async (ctx) => {
+      await approvalGate
+      await ctx.requestApproval({ toolName: 'bash', reason: 'need permission' }).catch(() => {})
+    },
+  })
+  try {
+    await h.app.submitPrompt('trigger approval with draft')
+    h.app.editor.setText('! echo draft-during-card')
+    assert.equal(hasShellFrame(h.app), true)
+    releaseApproval()
+    await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000, 'approval card')
+    assert.notEqual(h.app.tui.getFocusedComponent(), h.app.editor, 'approval card steals input focus')
+    assert.equal(h.app.editor.getText(), '! echo draft-during-card')
+    const cardEditor = editorPlain(h.app)
+    assert.equal(cardEditor.length, 1, 'card band collapses the editor to one row')
+    assert.ok(cardEditor[0]?.startsWith('╭─ Shell '), cardEditor[0])
+
+    h.mt.emitInput('x')
+    assert.equal(h.app.editor.getText(), '! echo draft-during-card', 'card owns keys while active')
+    h.mt.emitInput('\x1b')
+    await waitFor(() => !h.app.isRunning && !h.app.hasActiveCard(), 2000, 'card cancelled')
+    assert.equal(h.app.editor.getText(), '! echo draft-during-card', 'Esc cancels the card, not the draft')
+    assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
+    assert.equal(hasShellFrame(h.app), true)
+  } finally {
+    releaseApproval()
+    await h.app.dispose()
+  }
+})
+
+test('shell input frame: terminal color scheme reports drive the editor frame palette and keep a plain bottom border', async () => {
+  const h = await createHarness({ locale: 'en' })
+  try {
+    h.app.editor.setText('! echo colors')
+    assert.equal(editorPlain(h.app).at(-1), `╰${'─'.repeat(78)}╯`)
+    assert.ok(!editorPlain(h.app).some((line) => line.includes('Enter run command') || line.includes('Esc cancel')))
+
+    h.mt.emitInput('\x1b[?997;1n')
+    h.app.tui.renderNow()
+    assert.ok(h.app.editor.render(80)[0]?.includes('38;2;255;46;136'), 'dark report selects dark border token')
+    h.mt.emitInput('\x1b[?997;2n')
+    h.app.tui.renderNow()
+    const lightTop = h.app.editor.render(80)[0] ?? ''
+    assert.ok(lightTop.includes('38;2;201;24;110'), 'light report selects the light border token')
+    assert.ok(!lightTop.includes('38;2;255;46;136'), 'dark border token is not painted after a light report')
+    h.mt.emitInput('\x1b[?997;1n')
+    h.app.tui.renderNow()
+    assert.ok(h.app.editor.render(80)[0]?.includes('38;2;255;46;136'), 'dark report switches back')
+  } finally {
+    await h.app.dispose()
   }
 })
 

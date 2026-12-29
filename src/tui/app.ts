@@ -340,6 +340,7 @@ export class DshTuiApp {
 
     this.editor = new DshEditor(this.tui, editorTheme, {
       paddingX: 1,
+      appearance: this.appearance,
       rewriteImagePaths: (text) => this.rewriteLiveImagePaths(text),
     })
     this.quoteStore.onChange = () => {
@@ -1007,6 +1008,11 @@ export class DshTuiApp {
         return { consume: true }
       }
       if (this.cancelActiveShellCommand()) {
+        return { consume: true }
+      }
+      if (this.editor.isShellInputMode()) {
+        this.editor.setText('')
+        this.scheduleRender()
         return { consume: true }
       }
       if (this.runningState) {
@@ -2319,6 +2325,7 @@ export class DshTuiApp {
       this.scheduleRender()
       return
     }
+    this.editor.addToHistory(`! ${command}`)
     if (this.activeShell) {
       this.shellQueue.push(command)
       this.hintBar.setHint(t('queuedHint', { count: this.shellQueue.length }))
@@ -2746,6 +2753,7 @@ export class DshTuiApp {
     if (this.appearance === appearance) return
     this.appearance = appearance
     this.drawer.setAppearance(appearance)
+    this.editor.setAppearance(appearance)
     this.tui.invalidate()
     this.tui.requestRender()
   }

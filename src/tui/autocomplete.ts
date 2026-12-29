@@ -17,7 +17,13 @@ import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { QuoteCaptureSource } from './clipboard.js'
 import type { ImagePathRewriteResult } from './image-input.js'
 import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
-import { BRAND_PRIMARY_HEX, paint, paintTruecolor } from './theme.js'
+import {
+  BRAND_PRIMARY_HEX,
+  akiraMagenta,
+  paint,
+  paintTruecolor,
+  type AppAppearance,
+} from './theme.js'
 
 // Type-only guard: SkillCatalogEntry lives in protocol/types, not pi-tui.
 export interface SkillSuggestionSource {
@@ -297,6 +303,8 @@ export class DshAutocompleteProvider implements AutocompleteProvider {
 export interface DshEditorOptions extends EditorOptions {
   /** Map raw image paths in editor text to placeholders while preserving cursor position and undo state. */
   rewriteImagePaths?: (text: string) => ImagePathRewriteResult
+  /** Terminal color scheme used by the shell input frame palette. */
+  appearance?: AppAppearance
 }
 
 export interface QuoteEditorMode {
@@ -372,12 +380,14 @@ export class DshEditor extends Editor {
   private maxAutocompleteRows: number
   private maxTotalRows: number
   private quoteMode: QuoteEditorMode | null = null
+  private shellFrameAppearance: AppAppearance
   private readonly rewriteImagePaths?: (text: string) => ImagePathRewriteResult
   onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
     this.rewriteImagePaths = options?.rewriteImagePaths
+    this.shellFrameAppearance = options?.appearance ?? 'dark'
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
     this.maxTotalRows = 13
@@ -444,6 +454,17 @@ export class DshEditor extends Editor {
     return this.quoteMode !== null
   }
 
+  /** True when the editor draft is a local `!` shell command (Quote Mode takes precedence). */
+  isShellInputMode(): boolean {
+    return this.quoteMode === null && /^\s*!/.test(this.getText())
+  }
+
+  setAppearance(appearance: AppAppearance): void {
+    if (this.shellFrameAppearance === appearance) return
+    this.shellFrameAppearance = appearance
+    this.tui.requestRender()
+  }
+
   private get internals(): EditorInternals {
     return this as unknown as EditorInternals
   }
@@ -488,6 +509,64 @@ export class DshEditor extends Editor {
     if (!this.internals.applySelectedCompletion()) return 'none'
     this.onChange?.(this.getText())
     return inferItemKind(selected) === 'cmd' ? 'submit' : 'applied'
+  }
+
+  private renderShellBox(width: number): string[] {
+    const w = Math.max(1, Math.floor(width))
+    const palette = akiraMagenta[this.shellFrameAppearance]
+    const border = (s: string) => paintTruecolor(s, { color: palette.border })
+    const innerW = Math.max(1, w - 2)
+    const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
+
+    const titleFitted = truncateToWidth(' Shell ', Math.max(1, innerW - 2), '…')
+    const titleStyled = paintTruecolor(titleFitted, {
+      color: palette.titleFg,
+      bg: palette.titleBg,
+      bold: true,
+    })
+    const topRightDashes = Math.max(0, innerW - 1 - visibleWidth(titleFitted))
+    const topLine = `${border('╭─')}${titleStyled}${border(`${'─'.repeat(topRightDashes)}╮`)}`
+
+    const bottomLine = border(`╰${'─'.repeat(innerW)}╯`)
+
+    // Keep at least 2 layout columns inside the frame; pi-tui's word wrap
+    // recurses on a single wide grapheme when the available width is 1.
+    const safeRenderWidth = Math.max(innerW, this.getPaddingX() * 2 + 2)
+    const all = [...super.render(safeRenderWidth)]
+    const autoCount = this.isShowingAutocomplete()
+      ? Math.max(0, Math.min(this.internals.renderedAutocompleteHeight, all.length))
+      : 0
+    const rawBody = autoCount > 0 ? all.slice(0, all.length - autoCount) : all
+    const autoLines = autoCount > 0 ? all.slice(all.length - autoCount) : []
+    const editorInner = rawBody.length >= 2 ? rawBody.slice(1, -1) : rawBody
+
+    let boxRows: string[]
+    if (bodyLimit <= 1) {
+      boxRows = [truncateToWidth(topLine, w, '')]
+    } else if (bodyLimit === 2) {
+      boxRows = [truncateToWidth(topLine, w, ''), truncateToWidth(bottomLine, w, '')]
+    } else {
+      const editorBudget = Math.max(1, bodyLimit - 2)
+      let chosenEditor = editorInner
+      if (editorInner.length > editorBudget) {
+        let cursorIdx = editorInner.findIndex((l) => l.includes(CURSOR_MARKER))
+        if (cursorIdx === -1) cursorIdx = editorInner.length - 1
+        const maxStart = Math.max(0, editorInner.length - editorBudget)
+        const start = Math.max(0, Math.min(maxStart, cursorIdx - Math.floor(editorBudget / 2)))
+        chosenEditor = editorInner.slice(start, start + editorBudget)
+      }
+      const wrappedRows = chosenEditor.map(
+        (line) => `${border('│')}${padVisibleRight(line, innerW)}${border('│')}`,
+      )
+      boxRows = [topLine, ...wrappedRows, bottomLine].slice(0, this.maxTotalRows)
+    }
+
+    const result = [...boxRows]
+    const autoAllowed = Math.max(0, Math.min(this.maxAutocompleteRows, this.maxTotalRows - result.length))
+    if (autoAllowed > 0 && autoLines.length > 0) {
+      result.push(...autoLines.slice(0, autoAllowed))
+    }
+    return result.map((l) => truncateToWidth(l, w, ''))
   }
 
   private renderQuoteBox(width: number): string[] {
@@ -581,6 +660,7 @@ export class DshEditor extends Editor {
     const w = Math.max(1, Math.floor(width))
     if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
     if (this.quoteMode !== null) return this.renderQuoteBox(w)
+    if (this.isShellInputMode()) return this.renderShellBox(w)
 
     const all = [...super.render(width)]
     const autoCount = this.isShowingAutocomplete()

@@ -54,6 +54,16 @@ export const BRAND_PRIMARY_HEX = '#3377ff'
 
 export type AppAppearance = 'dark' | 'light'
 
+// Akira magenta tokens for the `!` shell input frame, tuned separately for
+// dark and light terminal surfaces so the full border stays legible.
+export const akiraMagenta: Record<
+  AppAppearance,
+  { border: string; titleFg: string; titleBg: string }
+> = {
+  dark: { border: '#ff2e88', titleFg: '#1b0b14', titleBg: '#ff2e88' },
+  light: { border: '#c9186e', titleFg: '#ffffff', titleBg: '#c9186e' },
+}
+
 // Drawer surface tokens: a subtle shift from the common terminal background in both
 // schemes, so the overlay reads as a layer without fighting the terminal palette.
 export const drawerBg: Record<AppAppearance, string> = {

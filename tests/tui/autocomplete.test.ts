@@ -15,7 +15,7 @@ import {
   scanWorkspaceFiles,
 } from '../../dist/tui/autocomplete.js'
 import { parseUserInput } from '../../dist/tui/input-parser.js'
-import { editorTheme } from '../../dist/tui/theme.js'
+import { editorTheme, type AppAppearance } from '../../dist/tui/theme.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
 
@@ -33,10 +33,13 @@ const SKILLS = [
   { name: 'plan-thing', description: 'Custom plan skill' },
 ]
 
-function createHarness() {
+function createHarness(options: { appearance?: AppAppearance } = {}) {
   const mt = new MemoryTerminal(80, 30)
   const tui = new TuiMainScreen(mt)
-  const ed = new DshEditor(tui, editorTheme, { paddingX: 1 })
+  const ed = new DshEditor(tui, editorTheme, {
+    paddingX: 1,
+    ...(options.appearance !== undefined ? { appearance: options.appearance } : {}),
+  })
   const provider = new DshAutocompleteProvider({
     cwd: '/nonexistent-not-scanned',
     skills: SKILLS,
@@ -277,6 +280,113 @@ test('DshEditor external render limits cap editor rows and autocomplete rows', (
     assert.equal(h.ed.render(40).length, 1)
     h.ed.setRenderLimits({ maxEditorRows: 0, maxAutocompleteRows: 0 })
     assert.equal(h.ed.render(40).length, 0)
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('DshEditor shell input frame appears for leading !, uses Akira magenta dark/light tokens, and restores normal rows', () => {
+  const h = createHarness({ appearance: 'dark' })
+  try {
+    const normalBorder = renderedPlain(h.ed, 60)[0]
+    h.ed.setText('echo hello')
+    assert.equal(h.ed.isShellInputMode(), false)
+    assert.equal(renderedPlain(h.ed, 60)[0], normalBorder)
+
+    h.ed.setText('! echo hello')
+    assert.equal(h.ed.isShellInputMode(), true)
+    const box = renderedPlain(h.ed, 60)
+    assert.ok(box[0]?.startsWith('╭─ Shell ') && box[0]?.endsWith('╮'), box[0])
+    assert.ok(box.some((l) => l.startsWith('│') && l.endsWith('│') && l.includes('! echo hello')))
+    assert.equal(box.at(-1), `╰${'─'.repeat(58)}╯`, 'bottom border stays a plain magenta rule')
+
+    for (const draft of ['  !ls', '\t! pwd']) {
+      h.ed.setText(draft)
+      assert.equal(h.ed.isShellInputMode(), true, `expected shell input mode for ${JSON.stringify(draft)}`)
+    }
+    for (const draft of ['hello ! world', '!', '']) {
+      h.ed.setText(draft)
+      assert.equal(
+        h.ed.isShellInputMode(),
+        draft === '!',
+        `shell input mode mismatch for ${JSON.stringify(draft)}`,
+      )
+    }
+    h.ed.setText('hello ! world')
+    assert.ok(!renderedPlain(h.ed, 60).some((l) => l.includes('Shell')))
+
+    h.ed.setText('! echo hello')
+    const darkTop = h.ed.render(60)[0] ?? ''
+    assert.ok(darkTop.includes('38;2;255;46;136'), 'dark border uses Akira magenta #ff2e88')
+    assert.ok(darkTop.includes('48;2;255;46;136'), 'dark title badge background uses #ff2e88')
+    assert.ok(darkTop.includes('38;2;27;11;20'), 'dark title foreground')
+
+    h.ed.setAppearance('light')
+    const lightTop = h.ed.render(60)[0] ?? ''
+    assert.ok(lightTop.includes('38;2;201;24;110'), 'light border uses #c9186e')
+    assert.ok(lightTop.includes('48;2;201;24;110'), 'light title badge background uses #c9186e')
+    assert.ok(lightTop.includes('38;2;255;255;255'), 'light title foreground')
+    assert.ok(!lightTop.includes('38;2;255;46;136'), 'light frame must not keep the dark border token')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('DshEditor shell input frame fits narrow widths and respects row limits', () => {
+  const h = createHarness({ appearance: 'dark' })
+  try {
+    h.ed.setText('! echo hi')
+    for (const width of [1, 2, 4, 10, 19, 20, 27, 28, 40, 54, 58, 80]) {
+      for (const line of h.ed.render(width)) {
+        assert.ok(visibleWidth(line) <= width, `shell frame overflow ${visibleWidth(line)} > ${width}`)
+      }
+    }
+    for (const width of [40, 80]) {
+      const lines = renderedPlain(h.ed, width)
+      assert.equal(lines.at(-1), `╰${'─'.repeat(width - 2)}╯`)
+    }
+
+    h.ed.setRenderLimits({ maxEditorRows: 1 })
+    assert.equal(h.ed.render(40).length, 1)
+    h.ed.setRenderLimits({ maxEditorRows: 2 })
+    assert.equal(h.ed.render(40).length, 2)
+    h.ed.setRenderLimits({ maxEditorRows: 3 })
+    h.ed.setText('! echo 1\necho 2\necho 3\necho 4')
+    const capped = renderedPlain(h.ed, 40)
+    assert.ok(capped.length <= 3, `expected <=3 rows, got ${capped.length}`)
+    assert.ok(capped[0]?.includes('Shell'))
+    assert.equal(capped.at(-1), `╰${'─'.repeat(38)}╯`)
+    assert.ok(capped.some((l) => l.includes('echo 4')), 'window keeps the cursor line visible')
+  } finally {
+    h.cleanup()
+  }
+})
+
+test('DshEditor shell input frame keeps the autocomplete menu below the box within row limits', async () => {
+  const h = createHarness()
+  try {
+    typeText(h.ed, '! cat @src')
+    await wait(40)
+    assert.equal(h.ed.isShowingAutocomplete(), true)
+    h.ed.setRenderLimits({ maxEditorRows: 8, maxAutocompleteRows: 2, maxTotalRows: 13 })
+    const plain = renderedPlain(h.ed, 80)
+    const bottomIdx = plain.findIndex((l) => l.startsWith('╰'))
+    assert.ok(bottomIdx >= 0, plain.join('\n'))
+    const menuLines = plain.slice(bottomIdx + 1)
+    assert.ok(menuLines.length > 0, 'autocomplete rows should render below the shell box')
+    assert.ok(menuLines.length <= 2, `autocomplete rows capped to 2, got ${menuLines.length}`)
+    assert.ok(
+      menuLines.some((l) => l.includes('src/index.ts') || l.includes('src/app.ts')),
+      menuLines.join('\n'),
+    )
+    assert.ok(plain[0]?.includes('Shell'))
+    for (const line of h.ed.render(80)) assert.ok(visibleWidth(line) <= 80)
+
+    h.ed.setRenderLimits({ maxEditorRows: 8, maxAutocompleteRows: 5, maxTotalRows: 4 })
+    const capped = renderedPlain(h.ed, 80)
+    assert.ok(capped.length <= 4, `expected <=4 total rows, got ${capped.length}`)
+    assert.ok(capped[0]?.includes('Shell'))
+    for (const line of h.ed.render(80)) assert.ok(visibleWidth(line) <= 80)
   } finally {
     h.cleanup()
   }

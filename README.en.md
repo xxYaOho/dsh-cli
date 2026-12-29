@@ -35,7 +35,7 @@ When a response is long and you want to comment on multiple excerpts without cop
 
 ### Local Shell Commands
 
-Start a message with `!` to run a command locally in the session working directory without sending it to the model. Output streams with status while running, shows the exit code when finished, folds long output with a `/shell` full-screen viewer, and can be interrupted with `Esc` or `Ctrl+C` when no card or overlay owns input focus. Completed commands and output are clearly tagged and added to the context of your next message for follow-up analysis.
+Start a message with `!` to run a command locally in the session working directory without sending it to the model. While the draft starts with `!`, the editor switches to a magenta `Shell` frame; delete the prefix or press `Esc` to clear the draft and return to the normal editor. Output streams with status while running, shows the exit code when finished, folds long output with a `/shell` full-screen viewer, and can be interrupted with `Esc` or `Ctrl+C` when no card or overlay owns input focus. Completed commands and output are clearly tagged and added to the context of your next message for follow-up analysis.
 
 ---
 
