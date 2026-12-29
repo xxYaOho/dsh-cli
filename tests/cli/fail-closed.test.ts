@@ -604,6 +604,37 @@ test('killProcessGroup refuses to signal when the identity verifier fails', { ti
   }
 })
 
+test('killProcessGroup recovers from a transient verifier failure while the signaled process exits', { timeout: 30_000 }, async () => {
+  const root = makeTempDir('dsc-kill-verify-transient-')
+  const tracker = makeProcessTracker()
+  try {
+    const slowExitScript = path.join(root, 'slow-exit.mjs')
+    fs.writeFileSync(
+      slowExitScript,
+      `import fs from 'node:fs'
+const [pidFile] = process.argv.slice(2)
+fs.writeFileSync(pidFile, String(process.pid))
+process.on('SIGTERM', () => setTimeout(() => process.exit(0), 80))
+setInterval(() => {}, 10_000)
+`,
+    )
+    const target = await spawnDetachedSleep(slowExitScript, path.join(root, 'transient.pid'), [])
+    tracker.track(target, true)
+    let checks = 0
+    const result = await killProcessGroup(target, 500, () => {
+      checks += 1
+      // Initial verification succeeds, then the dying process reports one
+      // transient identity read failure before the retry succeeds.
+      return checks !== 2
+    })
+    assert.equal(result, true)
+    assert.ok(checks >= 2)
+  } finally {
+    tracker.cleanup()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
 test('parseProcLocksFlockHolders matches only FLOCK holders on the target inode', () => {
   const content = [
     '1: FLOCK  ADVISORY  WRITE 12345 08:01:7864554 0 EOF',

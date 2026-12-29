@@ -321,6 +321,23 @@ async function settleGroupExit(): Promise<void> {
   await new Promise((r) => setTimeout(r, 5))
 }
 
+/**
+ * A verified target that just received SIGTERM can transiently fail identity
+ * checks while exiting (Linux clears /proc/<pid>/cmdline before the process
+ * becomes a zombie). Re-check briefly so a dying process is not reported as a
+ * live identity mismatch.
+ */
+async function recheckVerifyAfterSignal(
+  pgid: number,
+  verify: ProcessVerifier | undefined,
+): Promise<'recovered' | 'gone' | 'mismatch'> {
+  await new Promise((r) => setTimeout(r, 20))
+  if (!processGroupVerifyFailed(verify)) return 'recovered'
+  if (isProcessGroupAlive(pgid)) return 'mismatch'
+  await settleGroupExit()
+  return 'gone'
+}
+
 export async function killProcessGroup(
   pgid: number,
   sigtermGraceMs: number,
@@ -346,17 +363,16 @@ export async function killProcessGroup(
       return true
     }
     if (processGroupVerifyFailed(verify)) {
-      if (isProcessGroupAlive(pgid)) return false
-      await settleGroupExit()
-      return true
+      const outcome = await recheckVerifyAfterSignal(pgid, verify)
+      if (outcome === 'recovered') continue
+      return outcome === 'gone'
     }
     await new Promise((r) => setTimeout(r, 40))
   }
 
   if (processGroupVerifyFailed(verify)) {
-    if (isProcessGroupAlive(pgid)) return false
-    await settleGroupExit()
-    return true
+    const outcome = await recheckVerifyAfterSignal(pgid, verify)
+    if (outcome !== 'recovered') return outcome === 'gone'
   }
   try {
     process.kill(-pgid, 'SIGKILL')
@@ -399,11 +415,18 @@ export function killProcessGroupSync(
   }
   const deadline = Date.now() + Math.max(0, sigtermGraceMs)
   while (isProcessGroupAlive(pgid) && Date.now() < deadline) {
-    if (processGroupVerifyFailed(verify)) return !isProcessGroupAlive(pgid)
+    if (processGroupVerifyFailed(verify)) {
+      sleepSync(20)
+      if (!processGroupVerifyFailed(verify)) continue
+      return !isProcessGroupAlive(pgid)
+    }
     sleepSync(25)
   }
   if (isProcessGroupAlive(pgid)) {
-    if (processGroupVerifyFailed(verify)) return !isProcessGroupAlive(pgid)
+    if (processGroupVerifyFailed(verify)) {
+      sleepSync(20)
+      if (processGroupVerifyFailed(verify)) return !isProcessGroupAlive(pgid)
+    }
     try {
       process.kill(-pgid, 'SIGKILL')
     } catch (err) {
