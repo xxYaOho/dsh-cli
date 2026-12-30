@@ -1,13 +1,14 @@
 import { truncateToWidth, visibleWidth, type Component } from '@earendil-works/pi-tui'
 import type { RuntimeInitResult, StatusSnapshot } from '../protocol/types.js'
-import { paint, paintTruecolor, semantic } from './theme.js'
+import { formatHomePath, padVisibleRight } from './layout-utils.js'
+import { BRAND_BLUE_HEX, paint, paintTruecolor, semantic } from './theme.js'
 
 export type PixelCell = string | number | null
 export type LogoPixelMatrix = readonly (readonly PixelCell[])[]
 
 const LOGO_PALETTE: Readonly<Record<string, string>> = {
   '1': '#144bb8',
-  '2': '#3377ff',
+  '2': BRAND_BLUE_HEX,
   '3': '#80aaff',
   '4': '#b3ccff',
 }
@@ -78,11 +79,7 @@ export function renderLogoHalfBlocks(matrix: LogoPixelMatrix): string[] {
 }
 
 export function formatShortCwd(cwd: string, home = process.env.HOME ?? ''): string {
-  const normalized = cwd.replace(/\\/g, '/')
-  if (home && normalized.startsWith(home + '/')) {
-    return '~' + normalized.slice(home.length)
-  }
-  return normalized
+  return formatHomePath(cwd.replace(/\\/g, '/'), home)
 }
 
 export interface BannerHeaderOptions {
@@ -119,7 +116,7 @@ export class BannerHeader implements Component {
     this.logoRowCount = logoLines.length
     this.#logoWidth = logoLines.reduce((m, l) => Math.max(m, visibleWidth(l)), 0)
 
-    const line1 = `${paintTruecolor('DSH CLI', { color: '#3377ff', bold: true })} ${semantic.muted(`v${ver}`)}`
+    const line1 = `${paintTruecolor('DSH CLI', { color: BRAND_BLUE_HEX, bold: true })} ${semantic.muted(`v${ver}`)}`
     const line2 = semantic.muted(`DeepSeek Harness ${init.dshVersion}`)
     const effortSuffix = status.effort ? semantic.muted(` · ${formatEffortTitle(status.effort)}`) : ''
     const line4 = `${semantic.muted('Model:'.padEnd(LABEL_COL_WIDTH))}${paint(status.model, { bold: true })}${effortSuffix}`
@@ -162,7 +159,7 @@ export class BannerHeader implements Component {
     } else {
       const rightWidth = Math.max(1, innerWidth - this.#logoWidth - LOGO_GAP.length)
       const right = this.buildRightLines(rightWidth)
-      const padLogo = (l: string) => l + ' '.repeat(Math.max(0, this.#logoWidth - visibleWidth(l)))
+      const padLogo = (l: string) => padVisibleRight(l, this.#logoWidth)
       const rowCount = Math.max(this.#logoLines.length, right.length)
       const rightOffset = Math.floor((rowCount - right.length) / 2)
       out = []

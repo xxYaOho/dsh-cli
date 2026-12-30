@@ -42,6 +42,7 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     rows,
   }
   const panel = new SidebarPanel({
+    locale: 'en',
     getTurns: () => state.turns,
     isRunning: () => state.running,
     getRows: () => state.rows,
@@ -206,7 +207,7 @@ test('expanded tool details keep field order with vertical guide rail and empty-
   assert.ok(detailLines[0]?.startsWith('› ✓ edit ▾') && detailLines[0]?.includes('✓ done'), detailLines[0])
   assert.equal(detailLines[1], '│ status: ✓ done')
   assert.equal(detailLines[2], '│ argumentsJson:')
-  assert.equal(detailLines[3], '│   (未记录)')
+  assert.equal(detailLines[3], '│   (not recorded)')
   assert.equal(detailLines[4], '│ summary:')
   assert.equal(detailLines[5], '│   (empty)')
   assert.equal(detailLines[6], '│ error:')

@@ -1,4 +1,5 @@
 import { truncateToWidth } from '@earendil-works/pi-tui'
+import { createCopyTranslator, type CopyTranslator } from '../cli/i18n.js'
 import type { UiLocale } from '../protocol/locale.js'
 import type { QuoteReference } from '../protocol/types.js'
 
@@ -49,19 +50,12 @@ const ZH: Record<QuoteCopyKey, string> = {
 }
 
 export type QuoteCopyKeyName = QuoteCopyKey
-export type QuoteCopy = (key: QuoteCopyKey, params?: Record<string, string | number>) => string
+export type QuoteCopy = CopyTranslator<QuoteCopyKey>
 
-function interpolate(template: string, params?: Record<string, string | number>): string {
-  if (params === undefined) return template
-  return template.replace(/\{(\w+)\}/g, (match, name: string) => {
-    const value = params[name]
-    return value === undefined ? match : String(value)
-  })
-}
+const QUOTE_COPY = { en: EN, zh: ZH } as const
 
 export function getQuoteCopy(locale: UiLocale = 'en'): QuoteCopy {
-  const table = locale === 'zh' ? ZH : EN
-  return (key, params) => interpolate(table[key] ?? EN[key], params)
+  return createCopyTranslator<QuoteCopyKey>(QUOTE_COPY, locale)
 }
 
 export function quotePreviewLine(text: string, maxWidth: number): string {

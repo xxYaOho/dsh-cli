@@ -94,6 +94,7 @@ async function createHarness(opts: {
     terminal: mt,
     presetFiles: ['src/index.ts', 'src/tui/app.ts', 'README.md'],
     ...opts.appOptions,
+    locale: opts.appOptions?.locale ?? 'en',
   })
 
   const captured: string[] = []
@@ -163,6 +164,11 @@ function transcriptPlain(app: DshTuiApp, width = 120): string {
 
 function statusBarPlain(app: DshTuiApp): string {
   return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+}
+
+function statusBarBadgeRowPlain(app: DshTuiApp): string {
+  const row = app.statusBar.render(120)[0]
+  return row ? stripTerminalSequences(row) : ''
 }
 
 function hintBarPlain(app: DshTuiApp): string {
@@ -524,17 +530,20 @@ test('State machine: MAJOR M-4 plan queued -> committed via /plan, Shift+Tab cyc
   const h = await createHarness({ cols: 100, rows: 24, driver: slowDriver })
   try {
     // Plan badge hidden when off
-    assert.ok(!statusBarPlain(h.app).includes('plan'))
+    assert.ok(!statusBarBadgeRowPlain(h.app).includes('plan'))
 
     await h.app.submitPrompt('长轮次以排队 plan')
     assert.equal(h.app.isRunning, true)
     await h.app.submitPrompt('/plan')
     await waitFor(() => h.app.status.planPending === true, 2000, 'plan pending set via /plan command')
-    await waitFor(() => statusBarPlain(h.app).includes('plan(queued)'), 1000, 'status bar shows plan(queued)')
+    await waitFor(() => statusBarBadgeRowPlain(h.app).includes('plan(queued)'), 1000, 'status bar shows plan(queued)')
 
     await waitFor(() => !h.app.isRunning, 3000, 'turn finished')
     await waitFor(
-      () => h.app.status.planPending === false && !statusBarPlain(h.app).includes('queued') && statusBarPlain(h.app).includes('plan'),
+      () =>
+        h.app.status.planPending === false &&
+        !statusBarBadgeRowPlain(h.app).includes('queued') &&
+        statusBarBadgeRowPlain(h.app).includes('plan'),
       2000,
       'status.updated refreshed plan to committed on',
     )
@@ -543,7 +552,7 @@ test('State machine: MAJOR M-4 plan queued -> committed via /plan, Shift+Tab cyc
     // /plan toggles plan off and hides badge again
     await h.app.submitPrompt('/plan')
     await waitFor(() => h.app.status.planMode === false, 1000, '/plan toggles plan off')
-    assert.ok(!statusBarPlain(h.app).includes('plan'))
+    assert.ok(!statusBarBadgeRowPlain(h.app).includes('plan'))
 
     // Shift+Tab cycles workspace-write -> auto -> read-only -> workspace-write (never danger-full-access)
     assert.equal(h.app.status.permission, 'workspace-write')
@@ -577,7 +586,7 @@ test('State machine: Esc/Ctrl+C cancel running only, cancelling anti-reentry, id
     cols: 80,
     rows: 24,
     driver: slowDriver,
-    appOptions: { onRequestExit: () => { exitRequests++ } },
+    appOptions: { onRequestExit: () => { exitRequests++ }, locale: 'zh' },
   })
   const origCancel = h.engine.cancelTurn.bind(h.engine)
   h.engine.cancelTurn = async (params) => {
@@ -657,7 +666,7 @@ test('State machine: running Ctrl+C never exits; Esc during pending approval/que
 })
 
 test('Session lifecycle: /new appends divider keeping scrollback; /clear calls createSession and resets banner', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   let createCalls = 0
   const origCreate = h.engine.createSession.bind(h.engine)
   h.engine.createSession = async (params) => {
@@ -712,7 +721,7 @@ test('Commands & prefs: /resume truncation, /models & /effort overlays, /status 
     cols: 100,
     rows: 30,
     engineOptions: { initialHistory: { 'resume-me': makeHistoryTurns(25) } },
-    appOptions: { onSavePrefs: () => { savedPrefs++ } },
+    appOptions: { onSavePrefs: () => { savedPrefs++ }, locale: 'zh' },
   })
   try {
     await h.app.submitPrompt('/resume')
@@ -915,7 +924,7 @@ test('Disconnect: pending card closed, focus and idle restored, error and log pa
 })
 
 test('Benign RPC error containing "closed" does not trigger permanent disconnect', async () => {
-  const h = await createHarness({ cols: 80, rows: 24 })
+  const h = await createHarness({ cols: 80, rows: 24, appOptions: { locale: 'zh' } })
   try {
     h.engine.getMcpStatus = async () => {
       throw new Error('MCP transport stream closed remotely')
@@ -930,7 +939,7 @@ test('Benign RPC error containing "closed" does not trigger permanent disconnect
 })
 
 test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-dock pins input, and /mode switches preset with new session', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   try {
     // Bottom-dock layout fills viewport height (30 rows) with a fixed two-row status bar at bottom
     const initialLines = screenPlainFromTui(h.app)
@@ -1021,12 +1030,12 @@ test('process hint lives on the collapsed summary row and transient hints use th
     await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
     await h.flush()
     const collapsed = transcriptPlain(h.app)
-    assert.ok(collapsed.includes('⇧→ 过程'), 'completed summary row carries the drawer hint')
+    assert.ok(collapsed.includes('⇧→ process'), 'completed summary row carries the drawer hint')
     assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
     assert.ok(!statusBarPlain(h.app).includes('cache hit --'), 'unreported cache stays hidden in the bottom bar')
 
     await h.app.submitPrompt('/clear')
-    await waitFor(() => !transcriptPlain(h.app).includes('⇧→ 过程'), 2000, 'summary clears after /clear')
+    await waitFor(() => !transcriptPlain(h.app).includes('⇧→ process'), 2000, 'summary clears after /clear')
     await h.flush()
     assertScreenWidths(h.app, 100, 'after /clear')
     assertNoClear(h, 'process hint lifecycle')
@@ -1116,7 +1125,7 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
     assert.match(
       beforeInspector,
-      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ 过程/,
+      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ process/,
       beforeInspector,
     )
     assert.ok(!beforeInspector.includes('• Edited src/a.ts +1 -1'), 'live edit rows collapse into the summary')
@@ -1232,7 +1241,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
     h.mt.emitInput('x')
     await h.flush()
     const main = transcriptPlain(h.app, 140)
-    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ 过程'), main)
+    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ process'), main)
     assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded summary')
     assert.ok(!main.includes('• Edited src/a.ts +1 -1'), 'completed history rows stay folded')
     assert.ok(!main.includes('RESUME_SECRET_THINKING'))
@@ -1456,7 +1465,7 @@ test('Kitty key release events do not trigger accidental exit, double zoom toggl
   const h = await createHarness({
     cols: 80,
     rows: 24,
-    appOptions: { onRequestExit: () => { exitRequests++ } },
+    appOptions: { onRequestExit: () => { exitRequests++ }, locale: 'zh' },
   })
   try {
     // Single Ctrl+C press + Kitty key release must only show hint, never exit
@@ -1654,7 +1663,7 @@ test('AltScreen stream order & barriers: A -> thinking T -> B lands as A -> proc
 })
 
 test('AltScreen local cancel, send failure and running /status /mode flush pending deltas before terminal writes and never rebuild late blocks', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   try {
     // 1) requestCancelTurn local fallback (!res.cancelled) flushes buffered delta before closing segment
     h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'local-cancel-turn' })
@@ -1794,14 +1803,14 @@ test('AltScreen over-screen scrollBy(-10) pins bottom dock and background stream
     assert.equal(h.app.scrollView.scrollTop, readingTop, 'background stream must not pull scrolled-up viewport back to bottom')
 
     const screenText = screenPlainFromTui(h.app).join('\n')
-    assert.ok(screenText.includes('回到最新'), `scroll-to-end indicator visible while scrolled away:\n${screenText}`)
+    assert.ok(screenText.includes('To latest'), `scroll-to-end indicator visible while scrolled away:\n${screenText}`)
     const statusLast = (stripTerminalSequences(h.app.statusBar.render(100).at(-1) ?? '')).trimEnd()
     assert.equal((screenPlainFromTui(h.app).at(-1) ?? '').trimEnd(), statusLast, 'status bar bottom row still pinned while scrolled')
     assertNoClear(h, 'scrolled-up background streaming')
 
     h.app.scrollView.scrollToEnd()
     h.app.tui.renderNow()
-    assert.ok(!screenPlainFromTui(h.app).join('\n').includes('回到最新'), 'indicator disappears once back at bottom')
+    assert.ok(!screenPlainFromTui(h.app).join('\n').includes('To latest'), 'indicator disappears once back at bottom')
     h.app.handleEvent({ kind: 'turn.finished', turnId: 'scroll-stream-turn', reason: 'completed' })
   } finally {
     await h.close()
@@ -1855,6 +1864,7 @@ test('prefs save failure surfaces visible notice instead of silent catch (MINOR)
     cols: 100,
     rows: 30,
     appOptions: {
+      locale: 'zh',
       onSavePrefs: async () => {
         throw new Error('disk full simulate')
       },
@@ -1877,6 +1887,7 @@ test('prefs save synchronous throw also surfaces save-failure notice (gate NON-B
     cols: 100,
     rows: 30,
     appOptions: {
+      locale: 'zh',
       onSavePrefs: () => {
         throw new Error('sync disk read-only')
       },

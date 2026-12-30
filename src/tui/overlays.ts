@@ -30,7 +30,17 @@ import type {
   SessionListItem,
   WorktreeListResult,
 } from '../protocol/types.js'
-import { paint, paintTruecolor, semantic } from './theme.js'
+import { padFullLine } from './layout-utils.js'
+import {
+  BRAND_BLUE_HEX,
+  BRAND_CYAN_HEX,
+  EFFORT_MAX_HEX,
+  WHITE_HEX,
+  paint,
+  paintTruecolor,
+  semantic,
+} from './theme.js'
+import { createTuiCopy, resolveBuiltinModeDisplay, type TuiCopy, type TuiCopyKey } from './tui-copy.js'
 
 export const BOTTOM_LEFT_ANCHOR = 'bottom-left' as const
 
@@ -56,15 +66,9 @@ export function bottomLeftOverlayOptions(termWidth: number, maxHeight = 16): Ove
   }
 }
 
-const BRAND_BLUE = '#3377ff'
-const BRAND_CYAN = '#58a6ff'
-const EFFORT_MAX_COLOR = '#c084fc'
-
-function padFullLine(line: string, width: number): string {
-  const clipped = truncateToWidth(line, width, '')
-  const gap = Math.max(0, width - visibleWidth(clipped))
-  return gap > 0 ? clipped + ' '.repeat(gap) : clipped
-}
+const BRAND_BLUE = BRAND_BLUE_HEX
+const BRAND_CYAN = BRAND_CYAN_HEX
+const EFFORT_MAX_COLOR = EFFORT_MAX_HEX
 
 function fitLinesToWidth(lines: string[], width: number): string[] {
   const w = Math.max(1, Math.floor(width) || 1)
@@ -75,62 +79,32 @@ function buildRuleLine(width: number): string {
   return paintTruecolor('─'.repeat(Math.max(1, width)), { color: BRAND_BLUE })
 }
 
-function defaultEffortDescription(id: string, locale: UiLocale): string {
-  const key = id.trim().toLowerCase()
-  if (locale === 'zh') {
-    switch (key) {
-      case 'off':
-        return '关闭深度思考，直接快速响应。'
-      case 'minimal':
-        return '极轻推理，适合简单问答与即时编辑。'
-      case 'low':
-        return '轻量推理，适合简单任务与快速迭代。'
-      case 'medium':
-        return '均衡推理速度与深度，适合日常开发任务。'
-      case 'high':
-        return '深度推理，适合复杂排查、架构设计与多步任务。'
-      case 'xhigh':
-        return '超高推理预算，适合极具挑战性的复杂问题。'
-      case 'max':
-        return '最高推理深度，可能消耗更多 token 并增加耗时，建议仅用于最难任务。'
-      default:
-        return ''
-    }
-  }
-  switch (key) {
-    case 'off':
-      return 'Disable extended reasoning for immediate responses.'
-    case 'minimal':
-      return 'Minimal reasoning for simple Q&A and quick edits.'
-    case 'low':
-      return 'Light reasoning for simple tasks and quick iterations.'
-    case 'medium':
-      return 'Balanced speed and reasoning depth for everyday coding.'
-    case 'high':
-      return 'Deep reasoning for complex debugging and multi-step design.'
-    case 'xhigh':
-      return 'Extra-high reasoning budget for demanding engineering problems.'
-    case 'max':
-      return 'Maximum reasoning depth; may use more tokens and longer response time.'
-    default:
-      return ''
-  }
+const EFFORT_DESC_KEY_BY_ID: Readonly<Record<string, TuiCopyKey>> = {
+  off: 'effort.desc.off',
+  minimal: 'effort.desc.minimal',
+  low: 'effort.desc.low',
+  medium: 'effort.desc.medium',
+  high: 'effort.desc.high',
+  xhigh: 'effort.desc.xhigh',
+  max: 'effort.desc.max',
+}
+
+function defaultEffortDescription(id: string, t: TuiCopy): string {
+  const key = EFFORT_DESC_KEY_BY_ID[id.trim().toLowerCase()]
+  return key ? t(key) : ''
 }
 
 function renderEffortSliderBlock(
   efforts: readonly ReasoningEffortOption[],
   selectedIndex: number,
   width: number,
-  locale: UiLocale,
+  t: TuiCopy,
   compact: boolean,
 ): string[] {
   const indent = '  '
   const innerWidth = Math.max(16, width - 4)
   if (efforts.length === 0) {
-    const msg = locale === 'zh'
-      ? '当前模型不支持推理强度调节'
-      : 'Current model does not support reasoning effort'
-    return [padFullLine(`${indent}${semantic.muted(msg)}`, width)]
+    return [padFullLine(`${indent}${semantic.muted(t('effort.unsupportedMsg'))}`, width)]
   }
 
   const safeIdx = Math.max(0, Math.min(efforts.length - 1, selectedIndex))
@@ -155,8 +129,8 @@ function renderEffortSliderBlock(
   }
 
   // Row 1: Faster ... Smarter labels
-  const leftTag = locale === 'zh' ? 'Faster (更快)' : 'Faster'
-  const rightTag = locale === 'zh' ? 'Smarter (更深)' : 'Smarter'
+  const leftTag = t('effort.faster')
+  const rightTag = t('effort.smarter')
   const headerGap = Math.max(2, trackWidth - visibleWidth(leftTag) - visibleWidth(rightTag))
   const endpointLine = `${indent}${semantic.muted(leftTag)}${' '.repeat(headerGap)}${semantic.muted(rightTag)}`
 
@@ -193,7 +167,7 @@ function renderEffortSliderBlock(
   ]
 
   const activeEffort = efforts[safeIdx]
-  const desc = activeEffort?.description?.trim() || (activeEffort ? defaultEffortDescription(activeEffort.id, locale) : '')
+  const desc = activeEffort?.description?.trim() || (activeEffort ? defaultEffortDescription(activeEffort.id, t) : '')
   if (desc) {
     if (!compact) lines.push(padFullLine('', width))
     for (const wrapped of wrapTextWithAnsi(desc, innerWidth)) {
@@ -203,16 +177,15 @@ function renderEffortSliderBlock(
   return lines
 }
 
-function wrapPanel(
-  width: number,
-  opts: {
-    title: string
-    hint: string
-    warning?: string
-    body: string[]
-    compact?: boolean
-  },
-): string[] {
+interface PanelWrapOptions {
+  title: string
+  hint: string
+  warning?: string
+  body: string[]
+  compact?: boolean
+}
+
+function wrapPanelWithLayout(width: number, opts: PanelWrapOptions): { lines: string[]; bodyStart: number } {
   const w = Math.max(20, Math.floor(width))
   const out: string[] = [
     buildRuleLine(w),
@@ -225,39 +198,57 @@ function wrapPanel(
     }
   }
   if (!opts.compact) out.push(padFullLine('', w))
+  const bodyStart = out.length
   for (const line of opts.body) {
     out.push(padFullLine(line, w))
   }
   if (!opts.compact) out.push(padFullLine('', w))
   out.push(buildRuleLine(w))
-  return out
+  return { lines: out, bodyStart }
 }
 
-interface StackedChoice {
+function wrapPanel(width: number, opts: PanelWrapOptions): string[] {
+  return wrapPanelWithLayout(width, opts).lines
+}
+
+export interface PanelListItem {
   value: string
   label: string
   description?: string
+  meta?: string
   current?: boolean
   warning?: string
 }
 
-class KimiStackedListComponent implements SelectListLike {
+export interface PanelListOptions {
+  variant?: 'stacked' | 'compact'
+  maxVisible?: number
+  warning?: string
+}
+
+export class PanelListComponent implements SelectListLike {
   focused = false
   private selectedIndex = 0
-  private readonly items: readonly StackedChoice[]
+  private readonly items: readonly PanelListItem[]
+  private readonly variant: 'stacked' | 'compact'
+  private readonly maxVisible: number
+  private readonly panelWarning?: string
 
   constructor(
     private readonly title: string,
     private readonly hint: string,
-    items: readonly StackedChoice[],
+    items: readonly PanelListItem[],
     preselectValue: string | undefined,
     private readonly callbacks: {
-      onSelect: (choice: StackedChoice) => void
+      onSelect: (item: PanelListItem) => void
       onCancel: () => void
     },
-    private readonly panelWarning?: string,
+    options: PanelListOptions = {},
   ) {
     this.items = items
+    this.variant = options.variant ?? 'stacked'
+    this.maxVisible = Math.max(1, Math.floor(options.maxVisible ?? 8))
+    this.panelWarning = options.warning
     if (preselectValue !== undefined) {
       const idx = items.findIndex((i) => i.value === preselectValue)
       if (idx >= 0) this.selectedIndex = idx
@@ -267,10 +258,11 @@ class KimiStackedListComponent implements SelectListLike {
   getSelectedItem(): SelectItem | null {
     const cur = this.items[this.selectedIndex]
     if (!cur) return null
+    const desc = cur.description ?? cur.meta
     return {
       value: cur.value,
       label: cur.label,
-      ...(cur.description ? { description: cur.description } : {}),
+      ...(desc ? { description: desc } : {}),
     }
   }
 
@@ -306,6 +298,10 @@ class KimiStackedListComponent implements SelectListLike {
 
   render(width: number): string[] {
     const w = Math.max(20, Math.floor(width))
+    return fitLinesToWidth(this.variant === 'compact' ? this.renderCompact(w) : this.renderStacked(w), width)
+  }
+
+  private renderStacked(w: number): string[] {
     const descWidth = Math.max(16, w - 5)
     const body: string[] = []
 
@@ -331,89 +327,15 @@ class KimiStackedListComponent implements SelectListLike {
       }
     }
 
-    return fitLinesToWidth(wrapPanel(w, {
+    return wrapPanel(w, {
       title: this.title,
       hint: this.hint,
-      warning: this.panelWarning,
+      ...(this.panelWarning !== undefined ? { warning: this.panelWarning } : {}),
       body,
-    }), width)
-  }
-}
-
-interface CompactRowItem {
-  value: string
-  label: string
-  meta?: string
-  current?: boolean
-}
-
-class KimiCompactListComponent implements SelectListLike {
-  focused = false
-  private selectedIndex = 0
-  private readonly items: readonly CompactRowItem[]
-  private readonly maxVisible: number
-
-  constructor(
-    private readonly title: string,
-    private readonly hint: string,
-    items: readonly CompactRowItem[],
-    preselectValue: string | undefined,
-    private readonly callbacks: {
-      onSelect: (item: CompactRowItem) => void
-      onCancel: () => void
-    },
-    maxVisible = 8,
-  ) {
-    this.items = items
-    this.maxVisible = maxVisible
-    if (preselectValue !== undefined) {
-      const idx = items.findIndex((i) => i.value === preselectValue)
-      if (idx >= 0) this.selectedIndex = idx
-    }
+    })
   }
 
-  getSelectedItem(): SelectItem | null {
-    const cur = this.items[this.selectedIndex]
-    if (!cur) return null
-    return {
-      value: cur.value,
-      label: cur.label,
-      ...(cur.meta ? { description: cur.meta } : {}),
-    }
-  }
-
-  setSelectedIndex(index: number): void {
-    if (this.items.length === 0) return
-    this.selectedIndex = Math.max(0, Math.min(this.items.length - 1, index))
-  }
-
-  handleInput(data: string): void {
-    if (matchesKey(data, 'escape')) {
-      this.callbacks.onCancel()
-      return
-    }
-    if (matchesKey(data, 'up') || data === 'k') {
-      if (this.items.length > 0) {
-        this.selectedIndex = (this.selectedIndex - 1 + this.items.length) % this.items.length
-      }
-      return
-    }
-    if (matchesKey(data, 'down') || data === 'j') {
-      if (this.items.length > 0) {
-        this.selectedIndex = (this.selectedIndex + 1) % this.items.length
-      }
-      return
-    }
-    if (matchesKey(data, 'enter')) {
-      const cur = this.items[this.selectedIndex]
-      if (cur) this.callbacks.onSelect(cur)
-    }
-  }
-
-  invalidate(): void {}
-
-  render(width: number): string[] {
-    const w = Math.max(20, Math.floor(width))
+  private renderCompact(w: number): string[] {
     const count = this.items.length
     const start = Math.max(0, Math.min(count - this.maxVisible, this.selectedIndex - Math.floor(this.maxVisible / 2)))
     const slice = this.items.slice(start, start + this.maxVisible)
@@ -441,27 +363,29 @@ class KimiCompactListComponent implements SelectListLike {
       body.push(`   ${semantic.muted(`(${this.selectedIndex + 1}/${count})`)}`)
     }
 
-    return fitLinesToWidth(wrapPanel(w, {
+    return wrapPanel(w, {
       title: this.title,
       hint: this.hint,
       body,
-    }), width)
+    })
   }
 }
 
 class EffortSliderComponent implements SelectListLike {
   focused = false
   private selectedIndex = 0
+  private readonly t: TuiCopy
 
   constructor(
     private readonly efforts: readonly ReasoningEffortOption[],
     currentEffort: string | undefined,
-    private readonly locale: UiLocale,
+    locale: UiLocale,
     private readonly callbacks: {
       onSelect: (effortId: string) => void
       onCancel: () => void
     },
   ) {
+    this.t = createTuiCopy(locale)
     if (currentEffort !== undefined) {
       const idx = efforts.findIndex((e) => e.id === currentEffort)
       if (idx >= 0) this.selectedIndex = idx
@@ -472,8 +396,8 @@ class EffortSliderComponent implements SelectListLike {
     if (this.efforts.length === 0) {
       return {
         value: '__effort_unsupported__',
-        label: this.locale === 'zh' ? '当前模型不支持 effort 调节' : 'Reasoning effort unsupported',
-        description: this.locale === 'zh' ? '该模型无可用 ReasoningEffortOption' : 'No ReasoningEffortOption available',
+        label: this.t('effort.unsupportedItemLabel'),
+        description: this.t('effort.unsupportedItemDesc'),
       }
     }
     const cur = this.efforts[this.selectedIndex]
@@ -503,8 +427,12 @@ class EffortSliderComponent implements SelectListLike {
       this.selectedIndex = Math.max(0, this.selectedIndex - 1)
       return
     }
-    if (matchesKey(data, 'right') || matchesKey(data, 'down') || data === 'l' || matchesKey(data, 'tab')) {
+    if (matchesKey(data, 'tab')) {
       this.selectedIndex = (this.selectedIndex + 1) % this.efforts.length
+      return
+    }
+    if (matchesKey(data, 'right') || matchesKey(data, 'down') || data === 'l') {
+      this.selectedIndex = Math.min(this.efforts.length - 1, this.selectedIndex + 1)
       return
     }
     if (matchesKey(data, 'enter')) {
@@ -517,12 +445,12 @@ class EffortSliderComponent implements SelectListLike {
 
   render(width: number): string[] {
     const w = Math.max(20, Math.floor(width))
-    const title = this.locale === 'zh' ? '推理强度 (Effort)' : 'Select thinking effort'
-    const hint = this.locale === 'zh'
-      ? '←→ 调整档位 · Enter 确认 · Esc 取消'
-      : '←→ switch · Enter select · Esc cancel'
-    const body = renderEffortSliderBlock(this.efforts, this.selectedIndex, w, this.locale, false)
-    return fitLinesToWidth(wrapPanel(w, { title, hint, body }), width)
+    const body = renderEffortSliderBlock(this.efforts, this.selectedIndex, w, this.t, false)
+    return fitLinesToWidth(wrapPanel(w, {
+      title: this.t('effort.title'),
+      hint: this.t('effort.hint'),
+      body,
+    }), width)
   }
 }
 
@@ -570,7 +498,7 @@ function composeTabRowLayout(
     if (i > 0) append(' ', ' ')
     const plain = ` ${entry.label} `
     const styled = entry.index === activeIndex
-      ? paintTruecolor(plain, { color: '#ffffff', bg: BRAND_BLUE, bold: true })
+      ? paintTruecolor(plain, { color: WHITE_HEX, bg: BRAND_BLUE, bold: true })
       : semantic.muted(plain)
     append(plain, styled, { tabIndex: entry.index })
   }
@@ -609,17 +537,19 @@ class ModelSelectorComponent implements SelectListLike {
   private readonly touchedEffortKeys = new Set<string>()
   private tabHitSpans: TabHitSpan[] = []
   private tabRowLineIndex = -1
+  private readonly t: TuiCopy
 
   constructor(
     init: RuntimeInitResult,
     private readonly current: { provider: string; model: string; effort?: string },
-    private readonly locale: UiLocale,
+    locale: UiLocale,
     private readonly callbacks: {
       onSelect: (choice: { provider: string; model: string; effort?: string }) => void
       onCancel: () => void
     },
     private readonly selectorOptions: ModelSelectorOptions = {},
   ) {
+    this.t = createTuiCopy(locale)
     this.allProviders = init.providers.filter((p) => p.models.length > 0)
     if (this.allProviders.length > 1) {
       this.providerTabs.push({ id: null, label: 'All' })
@@ -866,7 +796,7 @@ class ModelSelectorComponent implements SelectListLike {
       if (maxLabelWidth < 1) return { line: '', spans: [] }
       const label = truncateToWidth(tabs[this.activeTabIndex]!.label, maxLabelWidth, '…')
       const plain = ` ${label} `
-      const styled = paintTruecolor(plain, { color: '#ffffff', bg: BRAND_BLUE, bold: true })
+      const styled = paintTruecolor(plain, { color: WHITE_HEX, bg: BRAND_BLUE, bold: true })
       return {
         line: styled,
         spans: [{ start: 1, end: 1 + visibleWidth(label), tabIndex: this.activeTabIndex }],
@@ -906,9 +836,8 @@ class ModelSelectorComponent implements SelectListLike {
   }
 
   private renderSearchRow(lineBudget: number): string {
-    const zh = this.locale === 'zh'
-    const label = zh ? '检索:' : 'Search:'
-    const placeholder = zh ? '输入关键词筛选' : 'Type to filter'
+    const label = this.t('model.searchLabel')
+    const placeholder = this.t('model.searchPlaceholder')
     const fullPrefixPlain = ` ${label} `
     const useFull = lineBudget >= 24 && lineBudget > visibleWidth(fullPrefixPlain)
     const prefixPlain = useFull ? fullPrefixPlain : ' > '
@@ -926,19 +855,18 @@ class ModelSelectorComponent implements SelectListLike {
   }
 
   private buildHint(hasEfforts: boolean, lineBudget: number): string {
-    const zh = this.locale === 'zh'
     const parts: Array<{ key: string; text: string }> = []
     if (this.providerTabs.length > 1) {
-      parts.push({ key: 'tab', text: zh ? 'Tab 切换提供商' : 'Tab switch provider' })
+      parts.push({ key: 'tab', text: this.t('model.hintTab') })
     }
-    parts.push({ key: 'nav', text: zh ? '↑↓ 选择' : '↑↓ navigate' })
-    parts.push({ key: 'search', text: zh ? '输入关键词筛选' : 'type to filter' })
+    parts.push({ key: 'nav', text: this.t('model.hintNav') })
+    parts.push({ key: 'search', text: this.t('model.hintFilter') })
     if (this.query.length > 0) {
-      parts.push({ key: 'backspace', text: zh ? '退格清空' : 'Backspace clear' })
+      parts.push({ key: 'backspace', text: this.t('model.hintBackspace') })
     }
-    if (hasEfforts) parts.push({ key: 'effort', text: zh ? '←→ 调整推理强度' : '←→ effort' })
-    parts.push({ key: 'enter', text: zh ? 'Enter 确认' : 'Enter select' })
-    parts.push({ key: 'esc', text: zh ? 'Esc 取消' : 'Esc cancel' })
+    if (hasEfforts) parts.push({ key: 'effort', text: this.t('model.hintEffort') })
+    parts.push({ key: 'enter', text: this.t('model.hintEnter') })
+    parts.push({ key: 'esc', text: this.t('model.hintEsc') })
     const dropOrder = ['search', 'backspace', 'effort', 'nav', 'tab']
     const textWidth = (list: readonly { text: string }[]): number =>
       visibleWidth(list.map((part) => part.text).join(' · '))
@@ -961,24 +889,23 @@ class ModelSelectorComponent implements SelectListLike {
     const safeIdx = rows.length > 0 ? Math.max(0, Math.min(rows.length - 1, this.selectedRowIndex)) : 0
     const body: string[] = []
 
+    let tabBodyIndex = -1
     if (this.providerTabs.length > 1) {
       const tabLayout = this.buildTabRow(lineBudget)
-      this.tabRowLineIndex = 4 + body.length
+      tabBodyIndex = body.length
       this.tabHitSpans = tabLayout.spans
       body.push(tabLayout.line)
     } else {
-      this.tabRowLineIndex = -1
       this.tabHitSpans = []
     }
     body.push(this.renderSearchRow(lineBudget))
     body.push('')
 
     if (rows.length === 0) {
-      const zh = this.locale === 'zh'
-      const noMatchTitle = zh ? '没有匹配的模型' : 'No matching models'
+      const noMatchTitle = this.t('model.noMatchTitle')
       const noMatchHint = this.query.length > 0
-        ? (zh ? '按退格键修改检索词' : 'Backspace to edit the search')
-        : (zh ? '当前没有可选模型' : 'No models available')
+        ? this.t('model.noMatchEditHint')
+        : this.t('model.noModelsHint')
       body.push(`  ${semantic.warning(noMatchTitle)}`)
       body.push(`  ${semantic.muted(noMatchHint)}`)
     } else {
@@ -1048,19 +975,15 @@ class ModelSelectorComponent implements SelectListLike {
       const key = `${active.providerId}/${active.model.id}`
       const effortIdx = this.effortByModelKey.get(key) ?? 0
       body.push('')
-      const effortHeader = this.locale === 'zh' ? '推理强度  (←→ 调整)' : 'Effort  (←→ to adjust)'
-      body.push(`  ${semantic.muted(effortHeader)}`)
-      body.push(...renderEffortSliderBlock(efforts, effortIdx, w, this.locale, true))
+      body.push(`  ${semantic.muted(this.t('model.effortHeader'))}`)
+      body.push(...renderEffortSliderBlock(efforts, effortIdx, w, this.t, true))
     }
 
-    const title = this.locale === 'zh' ? '选择模型' : 'Select a model'
+    const title = this.t('model.title')
     const hint = this.buildHint(efforts.length > 0, Math.max(1, viewWidth - 2))
-
-    return fitLinesToWidth(wrapPanel(w, {
-      title,
-      hint,
-      body,
-    }), width)
+    const wrapped = wrapPanelWithLayout(w, { title, hint, body })
+    this.tabRowLineIndex = tabBodyIndex >= 0 ? wrapped.bodyStart + tabBodyIndex : -1
+    return fitLinesToWidth(wrapped.lines, width)
   }
 }
 
@@ -1087,17 +1010,21 @@ export function showModeSelector(
   onCancel?: () => void,
   locale: UiLocale = detectTerminalLocale(),
 ): SelectOverlayController {
+  const t = createTuiCopy(locale)
   const active = currentMode ?? 'standard'
-  const choices: StackedChoice[] = modes.map((m) => ({
-    value: m.id,
-    label: m.name && m.name !== m.id ? `${m.id} (${m.name})` : m.id,
-    description: m.description,
-    current: m.id === active,
-  }))
+  const choices: PanelListItem[] = modes.map((m) => {
+    const display = resolveBuiltinModeDisplay(m, locale)
+    return {
+      value: m.id,
+      label: display.name && display.name !== m.id ? `${m.id} (${display.name})` : m.id,
+      ...(display.description !== undefined ? { description: display.description } : {}),
+      current: m.id === active,
+    }
+  })
   let ctrl!: SelectOverlayController
-  const view = new KimiStackedListComponent(
-    locale === 'zh' ? '切换预设模式' : 'Select agent mode',
-    locale === 'zh' ? '↑↓ 选择 · Enter 确认 · Esc 取消' : '↑↓ navigate · Enter select · Esc cancel',
+  const view = new PanelListComponent(
+    t('mode.title'),
+    t('list.navSelectHint'),
     choices,
     active,
     {
@@ -1110,9 +1037,7 @@ export function showModeSelector(
         onCancel?.()
       },
     },
-    locale === 'zh'
-      ? '注意：切换模式将创建新会话（保留当前历史）'
-      : 'Note: Switching mode starts a new session (scrollback is kept).',
+    { variant: 'stacked', warning: t('mode.switchWarning') },
   )
   ctrl = mountOverlay(tui, view, Math.min(20, choices.length * 3 + 7))
   return ctrl
@@ -1172,7 +1097,6 @@ export function showEffortSelector(
 }
 
 export const AUTO_PERMISSION_RISK_TEXT = '风险提示：auto 自动审查会代你放行部分工具操作'
-const AUTO_PERMISSION_RISK_TEXT_EN = 'Warning: auto-review may approve certain tool actions automatically'
 
 export function showPermissionSelector(
   tui: TUI,
@@ -1182,18 +1106,18 @@ export function showPermissionSelector(
   onCancel?: () => void,
   locale: UiLocale = detectTerminalLocale(),
 ): SelectOverlayController {
-  const autoRisk = locale === 'zh' ? AUTO_PERMISSION_RISK_TEXT : AUTO_PERMISSION_RISK_TEXT_EN
-  const choices: StackedChoice[] = permissions.map((p) => ({
+  const t = createTuiCopy(locale)
+  const choices: PanelListItem[] = permissions.map((p) => ({
     value: p.name,
     label: p.label && p.label !== p.name ? `${p.label} (${p.name})` : p.name,
-    description: p.description,
+    ...(p.description !== undefined ? { description: p.description } : {}),
     current: p.name === currentPermission,
-    ...(p.name === 'auto' ? { warning: `⚠ ${autoRisk}` } : {}),
+    ...(p.name === 'auto' ? { warning: `⚠ ${t('permission.autoRisk')}` } : {}),
   }))
   let ctrl!: SelectOverlayController
-  const view = new KimiStackedListComponent(
-    locale === 'zh' ? '选择权限模式' : 'Select permission mode',
-    locale === 'zh' ? '↑↓ 选择 · Enter 确认 · Esc 取消' : '↑↓ navigate · Enter select · Esc cancel',
+  const view = new PanelListComponent(
+    t('permission.title'),
+    t('list.navSelectHint'),
     choices,
     currentPermission,
     {
@@ -1218,7 +1142,8 @@ export function showWorktreeSelector(
   onCancel?: () => void,
   locale: UiLocale = detectTerminalLocale(),
 ): SelectOverlayController {
-  const items: CompactRowItem[] = []
+  const t = createTuiCopy(locale)
+  const items: PanelListItem[] = []
   const entryMap = new Map<string, string>()
   data.items.forEach((w, idx) => {
     const key = `wt-${idx}`
@@ -1232,18 +1157,18 @@ export function showWorktreeSelector(
   })
   items.push({
     value: '__wt_create__',
-    label: locale === 'zh' ? '+ 新建并进入 worktree' : '+ Create and enter worktree',
+    label: t('worktree.createLabel'),
     meta: 'worktree create',
   })
   items.push({
     value: '__wt_exit__',
-    label: locale === 'zh' ? '↩ 退出当前 worktree' : '↩ Exit current worktree',
+    label: t('worktree.exitLabel'),
     meta: 'worktree exit',
   })
   let ctrl!: SelectOverlayController
-  const view = new KimiCompactListComponent(
-    locale === 'zh' ? '管理 Git Worktree' : 'Manage Git Worktrees',
-    locale === 'zh' ? '↑↓ 选择 · Enter 确认 · Esc 取消' : '↑↓ navigate · Enter select · Esc cancel',
+  const view = new PanelListComponent(
+    t('worktree.title'),
+    t('list.navSelectHint'),
     items,
     undefined,
     {
@@ -1261,6 +1186,7 @@ export function showWorktreeSelector(
         onCancel?.()
       },
     },
+    { variant: 'compact' },
   )
   ctrl = mountOverlay(tui, view, Math.min(18, items.length + 7))
   return ctrl
@@ -1273,7 +1199,8 @@ export function showResumeSelector(
   onCancel?: () => void,
   locale: UiLocale = detectTerminalLocale(),
 ): SelectOverlayController {
-  const items: CompactRowItem[] = sessions.map((s) => ({
+  const t = createTuiCopy(locale)
+  const items: PanelListItem[] = sessions.map((s) => ({
     value: s.id,
     label: s.title || s.id,
     meta: [s.id.slice(0, 8), s.cwd, s.live ? 'live' : undefined].filter(Boolean).join(' · '),
@@ -1281,13 +1208,13 @@ export function showResumeSelector(
   if (items.length === 0) {
     items.push({
       value: '',
-      label: locale === 'zh' ? '（没有可恢复的历史会话）' : '(No previous sessions)',
+      label: t('resume.emptyLabel'),
     })
   }
   let ctrl!: SelectOverlayController
-  const view = new KimiCompactListComponent(
-    locale === 'zh' ? '恢复历史会话' : 'Resume a session',
-    locale === 'zh' ? '↑↓ 选择 · Enter 恢复 · Esc 取消' : '↑↓ navigate · Enter resume · Esc cancel',
+  const view = new PanelListComponent(
+    t('resume.title'),
+    t('resume.hint'),
     items,
     undefined,
     {
@@ -1300,6 +1227,7 @@ export function showResumeSelector(
         onCancel?.()
       },
     },
+    { variant: 'compact' },
   )
   ctrl = mountOverlay(tui, view, Math.min(18, items.length + 7))
   return ctrl
@@ -1350,18 +1278,25 @@ export class InlineCardSlot extends Container {
   }
 }
 
-const APPROVAL_CHOICES: Array<{ outcome: 'allowed-once' | 'rejected'; label: string }> = [
-  { outcome: 'allowed-once', label: '允许一次 (allowed-once)' },
-  { outcome: 'rejected', label: '拒绝 (rejected)' },
+const APPROVAL_CHOICES: Array<{ outcome: 'allowed-once' | 'rejected'; labelKey: TuiCopyKey }> = [
+  { outcome: 'allowed-once', labelKey: 'approval.allowOnce' },
+  { outcome: 'rejected', labelKey: 'approval.reject' },
 ]
+
+const REASON_LOCALE_PRIORITY: Readonly<Record<string, readonly string[]>> = {
+  zh: ['zh', 'zh-CN', 'zh_CN', 'en'],
+  en: ['en', 'zh', 'zh-CN', 'zh_CN'],
+}
+
+export interface CardLocaleOptions {
+  locale?: UiLocale
+}
 
 function safeLocalizedReason(value: unknown, locale: UiLocale = detectTerminalLocale()): string | undefined {
   if (typeof value === 'string') return value
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const record = value as Record<string, unknown>
-  const preferred = locale === 'zh'
-    ? ['zh', 'zh-CN', 'zh_CN', 'en']
-    : ['en', 'zh', 'zh-CN', 'zh_CN']
+  const preferred = REASON_LOCALE_PRIORITY[locale] ?? REASON_LOCALE_PRIORITY.en!
   for (const key of preferred) {
     const candidate = record[key]
     if (typeof candidate === 'string' && candidate.trim() !== '') return candidate
@@ -1377,6 +1312,8 @@ export class ApprovalCard implements Component, Focusable {
   private selectedIndex = 0
   private maxRows = 5
   private settled = false
+  private readonly locale: UiLocale
+  private readonly t: TuiCopy
 
   constructor(
     readonly request: {
@@ -1389,7 +1326,11 @@ export class ApprovalCard implements Component, Focusable {
     private readonly callbacks: {
       onRespond: (outcome: ApprovalOutcome) => void
     },
-  ) {}
+    options: CardLocaleOptions = {},
+  ) {
+    this.locale = options.locale ?? detectTerminalLocale()
+    this.t = createTuiCopy(this.locale)
+  }
 
   setMaxRows(rows: number): void {
     this.maxRows = Math.max(1, Math.floor(rows))
@@ -1440,20 +1381,20 @@ export class ApprovalCard implements Component, Focusable {
 
   render(width: number): string[] {
     const w = Math.max(1, Math.floor(width))
-    const header = paint(`审批请求: ${this.request.toolName}`, { color: 3, bold: true })
+    const header = paint(this.t('approval.header', { tool: this.request.toolName }), { color: 3, bold: true })
     const optLines = APPROVAL_CHOICES.map((c, i) => {
       const prefix = i === this.selectedIndex ? '→ ' : '  '
-      const txt = `${prefix}${i + 1}. ${c.label}`
+      const txt = `${prefix}${i + 1}. ${this.t(c.labelKey)}`
       return i === this.selectedIndex ? paint(txt, { color: 6, bold: true }) : txt
     })
     if (this.maxRows === 1) {
-      return [truncateToWidth('审批: 1 允许一次 · 2 拒绝', w, '')]
+      return [truncateToWidth(this.t('approval.compactHint'), w, '')]
     }
     if (this.maxRows === 2) {
       return optLines.map((l) => truncateToWidth(l, w, ''))
     }
 
-    const reason = safeLocalizedReason(this.request.displayReason) ?? safeLocalizedReason(this.request.reason)
+    const reason = safeLocalizedReason(this.request.displayReason, this.locale) ?? safeLocalizedReason(this.request.reason, this.locale)
     const footerRows = this.maxRows >= 4 ? 1 : 0
     const bodyBudget = this.maxRows - footerRows
     const reasonBudget = reason !== undefined && reason.trim() !== '' ? Math.max(0, bodyBudget - 3) : 0
@@ -1463,7 +1404,7 @@ export class ApprovalCard implements Component, Focusable {
       for (const l of wrapped) full.push(`  ${semantic.muted(l)}`)
     }
     full.push(...optLines)
-    if (footerRows > 0) full.push(semantic.muted('↑↓ 选择 · Enter 确认 · 1/2 直选 · Esc 取消'))
+    if (footerRows > 0) full.push(semantic.muted(this.t('approval.footer')))
     return full.slice(0, this.maxRows).map((l) => truncateToWidth(l, w, ''))
   }
 }
@@ -1481,6 +1422,7 @@ export class QuestionCard implements Component, Focusable {
   private customBuffer = ''
   private customTruncated = false
   private settled = false
+  private readonly t: TuiCopy
 
   constructor(
     readonly requestId: string,
@@ -1489,7 +1431,9 @@ export class QuestionCard implements Component, Focusable {
       onSubmit: (answer: AskUserQuestionAnswer) => void
       onCancel: () => void
     },
+    options: CardLocaleOptions = {},
   ) {
+    this.t = createTuiCopy(options.locale ?? detectTerminalLocale())
     if (questions[0] && (questions[0].options?.length ?? 0) === 0) {
       this.editingCustom = true
     }
@@ -1516,7 +1460,7 @@ export class QuestionCard implements Component, Focusable {
       label: o.label,
       ...(o.description ? { description: o.description } : {}),
     }))
-    return [...opts, { label: '自定义输入…', isCustom: true }]
+    return [...opts, { label: this.t('question.customOption'), isCustom: true }]
   }
 
   private selectedSet(id: string): Set<string> {
@@ -1627,6 +1571,11 @@ export class QuestionCard implements Component, Focusable {
       return
     }
 
+    if (matchesKey(data, 'escape')) {
+      this.cancel()
+      return
+    }
+
     const opts = this.optionList(q)
     if (matchesKey(data, 'up')) {
       this.optionIndex = (this.optionIndex - 1 + opts.length) % opts.length
@@ -1692,17 +1641,17 @@ export class QuestionCard implements Component, Focusable {
   render(width: number): string[] {
     const w = Math.max(1, Math.floor(width))
     const q = this.questions[this.qIndex]
-    if (!q) return [truncateToWidth('问卷已结束', w, '')]
+    if (!q) return [truncateToWidth(this.t('question.ended'), w, '')]
 
     const headerTag = q.header ? `${q.header} · ` : ''
-    const multiTag = q.multiSelect ? ' (多选)' : ''
+    const multiTag = q.multiSelect ? this.t('question.multiTag') : ''
     const header = paint(
-      `${headerTag}问题 ${this.qIndex + 1}/${this.questions.length}${multiTag}`,
+      `${headerTag}${this.t('question.header', { index: this.qIndex + 1, total: this.questions.length })}${multiTag}`,
       { color: 6, bold: true },
-    ) + (this.editingCustom && this.customTruncated ? semantic.warning(` · [已达 ${CUSTOM_INPUT_MAX_CHARS} 字上限]`) : '')
+    ) + (this.editingCustom && this.customTruncated ? semantic.warning(` · ${this.t('question.limitReached', { max: CUSTOM_INPUT_MAX_CHARS })}`) : '')
     const opts = this.optionList(q)
     const selected = this.selectedSet(q.id)
-    const footer = semantic.muted('↑↓/数字 选择 · 空格 多选 · Enter 确认 · Esc 取消')
+    const footer = semantic.muted(this.t('question.footer'))
 
     const out: string[] = [header]
     const qBudget = this.maxRows >= 8 ? 2 : this.maxRows >= 5 ? 1 : 0

@@ -49,6 +49,7 @@ function makePanel(opts: {
     interrupts: [] as Array<{ agentSessionId: string; name: string }>,
   }
   const panel = new SidebarPanel({
+    locale: 'en',
     getTurns: opts.getTurns ?? (() => state.turns),
     isRunning: () => state.running(),
     getRows: () => state.rows,

@@ -59,7 +59,7 @@ async function createHarness(options: HarnessOptions = {}) {
   const app = new DshTuiApp(engine, init, session, {
     version: '0.1.0',
     terminal: mt,
-    ...(options.locale ? { locale: options.locale } : {}),
+    locale: options.locale ?? 'en',
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     readClipboard: options.clipboard ?? (() => ''),
@@ -529,7 +529,7 @@ test('inline quotes: coexist with image placeholders, independent numbering, and
     assert.ok(parsed.text.includes('[quote-1]\n图片评论'))
 
     const collapsed = transcriptPlain(h.app, 80)
-    assert.ok(collapsed.includes('1 张图片路径已收起 · Ctrl+O 展开'), collapsed)
+    assert.ok(collapsed.includes('1 image path collapsed · Ctrl+O expand'), collapsed)
     assert.ok(collapsed.includes('2 quote originals collapsed · Ctrl+O expand'), collapsed)
     assert.ok(!collapsed.includes('[quote-map]') && !collapsed.includes('[image-map]'))
 

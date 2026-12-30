@@ -38,6 +38,7 @@ interface HarnessOptions {
   root: string
   cols?: number
   rows?: number
+  locale?: 'en' | 'zh'
   engineOptions?: MockEngineOptions
   resume?: { sessionId: string; maxRecentTurns?: number }
 }
@@ -56,6 +57,7 @@ async function createHarness(options: HarnessOptions) {
   const app = new DshTuiApp(engine, init, session, {
     version: '0.1.0',
     terminal: mt,
+    locale: options.locale ?? 'en',
     homeDir: options.root,
     readClipboard: () => '',
     writeClipboard: () => true,
@@ -97,7 +99,7 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('[image-1]'), collapsed)
     assert.ok(collapsed.includes('[image-2]'), collapsed)
-    assert.ok(collapsed.includes('2 张图片路径已收起 · Ctrl+O 展开'), collapsed)
+    assert.ok(collapsed.includes('2 image paths collapsed · Ctrl+O expand'), collapsed)
     assert.ok(!collapsed.includes(fixture.shot), 'collapsed transcript must hide original path')
     assert.ok(!collapsed.includes(fixture.second), 'collapsed transcript must hide original path')
     assert.ok(!collapsed.includes('[image-map]'), 'mapping block must stay out of the transcript')
@@ -114,8 +116,8 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     const expanded = transcriptPlain(h.app)
     assert.ok(expanded.includes(`[image-1] ${fixture.shot}`), expanded)
     assert.ok(expanded.includes(`[image-2] ${fixture.second}`), expanded)
-    assert.ok(expanded.includes('Ctrl+O 收起图片路径'), expanded)
-    assert.ok(!expanded.includes('图片路径已收起'), expanded)
+    assert.ok(expanded.includes('Ctrl+O collapse image paths'), expanded)
+    assert.ok(!expanded.includes('collapsed'), expanded)
     for (const width of [20, 32, 40, 80, 120]) {
       const lines = h.app.transcript.render(width)
       for (const line of lines) {
@@ -126,7 +128,7 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     h.mt.emitInput('\x0f')
     h.app.tui.renderNow()
     const collapsedAgain = transcriptPlain(h.app)
-    assert.ok(collapsedAgain.includes('2 张图片路径已收起 · Ctrl+O 展开'))
+    assert.ok(collapsedAgain.includes('2 image paths collapsed · Ctrl+O expand'))
     assert.ok(!collapsedAgain.includes(fixture.shot))
 
     await h.app.submitPrompt('普通消息没有映射块')
@@ -206,7 +208,7 @@ test('resume restores session-wide numbering from omitted turns and keeps placeh
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('[image-2]'), collapsed)
     assert.ok(!collapsed.includes(fixture.second), 'resumed path must stay collapsed')
-    assert.ok(collapsed.includes('1 张图片路径已收起 · Ctrl+O 展开'), collapsed)
+    assert.ok(collapsed.includes('1 image path collapsed · Ctrl+O expand'), collapsed)
 
     await h.app.submitPrompt(`看 [image-1] 和 ${fixture.second}`)
     const sent = h.engine.sentTurns[0] as TurnSendParams
@@ -312,7 +314,7 @@ test('text-only model blocks image paths with guidance and preserves draft until
       models: [{ id: 'seer', name: 'Seer', inputModalities: ['text', 'image'] }],
     },
   ]
-  const h = await createHarness({ root: fixture.root, engineOptions: { providers } })
+  const h = await createHarness({ root: fixture.root, locale: 'zh', engineOptions: { providers } })
   try {
     const rawDraft = `看看 ${fixture.shot} 这里`
     await h.app.submitPrompt(rawDraft)
@@ -382,7 +384,7 @@ test('pasting image paths into the editor rewrites them to placeholders immediat
     assert.equal(h.app.editor.getText(), '')
     const transcript = transcriptPlain(h.app)
     assert.ok(transcript.includes(draftText))
-    assert.ok(transcript.includes('2 张图片路径已收起 · Ctrl+O 展开'))
+    assert.ok(transcript.includes('2 image paths collapsed · Ctrl+O expand'))
     assert.ok(!transcript.includes(fixture.shot))
   } finally {
     await h.app.dispose()
@@ -488,7 +490,7 @@ test('history recall and unavailable quote capture keep placeholders consistent 
 test('Ctrl+O exposes draft image paths while the editor keeps placeholders', async () => {
   const fixture = makeFixture()
   const escapedShot = fixture.shot.replace(/ /g, '\\ ')
-  const h = await createHarness({ root: fixture.root })
+  const h = await createHarness({ root: fixture.root, locale: 'zh' })
   try {
     h.app.editor.handleInput(`\x1b[200~${escapedShot}\x1b[201~`)
     assert.equal(h.app.editor.getText(), '[image-1]')
@@ -561,7 +563,7 @@ test('live pasted placeholder on a text-only model is blocked and keeps its numb
     { id: 'vision', displayName: 'Vision', models: [{ id: 'seer', name: 'Seer', inputModalities: ['text', 'image'] }] },
   ]
   const escapedShot = fixture.shot.replace(/ /g, '\\ ')
-  const h = await createHarness({ root: fixture.root, engineOptions: { providers } })
+  const h = await createHarness({ root: fixture.root, locale: 'zh', engineOptions: { providers } })
   try {
     h.app.editor.handleInput(`\x1b[200~看看 ${escapedShot}\x1b[201~`)
     assert.equal(h.app.editor.getText(), '看看 [image-1]')

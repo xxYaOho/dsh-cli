@@ -6,8 +6,10 @@ import {
   type Terminal,
 } from '@earendil-works/pi-tui'
 import type { AccountStateResult, ClientEngine } from '../protocol/types.js'
-import { startAccountSignInFlow } from './setting-app.js'
-import { BRAND_PRIMARY_HEX } from './theme.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { startAccountSignInFlow } from './account-signin-flow.js'
+import { BRAND_PRIMARY_HEX, srgbRelativeLuminance } from './theme.js'
+import { createTuiCopy, type TuiCopy } from './tui-copy.js'
 
 export const ABOUT_CARD_WIDTH = 30
 export const ABOUT_WAVE_ROWS = 6
@@ -252,11 +254,10 @@ export function parseOsc11Appearance(data: string): TerminalAppearance | null {
     const max = (1 << (hex.length * 4)) - 1
     return max > 0 ? Number.parseInt(hex, 16) / max : 0
   }
-  const r = parseChannel(match[1]!)
-  const g = parseChannel(match[2]!)
-  const b = parseChannel(match[3]!)
-  const luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
-  return luminance > 0.5 ? 'light' : 'dark'
+  const r = parseChannel(match[1]!) * 255
+  const g = parseChannel(match[2]!) * 255
+  const b = parseChannel(match[3]!) * 255
+  return srgbRelativeLuminance({ r, g, b }) > 0.5 ? 'light' : 'dark'
 }
 
 export function formatVersionTag(raw: string | undefined): string {
@@ -589,6 +590,7 @@ export interface AboutAuthOptions {
   closeLabel?: 'Esc' | 'Close'
   /** Automatically close the about screen once login succeeds (used by first-run onboarding). */
   closeOnLoginSuccess?: boolean
+  locale?: UiLocale
   onLogin?: (callbacks: AboutLoginCallbacks) => AboutLoginHandle
   onLogout?: () => Promise<{ ok: boolean; reason?: string }>
   onLoginSuccess?: () => void
@@ -597,6 +599,7 @@ export interface AboutAuthOptions {
 export interface AboutScreenOptions {
   version: string
   coreVersion?: string
+  locale?: UiLocale
   onClose: () => void
   /** False when sharing an already-active alternate screen (e.g. inside DshTuiApp). */
   manageAltScreen?: boolean
@@ -622,6 +625,8 @@ interface MenuItemSpec {
 export class AboutScreenController {
   private readonly terminal: Terminal
   private readonly options: AboutScreenOptions
+  private readonly locale: UiLocale
+  private readonly copy: TuiCopy
   private readonly engine = new SurfWaveEngine()
   private active = false
   private appearance: TerminalAppearance
@@ -640,6 +645,8 @@ export class AboutScreenController {
   constructor(terminal: Terminal, options: AboutScreenOptions) {
     this.terminal = terminal
     this.options = options
+    this.locale = options.locale ?? options.auth?.locale ?? detectTerminalLocale()
+    this.copy = createTuiCopy(this.locale)
     this.coreVersion = options.coreVersion
     this.appearance = options.appearance ?? detectAppearanceFromEnv(options.env) ?? 'dark'
     this.authPhase = options.auth ? (options.auth.initialState ?? 'probing') : null
@@ -742,7 +749,7 @@ export class AboutScreenController {
   private getMenuItems(): MenuItemSpec[] {
     const auth = this.options.auth
     if (!auth || !this.authPhase) return []
-    const closeLabel = auth.closeLabel ?? 'Close'
+    const closeLabel = auth.closeLabel === 'Esc' ? 'Esc' : this.copy('about.closeLabel')
     switch (this.authPhase) {
       case 'probing':
         return [
@@ -751,18 +758,18 @@ export class AboutScreenController {
         ]
       case 'signed-out':
         return [
-          { id: 'login', label: 'Login DeepSeek Account' },
+          { id: 'login', label: this.copy('about.loginLabel') },
           { id: 'close', label: closeLabel },
         ]
       case 'signed-in':
         return [
-          { id: 'logout', label: 'Logout' },
-          { id: 'close', label: 'Close' },
+          { id: 'logout', label: this.copy('about.logoutLabel') },
+          { id: 'close', label: this.copy('about.closeLabel') },
         ]
       case 'logging-in':
         return [
           { id: 'noise', label: '', isNoise: true },
-          { id: 'cancel', label: closeLabel === 'Esc' ? 'Esc' : 'Cancel' },
+          { id: 'cancel', label: closeLabel === 'Esc' ? 'Esc' : this.copy('about.cancelLabel') },
         ]
       case 'logging-out':
         return [
@@ -870,7 +877,7 @@ export class AboutScreenController {
   private triggerLogin(): void {
     const auth = this.options.auth
     if (!auth?.onLogin) {
-      this.authNotice = 'Login is unavailable here'
+      this.authNotice = this.copy('about.loginUnavailable')
       this.render(0)
       return
     }
@@ -1101,30 +1108,31 @@ export interface CreateAboutAuthAdapterOptions {
   initialState?: 'probing' | 'signed-out' | 'signed-in' | 'unavailable'
   closeLabel?: 'Esc' | 'Close'
   closeOnLoginSuccess?: boolean
-  locale?: 'zh' | 'en'
+  locale?: UiLocale
   openUrl?: (url: string) => Promise<boolean>
   onLoginSuccess?: () => void
   onLogoutSuccess?: () => void
 }
 
-function formatSignInFailure(state: AccountStateResult, locale: 'zh' | 'en'): string {
+function formatSignInFailure(state: AccountStateResult, t: TuiCopy): string {
   const phase = state.attempt?.phase
-  if (phase === 'cancelled') return locale === 'zh' ? '已取消授权' : 'Sign-in cancelled'
-  if (phase === 'expired') return locale === 'zh' ? '授权链接已过期' : 'Sign-in link expired'
+  if (phase === 'cancelled') return t('about.signInCancelled')
+  if (phase === 'expired') return t('about.signInExpired')
   if (phase === 'failed') {
-    return locale === 'zh'
-      ? `授权失败${state.attempt?.errorCode ? ` (${state.attempt.errorCode})` : ''}`
-      : `Sign-in failed${state.attempt?.errorCode ? ` (${state.attempt.errorCode})` : ''}`
+    const code = state.attempt?.errorCode
+    return t('about.signInFailedDetail', { suffix: code ? ` (${code})` : '' })
   }
-  return locale === 'zh' ? '登录未完成，请重试' : 'Sign-in did not complete'
+  return t('about.signInIncomplete')
 }
 
 export function createAboutAuthAdapter(options: CreateAboutAuthAdapterOptions): AboutAuthOptions {
-  const locale = options.locale ?? 'zh'
+  const locale = options.locale ?? detectTerminalLocale()
+  const t = createTuiCopy(locale)
   return {
     initialState: options.initialState ?? 'probing',
     closeLabel: options.closeLabel ?? 'Close',
     closeOnLoginSuccess: options.closeOnLoginSuccess ?? false,
+    locale,
     ...(options.onLoginSuccess ? { onLoginSuccess: options.onLoginSuccess } : {}),
     onLogin: ({ onUpdate }) => {
       const engine = options.getEngine()
@@ -1132,7 +1140,7 @@ export function createAboutAuthAdapter(options: CreateAboutAuthAdapterOptions): 
         return {
           done: Promise.resolve({
             ok: false,
-            reason: locale === 'zh' ? '后端未就绪，请运行 dsc login' : 'Backend unavailable; run dsc login',
+            reason: t('about.backendUnavailableLogin'),
           }),
           cancel: async () => {},
         }
@@ -1153,15 +1161,13 @@ export function createAboutAuthAdapter(options: CreateAboutAuthAdapterOptions): 
           if (finalState.status === 'credential-stored' || finalState.attempt?.phase === 'succeeded') {
             return { ok: true }
           }
-          return { ok: false, reason: formatSignInFailure(finalState, locale) }
+          return { ok: false, reason: formatSignInFailure(finalState, t) }
         })
         .catch((err) => {
           flow.dispose()
           const raw = err instanceof Error ? err.message : String(err)
           const hint = /webServer|web server|listen|callback/i.test(raw)
-            ? locale === 'zh'
-              ? '请退出后运行 dsc login 完成登录'
-              : 'Exit and run dsc login to sign in'
+            ? t('about.exitAndRunLoginHint')
             : raw
           return { ok: false, reason: hint }
         })
@@ -1178,7 +1184,7 @@ export function createAboutAuthAdapter(options: CreateAboutAuthAdapterOptions): 
       if (!engine) {
         return {
           ok: false,
-          reason: locale === 'zh' ? '后端未就绪，请运行 dsc logout' : 'Backend unavailable; run dsc logout',
+          reason: t('about.backendUnavailableLogout'),
         }
       }
       try {

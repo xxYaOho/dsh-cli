@@ -1,10 +1,10 @@
 import os from 'node:os'
 import { truncateToWidth, visibleWidth, type Component } from '@earendil-works/pi-tui'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { McpServerStatus, RuntimeInitResult, StatusSnapshot } from '../protocol/types.js'
-import { paint, paintTruecolor, semantic } from './theme.js'
-
-const PLAN_PURPLE_HEX = '#c084fc'
-const AUTO_AMBER_HEX = '#f0b429'
+import { formatHomePath, joinLeftRight, padFullLine } from './layout-utils.js'
+import { AUTO_AMBER_HEX, PLAN_PURPLE_HEX, paint, paintTruecolor, semantic } from './theme.js'
+import { createTuiCopy } from './tui-copy.js'
 
 export function formatContextLabel(status: StatusSnapshot): string {
   if (typeof status.contextPercent === 'number' && Number.isFinite(status.contextPercent)) {
@@ -85,13 +85,8 @@ function shortCwdLabel(cwd: string): string {
 export function formatHomeRelativePath(cwd: string, home = os.homedir()): string {
   const normalizedCwd = cwd.replace(/\\/g, '/').replace(/\/+$/, '') || '/'
   const normalizedHome = (home || '').replace(/\\/g, '/').replace(/\/+$/, '')
-  if (
-    normalizedHome.length > 1
-    && (normalizedCwd === normalizedHome || normalizedCwd.startsWith(`${normalizedHome}/`))
-  ) {
-    return `~${normalizedCwd.slice(normalizedHome.length)}`
-  }
-  return normalizedCwd
+  if (normalizedHome.length <= 1) return formatHomePath(normalizedCwd, '')
+  return formatHomePath(normalizedCwd, normalizedHome)
 }
 
 /**
@@ -133,24 +128,6 @@ function fitBranchPath(loc: string, pathLabel: string, budget: number): string {
   return truncateToWidth(combined, width, '…')
 }
 
-function joinLeftRight(left: string, right: string, w: number): string {
-  const lw = visibleWidth(left)
-  const rw = visibleWidth(right)
-  let out: string
-  if (lw + rw + 4 <= w) {
-    out = `${left}${' '.repeat(w - lw - rw - 2)}${right}  `
-  } else if (lw + rw + 2 <= w) {
-    out = left + ' '.repeat(w - lw - rw) + right
-  } else if (rw + 2 <= w) {
-    const leftBudget = w - rw - 1
-    const clippedLeft = lw > leftBudget ? truncateToWidth(left, leftBudget, '…') : left
-    out = `${clippedLeft} ${right}`
-  } else {
-    out = truncateToWidth(left !== '' ? `${left} ${right}` : right, w, '')
-  }
-  return truncateToWidth(out, w, '')
-}
-
 function fitsLeftRight(left: string, right: string, w: number): boolean {
   return visibleWidth(left) + visibleWidth(right) + 2 <= w
 }
@@ -174,9 +151,7 @@ function clampRightInset(raw: number | undefined, width: number): number {
 }
 
 function padLineToWidth(line: string, width: number): string {
-  const lw = visibleWidth(line)
-  if (lw >= width) return truncateToWidth(line, width, '')
-  return line + ' '.repeat(width - lw)
+  return padFullLine(line, width)
 }
 
 function effortLabel(status: StatusSnapshot): string | null {
@@ -428,11 +403,11 @@ class CachedLinesView implements Component {
 }
 
 export class StatusDetailView extends CachedLinesView {
-  constructor(status: StatusSnapshot, init: RuntimeInitResult) {
+  constructor(status: StatusSnapshot, init: RuntimeInitResult, locale: UiLocale = detectTerminalLocale()) {
     const caps = init.capabilities
     const planState = status.planPending ? 'queued' : status.planMode ? 'on' : 'off'
     super([
-      paint('会话状态', { color: 6, bold: true }),
+      paint(createTuiCopy(locale)('status.detailTitle'), { color: 6, bold: true }),
       `provider/model: ${status.provider} / ${status.model} (effort=${status.effort ?? '-'})`,
       `routeSource: ${status.routeSource}  mode: ${status.mode ?? 'standard'}  permission: ${status.permission}  plan: ${planState}`,
       `cwd: ${status.cwd}${status.branch ? `  branch: ${status.branch}` : ''}${status.worktreePath ? `  worktree: ${status.worktreePath}` : ''}`,
@@ -443,10 +418,11 @@ export class StatusDetailView extends CachedLinesView {
 }
 
 export class McpStatusView extends CachedLinesView {
-  constructor(servers: readonly McpServerStatus[]) {
-    const lines: string[] = [paint('MCP 服务状态', { color: 6, bold: true })]
+  constructor(servers: readonly McpServerStatus[], locale: UiLocale = detectTerminalLocale()) {
+    const t = createTuiCopy(locale)
+    const lines: string[] = [paint(t('status.mcpTitle'), { color: 6, bold: true })]
     if (servers.length === 0) {
-      lines.push('（未配置 MCP server）')
+      lines.push(t('status.mcpEmpty'))
     } else {
       for (const s of servers) {
         const base = `- ${s.name}: ${s.status}${s.toolCount !== undefined ? ` (${s.toolCount} tools)` : ''}`

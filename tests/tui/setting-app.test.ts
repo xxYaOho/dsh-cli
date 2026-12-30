@@ -98,7 +98,7 @@ function makeSettingContext(opts: {
     ctx: {
       version: '0.1.0',
       initialSection: opts.initialSection ?? ('provider' as const),
-      ...(opts.locale ? { locale: opts.locale } : {}),
+      locale: opts.locale ?? ('zh' as const),
       settingsPath,
       homeDir: tmp,
       settings: opts.initialSettings ? structuredClone(opts.initialSettings) : { version: 1 as const },

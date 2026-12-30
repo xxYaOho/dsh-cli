@@ -28,6 +28,7 @@ async function createHarness(driver: MockTurnDriver) {
   const app = new DshTuiApp(engine, init, created, {
     version: '0.1.0',
     terminal: mt,
+    locale: 'zh',
     presetFiles: ['README.md'],
     readClipboard: () => '',
     writeClipboard: () => true,

@@ -2,17 +2,16 @@ import {
   Container,
   Markdown,
   stripTerminalSequences,
-  Text,
   truncateToWidth,
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
 } from '@earendil-works/pi-tui'
-import type { UiLocale } from '../protocol/locale.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { FileDiff, HistoryToolEntry, ImageReference, QuoteReference } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
 import { formatQuoteSourceLabel, getQuoteCopy, quotePreviewLine } from './quote-copy.js'
-import { countDiffStats, computeLineChanges } from './diff-lines.js'
+import { countDiffStats } from './diff-lines.js'
 import { foldProcessStepsForDisplay, type ProcessPhaseBlock, type ProcessTurnRecord } from './process-store.js'
 import {
   advanceWavePhase,
@@ -24,6 +23,7 @@ import {
 } from './activity-wave.js'
 import { formatTokensPerSecond } from './status-bar.js'
 import { markdownTheme, paint, semantic } from './theme.js'
+import { createTuiCopy, type TuiCopyKey } from './tui-copy.js'
 
 export { computeLineChanges, type DiffLine } from './diff-lines.js'
 
@@ -114,8 +114,8 @@ export function computeMutableBandBudget(
   }
 }
 
-export function renderScrollToEndIndicator(): string {
-  return paint(' ↓ 回到最新 ', { inverse: true, bold: true })
+export function renderScrollToEndIndicator(locale: UiLocale = detectTerminalLocale()): string {
+  return paint(createTuiCopy(locale)('render.scrollToEnd'), { inverse: true, bold: true })
 }
 
 class ImmutableBlock implements Component {
@@ -180,14 +180,14 @@ export type SteerMessageStatus =
   | 'discarded'
   | 'failed'
 
-const STEER_STATUS_TEXT: Record<SteerMessageStatus, string> = {
-  submitting: '插话提交中…',
-  pending: '插话已提交 · 当前步骤结束后生效',
-  received: '插话已接收 · 准备进入下一步',
-  requeued: '插话已退回队列 · 等待下一步',
-  claimed: '插话已读取',
-  discarded: '插话未读取 · 已取消',
-  failed: '插话发送失败',
+const STEER_STATUS_KEY: Record<SteerMessageStatus, TuiCopyKey> = {
+  submitting: 'steer.submitting',
+  pending: 'steer.pending',
+  received: 'steer.received',
+  requeued: 'steer.requeued',
+  claimed: 'steer.claimed',
+  discarded: 'steer.discarded',
+  failed: 'steer.failed',
 }
 
 export class UserMessageBlock implements Component {
@@ -239,53 +239,45 @@ export class UserMessageBlock implements Component {
     this.invalidate()
   }
 
+  private pushWrapped(
+    out: string[],
+    w: number,
+    text: string,
+    firstPrefix: string,
+    style: (segment: string) => string,
+    continuationPrefix = firstPrefix,
+  ): void {
+    const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
+    const wrapped = wrapTextWithAnsi(text, width)
+    const segments = wrapped.length > 0 ? wrapped : ['']
+    for (let index = 0; index < segments.length; index += 1) {
+      const prefix = index === 0 ? firstPrefix : continuationPrefix
+      out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
+    }
+  }
+
   private appendImageFooter(out: string[], w: number): void {
     if (this.images.length === 0) return
-    const pushWrapped = (
-      text: string,
-      firstPrefix: string,
-      style: (segment: string) => string,
-      continuationPrefix = firstPrefix,
-    ): void => {
-      const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
-      const wrapped = wrapTextWithAnsi(text, width)
-      const segments = wrapped.length > 0 ? wrapped : ['']
-      for (let index = 0; index < segments.length; index += 1) {
-        const prefix = index === 0 ? firstPrefix : continuationPrefix
-        out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
-      }
-    }
+    const copy = createTuiCopy(this.locale)
     if (!this.expanded) {
-      const hint = `${this.images.length} 张图片路径已收起 · Ctrl+O 展开`
-      pushWrapped(hint, '  ', (segment) => semantic.muted(segment))
+      const hint = this.images.length === 1
+        ? copy('image.collapsedOne')
+        : copy('image.collapsedMany', { count: this.images.length })
+      this.pushWrapped(out, w, hint, '  ', (segment) => semantic.muted(segment))
       return
     }
     for (let index = 0; index < this.images.length; index += 1) {
       const image = this.images[index]
       if (image === undefined) continue
       const prefix = index === 0 ? '  ↳ ' : '    '
-      pushWrapped(`[image-${image.index}] ${image.path}`, prefix, (segment) => semantic.muted(segment), '    ')
+      this.pushWrapped(out, w, `[image-${image.index}] ${image.path}`, prefix, (segment) => semantic.muted(segment), '    ')
     }
-    pushWrapped('Ctrl+O 收起图片路径', '    ', (segment) => semantic.processMuted(segment))
+    this.pushWrapped(out, w, copy('image.collapseHint'), '    ', (segment) => semantic.processMuted(segment))
   }
 
   private appendQuoteFooter(out: string[], w: number): void {
     if (this.quotes.length === 0) return
     const copy = getQuoteCopy(this.locale)
-    const pushWrapped = (
-      text: string,
-      firstPrefix: string,
-      style: (segment: string) => string,
-      continuationPrefix = firstPrefix,
-    ): void => {
-      const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
-      const wrapped = wrapTextWithAnsi(text, width)
-      const segments = wrapped.length > 0 ? wrapped : ['']
-      for (let index = 0; index < segments.length; index += 1) {
-        const prefix = index === 0 ? firstPrefix : continuationPrefix
-        out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
-      }
-    }
     if (!this.quotesExpanded) {
       for (const quote of this.quotes) {
         const token = `[quote-${quote.index}]`
@@ -298,33 +290,29 @@ export class UserMessageBlock implements Component {
         this.quotes.length === 1
           ? copy('transcriptCollapsedOne')
           : copy('transcriptCollapsedMany', { count: this.quotes.length })
-      pushWrapped(hint, '  ', (segment) => semantic.muted(segment))
+      this.pushWrapped(out, w, hint, '  ', (segment) => semantic.muted(segment))
       return
     }
     for (let index = 0; index < this.quotes.length; index += 1) {
       const quote = this.quotes[index]
       if (quote === undefined) continue
       const header = `[quote-${quote.index}] · ${formatQuoteSourceLabel(quote, this.locale)}`
-      pushWrapped(header, '  ↳ ', (segment) => semantic.muted(segment), '      ')
+      this.pushWrapped(out, w, header, '  ↳ ', (segment) => semantic.muted(segment), '      ')
       for (const line of quote.text.split('\n')) {
-        pushWrapped(line.length > 0 ? line : ' ', '    │ ', (segment) => semantic.muted(segment), '    │ ')
+        this.pushWrapped(out, w, line.length > 0 ? line : ' ', '    │ ', (segment) => semantic.muted(segment), '    │ ')
       }
     }
-    pushWrapped(copy('transcriptExpandedHint'), '    ', (segment) => semantic.processMuted(segment))
+    this.pushWrapped(out, w, copy('transcriptExpandedHint'), '    ', (segment) => semantic.processMuted(segment))
   }
 
   private appendSteerStatus(out: string[], w: number): void {
     if (this.steerStatus === null) return
-    const text = STEER_STATUS_TEXT[this.steerStatus]
-    const width = Math.max(1, w - 2)
-    const wrapped = wrapTextWithAnsi(text, width)
+    const text = createTuiCopy(this.locale)(STEER_STATUS_KEY[this.steerStatus])
     const failed = this.steerStatus === 'discarded' || this.steerStatus === 'failed'
     const style = failed
       ? (segment: string): string => paint(segment, { color: 1 })
       : (segment: string): string => semantic.muted(segment)
-    for (const segment of wrapped.length > 0 ? wrapped : ['']) {
-      out.push(truncateToWidth(`  ${style(segment)}`, w, ''))
-    }
+    this.pushWrapped(out, w, text, '  ', style)
   }
 
   render(width: number): readonly string[] {
@@ -368,22 +356,10 @@ export class AssistantMarkdownBlock extends Markdown {
   }
 }
 
-function basenameOf(p: string): string {
-  const clean = p.replace(/\/+$/, '')
-  const parts = clean.split('/').filter(Boolean)
-  return parts[parts.length - 1] ?? clean ?? p
-}
-
 function compactInline(value: string, maxLength = 180): string {
   const clean = value.replace(/\s+/g, ' ').trim()
   if (clean.length <= maxLength) return clean
   return `${clean.slice(0, Math.max(1, maxLength - 1)).trimEnd()}…`
-}
-
-function formatPhaseDuration(durationMs: number | undefined): string {
-  if (durationMs === undefined || !Number.isFinite(durationMs)) return ''
-  if (durationMs < 1000) return ' for <1s'
-  return ` for ${Math.max(1, Math.round(durationMs / 1000))}s`
 }
 
 function formatCount(count: number, singular: string, plural: string): string {
@@ -395,20 +371,6 @@ function formatEditedLines(diffs: readonly FileDiff[]): string[] {
     const { adds, dels } = countDiffStats(diff)
     return `${semantic.processMuted('• Edited')} ${diff.path} ${paint(`+${adds}`, { color: 2 })} ${paint(`-${dels}`, { color: 1 })}`
   })
-}
-
-function formatPhaseHeadline(block: ProcessPhaseBlock): string {
-  const parts: string[] = []
-  if (block.counts.commands > 0) parts.push(formatCount(block.counts.commands, 'command', 'commands'))
-  if (block.counts.reads > 0) parts.push(formatCount(block.counts.reads, 'read', 'reads'))
-  if (block.counts.searches > 0) parts.push(formatCount(block.counts.searches, 'search', 'searches'))
-  if (block.counts.skills > 0) parts.push(formatCount(block.counts.skills, 'skill', 'skills'))
-  if (block.counts.tools > 0) parts.push(formatCount(block.counts.tools, 'tool', 'tools'))
-  const hasTools = parts.length > 0 || block.edits.length > 0 || block.failures.length > 0
-  const duration = formatPhaseDuration(block.durationMs)
-  if (block.hadThinking && !hasTools) return `▸ Thought${duration}`
-  const headline = `▸ Worked${duration}`
-  return parts.length > 0 ? `${headline} · ${parts.join(' · ')}` : headline
 }
 
 function formatFailureDetail(tool: HistoryToolEntry): string {
@@ -571,7 +533,7 @@ function aggregateTurnPhase(turn: ProcessTurnRecord): ProcessPhaseBlock {
 }
 
 /** Single collapsed summary row for a completed turn (expandable via the Shift+→ drawer). */
-export function formatTurnSummaryLine(turn: ProcessTurnRecord): string {
+export function formatTurnSummaryLine(turn: ProcessTurnRecord, locale: UiLocale = detectTerminalLocale()): string {
   const aggregate = aggregateTurnPhase(turn)
   const countParts: string[] = []
   if (aggregate.counts.commands > 0) countParts.push(formatCount(aggregate.counts.commands, 'command', 'commands'))
@@ -592,11 +554,11 @@ export function formatTurnSummaryLine(turn: ProcessTurnRecord): string {
     ? ` · ${formatTokensPerSecond(speed)} tok/s`
     : ''
   const details = countParts.length > 0 ? ` · ${countParts.join(' · ')}` : ''
-  return `▸ ${label}${duration === '' ? '' : ` ${duration}`}${speedPart}${details} · ⇧→ 过程`
+  return `▸ ${label}${duration === '' ? '' : ` ${duration}`}${speedPart}${details} · ${createTuiCopy(locale)('render.summaryDrawerHint')}`
 }
 
-export function createTurnSummaryView(turn: ProcessTurnRecord): Component {
-  return new ImmutableBlock([semantic.processMuted(formatTurnSummaryLine(turn))], false)
+export function createTurnSummaryView(turn: ProcessTurnRecord, locale: UiLocale = detectTerminalLocale()): Component {
+  return new ImmutableBlock([semantic.processMuted(formatTurnSummaryLine(turn, locale))], false)
 }
 
 export class TranscriptContainer extends Container {
@@ -633,8 +595,13 @@ export class TranscriptContainer extends Container {
   }
 
   private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
+    if (this.lastLogicalKind !== null && !(this.lastLogicalKind === 'process' && kind === 'process')) {
+      super.addChild(new BlankSeparatorBlock())
+    }
+    super.addChild(view)
     this.logicalEntries.push({ view, kind })
-    this.rebuild()
+    this.logicalBlocks = this.logicalEntries.length
+    this.lastLogicalKind = kind
   }
 
   appendBanner(banner: BannerHeader): void {
@@ -652,7 +619,7 @@ export class TranscriptContainer extends Container {
     this.lastLogicalKind = null
     this.userImageBlocks.clear()
     this.userQuoteBlocks.clear()
-    this.rebuild()
+    super.clear()
   }
 
   setImagePathsExpanded(expanded: boolean): void {
@@ -731,73 +698,10 @@ export class TranscriptContainer extends Container {
     return block
   }
 
-  appendThinking(text: string): Component {
-    const block = new ImmutableBlock([semantic.muted(`思考: ${text}`)], true)
-    this.appendLogical(block)
-    return block
-  }
-
-  appendThinkingFolded(durationMs: number): Component {
-    const ms = Number.isFinite(durationMs) ? durationMs : 0
-    const block = new ImmutableBlock([semantic.processMuted(`▸ Thought${formatPhaseDuration(ms)}`)], false)
-    this.appendLogical(block, 'process')
-    return block
-  }
-
-  appendPhaseSummary(block: ProcessPhaseBlock): Component {
-    const lines = [semantic.processMuted(formatPhaseHeadline(block))]
-    for (const tool of block.edits) lines.push(...formatEditedLines(tool.diffs ?? []))
-    for (const tool of block.failures) lines.push(paint(`✗ ${formatToolFailure(tool)}`, { color: 1 }))
-    const view = new ImmutableBlock(lines, false)
-    this.appendLogical(view, 'process')
-    return view
-  }
-
   appendAssistantMarkdown(initialText = ''): Markdown {
     const md = new AssistantMarkdownBlock(initialText)
     this.appendLogical(md)
     return md
-  }
-
-  appendExploreGroup(group: { kind?: 'explore'; tools: readonly HistoryToolEntry[] } | readonly HistoryToolEntry[]): Component {
-    const tools: readonly HistoryToolEntry[] = Array.isArray(group)
-      ? group
-      : (group as { tools: readonly HistoryToolEntry[] }).tools
-    let files = 0
-    let searches = 0
-    const labels: string[] = []
-    for (const tool of tools) {
-      const activity = classifyToolActivity(tool.name, tool.argumentsJson)
-      if (activity.verb === 'Searching' || activity.verb === 'Browsing') searches += 1
-      else files += 1
-      const rawTarget = activity.target?.replace(/\s+/g, ' ').trim() ?? ''
-      const label = rawTarget
-        ? (/^[^\s]+\/[^\s]+$/.test(rawTarget) ? basenameOf(rawTarget) : rawTarget)
-        : tool.name
-      labels.push(label)
-    }
-    const headline = semantic.processMuted(`• Explored ${files} files, ${searches} searches`)
-    const shown = labels.slice(0, 8).join(', ')
-    const more = labels.length > 8 ? `, +${labels.length - 8}` : ''
-    const subline = semantic.processMuted(`  ${shown !== '' ? `${shown}${more}` : 'no files or searches'}`)
-    const block = new ImmutableBlock([headline, subline], false)
-    this.appendLogical(block, 'process')
-    return block
-  }
-
-  appendEditedSummary(diffs: readonly FileDiff[]): Component {
-    const lines = formatEditedLines(diffs)
-    const block = new ImmutableBlock(lines, false)
-    this.appendLogical(block, 'process')
-    return block
-  }
-
-  appendToolSummary(summary: string, ok = true, _diffs?: FileDiff[]): void {
-    const mark = ok ? paint('✓ ', { color: 2 }) : paint('✗ ', { color: 1 })
-    const clean = compactInline(summary)
-    const text = ok ? semantic.processMuted(clean) : paint(clean, { color: 1 })
-    const block = new ImmutableBlock([`${mark}${text}`], false)
-    this.appendLogical(block, 'process')
   }
 
   appendNotice(text: string): void {
@@ -1078,28 +982,6 @@ export class LiveActivityBar implements Component {
     this.heldToolCallId = null
   }
 
-  setThinkingText(text: string): void {
-    if (text === '') {
-      this.thinkingActive = false
-      this.thinkingText = ''
-      return
-    }
-    const nowMs = this.now()
-    if (!this.thinkingActive) this.thinkingStartedAt = nowMs
-    this.thinkingActive = true
-    this.thinkingText = text.slice(-20000)
-    this.assistantOutputSeen = false
-    this.idleSinceMs = nowMs
-    const headline = extractThinkingHeadline(this.thinkingText)
-    this.heldActivity = {
-      group: 'thinking',
-      label: 'Thinking…',
-      ...(headline !== undefined ? { target: headline } : {}),
-      startRef: this.thinkingStartedAt,
-    }
-    this.heldToolCallId = null
-  }
-
   assistantDelta(text: string): void {
     if (text === '') return
     const nowMs = this.now()
@@ -1111,10 +993,6 @@ export class LiveActivityBar implements Component {
     this.heldActivity = null
     this.turnOutputChars += countCodePoints(text)
     this.rateEstimator.record(text, nowMs)
-  }
-
-  setAssistantOutput(seen = true): void {
-    this.assistantOutputSeen = seen
   }
 
   /** Calibrate the next turn's live token estimate against exact provider usage. */
@@ -1280,49 +1158,4 @@ export class LiveActivityBar implements Component {
     const line = `${base}${targetSegment} ${timerStyled}`
     return [truncateToWidth(line, w, '')]
   }
-}
-
-const MAX_DIFF_BODY_LINES = 120
-
-export class FileDiffComponent implements Component {
-  private readonly lines: readonly string[]
-  private cachedWidth = -1
-  private cached: readonly string[] = []
-
-  constructor(diffs: readonly FileDiff[]) {
-    const out: string[] = []
-    for (const d of diffs) {
-      const changes = computeLineChanges(d.oldText, d.newText)
-      const adds = changes.filter((c) => c.kind === 'add').length
-      const dels = changes.filter((c) => c.kind === 'del').length
-      out.push(semantic.accent(`▸ ${d.path}`) + semantic.muted(`  +${adds} -${dels}`))
-      const changedOnly = changes.filter((c) => c.kind !== 'ctx')
-      const body = changedOnly.length > 0 ? changedOnly : changes.slice(0, 0)
-      const shown = body.slice(0, MAX_DIFF_BODY_LINES)
-      for (const c of shown) {
-        const prefix = c.kind === 'add' ? '+ ' : '- '
-        out.push(c.kind === 'add' ? paint(prefix + c.text, { color: 2 }) : paint(prefix + c.text, { color: 1 }))
-      }
-      if (body.length > shown.length) {
-        out.push(semantic.muted(`… 省略其余 ${body.length - shown.length} 行变更`))
-      }
-    }
-    this.lines = out
-  }
-
-  invalidate(): void {
-    this.cachedWidth = -1
-  }
-
-  render(width: number): readonly string[] {
-    const w = Math.max(1, safeFloor(width, 1))
-    if (this.cachedWidth === w) return this.cached
-    this.cachedWidth = w
-    this.cached = this.lines.map((l) => truncateToWidth(l, w, ''))
-    return this.cached
-  }
-}
-
-export function textBlock(text: string): Component {
-  return new Text(text)
 }

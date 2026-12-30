@@ -130,6 +130,7 @@ describe('AboutScreenController', () => {
     const terminal = new MockTerminal(80, 24)
     let closed = 0
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.1',
       coreVersion: undefined,
       manageAltScreen: false,
@@ -175,6 +176,7 @@ describe('AboutScreenController', () => {
   it('manages alternate screen in standalone mode', () => {
     const terminal = new MockTerminal(80, 24)
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.1',
       coreVersion: '0.3.0',
       manageAltScreen: true,
@@ -229,6 +231,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
     let loginCalls = 0
     let closed = 0
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
       manageAltScreen: false,
@@ -272,6 +275,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
     let logoutCalls = 0
     let closed = 0
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
       manageAltScreen: false,
@@ -306,6 +310,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
 
     // Re-open in signed-in state, move cursor UP to Logout, and confirm
     const controller2 = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
       manageAltScreen: false,
@@ -340,6 +345,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
     let resolveLogin!: (res: { ok: boolean; reason?: string }) => void
 
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
       manageAltScreen: true,
@@ -393,6 +399,7 @@ describe('AboutScreenController auth menu and onboarding', () => {
     const terminal = new MockTerminal(20, 16)
     let cancelCount = 0
     const controller = new AboutScreenController(terminal, {
+      locale: 'en',
       version: '0.1.4',
       coreVersion: '0.4.0-alpha.1',
       manageAltScreen: false,

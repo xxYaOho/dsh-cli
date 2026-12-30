@@ -3,18 +3,13 @@
  *
  * Uses @earendil-works/pi-tui Normal Buffer (`clear2J=0, clear3J=0`) without starting a chat session.
  * All file writes go through injected actions (zero @deepseek-ai/* or bridge coupling).
+ * Sign-in flow, inline view container, and custom provider wizard live in dedicated modules
+ * and are re-exported here as a stable compatibility facade.
  */
 
 import {
-  decodePrintableKey,
-  isKeyRelease,
-  matchesKey,
   ProcessTerminal,
-  SelectList,
-  truncateToWidth,
   TuiMainScreen,
-  type Component,
-  type Focusable,
   type SelectItem,
   type Terminal,
 } from '@earendil-works/pi-tui'
@@ -24,30 +19,45 @@ import {
   formatAccountStatusLabel,
 } from '../cli/i18n.js'
 import { deriveProviderApiKeyEnv } from '../cli/settings-store.js'
-import type { UiLocale } from '../protocol/locale.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
-  PI_AI_PROTOCOL_OPTIONS,
-  type AccountAttemptSnapshot,
   type AccountStateResult,
   type AuxiliarySettings,
   type ClientEngine,
   type CredentialDescribeItem,
-  type DiscoveredModelEntry,
   type DshCliSettings,
   type McpConfigLayer,
   type McpServerStatus,
-  type PiAiThinkingLevel,
   type ProviderCatalogEntry,
   type RuntimeInitResult,
   type SettingSection,
   type SettingsDefaults,
-  type SettingsModelEntry,
   type SettingsProviderConfig,
 } from '../protocol/types.js'
+import {
+  startAccountSignInFlow,
+  type AccountSignInFlowHandle,
+} from './account-signin-flow.js'
+import { formatInlineErrorMessage } from './inline-screen-view.js'
+import { CustomProviderWizard } from './custom-provider-wizard.js'
+import {
+  SettingScreenView,
+  type TextInputPromptState,
+} from './inline-screen-view.js'
+import { formatHomePath } from './layout-utils.js'
 import { createSettingCopy, type SettingCopy } from './setting-copy.js'
-import { selectListTheme, semantic } from './theme.js'
+import { semantic } from './theme.js'
+import { createTuiCopy, resolveBuiltinModeDisplay, type TuiCopy } from './tui-copy.js'
 
-export { formatAccountPhaseLabel, formatAccountStatusLabel }
+export { startAccountSignInFlow, type AccountSignInFlowHandle } from './account-signin-flow.js'
+export { formatAccountPhaseLabel, formatAccountStatusLabel } from '../cli/i18n.js'
+export { SettingScreenView, type TextInputPromptState, type NoticeKind } from './inline-screen-view.js'
+export {
+  CustomProviderWizard,
+  type WizardViewPort,
+  type CustomProviderWizardDraft,
+  type CustomProviderWizardHooks,
+} from './custom-provider-wizard.js'
 
 export interface SettingPathEntry {
   group: string
@@ -80,7 +90,7 @@ export interface SettingAppContext {
   onRequestExit?: () => Promise<void> | void
 }
 
-export type NoticeKind = 'info' | 'success' | 'warning' | 'error'
+export type MutationOutcome<T> = { ok: true; value: T } | { ok: false }
 
 interface ProviderViewItem {
   id: string
@@ -90,18 +100,6 @@ interface ProviderViewItem {
   config?: SettingsProviderConfig
   modelCount: number
   error?: string
-}
-
-export interface TextInputPromptState {
-  title: string
-  subtitle?: string
-  label: string
-  value: string
-  placeholder?: string
-  masked?: boolean
-  allowEmpty?: boolean
-  onSubmit: (value: string) => Promise<void> | void
-  onCancel: () => void
 }
 
 const DEFAULT_KEY_ENV_BY_PROVIDER: Record<string, string> = {
@@ -135,178 +133,10 @@ function defaultPermissions(copy: SettingCopy) {
   ]
 }
 
-function reasoningPresets(copy: SettingCopy): Array<{
-  value: string
-  label: string
-  description: string
-  efforts: PiAiThinkingLevel[] | false
-}> {
-  return [
-    { value: 'standard', label: 'low, medium, high', description: copy('reasoning.standardDesc'), efforts: ['low', 'medium', 'high'] },
-    { value: 'extended', label: 'off, low, medium, high, max', description: copy('reasoning.extendedDesc'), efforts: ['off', 'low', 'medium', 'high', 'max'] },
-    { value: 'none', label: copy('reasoning.noneLabel'), description: copy('reasoning.noneDesc'), efforts: false },
-  ]
-}
-
-const PROVIDER_ID_RE = /^[a-z][a-z0-9-]*$/
 const ENV_VAR_RE = /^[A-Za-z_][A-Za-z0-9_]*$/
-
-function resolveInitialReasoningEfforts(existing: SettingsProviderConfig): PiAiThinkingLevel[] | false {
-  const first = existing.models?.[0]
-  if (first && typeof first !== 'string' && first.reasoningEfforts !== undefined) {
-    return first.reasoningEfforts as PiAiThinkingLevel[] | false
-  }
-  return ['low', 'medium', 'high']
-}
-
-function abbreviateHome(fullPath: string, homeDir?: string): string {
-  if (!homeDir) return fullPath
-  if (fullPath === homeDir) return '~'
-  if (fullPath.startsWith(`${homeDir}/`)) return `~/${fullPath.slice(homeDir.length + 1)}`
-  return fullPath
-}
 
 function defaultEnvForProvider(providerId: string): string {
   return DEFAULT_KEY_ENV_BY_PROVIDER[providerId] ?? deriveProviderApiKeyEnv(providerId)
-}
-
-function isTerminalAccountPhase(phase: AccountAttemptSnapshot['phase']): boolean {
-  return phase === 'succeeded' || phase === 'cancelled' || phase === 'expired' || phase === 'failed'
-}
-
-export interface AccountSignInFlowHandle {
-  readonly done: Promise<AccountStateResult>
-  cancel: () => Promise<AccountStateResult | null>
-  dispose: () => void
-}
-
-/**
- * Subscribe to account.updated BEFORE calling accountSignIn, buffer pre-return events,
- * then reconcile strictly by the returned attempt.id (ignoring stale terminal events
- * from a previous attempt and converging immediately on an already-terminal snapshot).
- */
-export function startAccountSignInFlow(
-  engine: ClientEngine,
-  options: {
-    openUrl?: (url: string) => Promise<boolean>
-    locale?: 'zh' | 'en'
-    onUpdate?: (state: AccountStateResult) => void
-  } = {},
-): AccountSignInFlowHandle {
-  const openUrl = options.openUrl ?? openUrlInBrowser
-  let targetAttemptId: string | null = null
-  const preReturnBuffer: AccountStateResult[] = []
-  let lastRenderKey = ''
-  let openedUrl: string | null = null
-  let settled = false
-  let disposed = false
-  let unsubscribed = false
-  let cancelRequested = false
-  let resolveDone!: (state: AccountStateResult) => void
-  let rejectDone!: (err: unknown) => void
-  let markReturned!: () => void
-  const returnedSignal = new Promise<void>((resolve) => {
-    markReturned = resolve
-  })
-
-  const done = new Promise<AccountStateResult>((resolve, reject) => {
-    resolveDone = resolve
-    rejectDone = reject
-  })
-  void done.catch(() => {})
-
-  const unsubscribe = engine.onEvent((event) => {
-    if (event.kind !== 'account.updated') return
-    const state = event.state
-    if (disposed || settled) return
-    if (targetAttemptId === null) {
-      preReturnBuffer.push(state)
-      return
-    }
-    applyState(state)
-  })
-
-  function cleanupSubscription(): void {
-    if (unsubscribed) return
-    unsubscribed = true
-    unsubscribe()
-  }
-
-  function applyState(state: AccountStateResult): void {
-    const attempt = state.attempt
-    if (!attempt || attempt.id !== targetAttemptId || settled || disposed) return
-    const renderKey = `${attempt.id}:${attempt.phase}:${attempt.authorizeUrl ?? ''}:${attempt.errorCode ?? ''}:${state.status}`
-    if (renderKey !== lastRenderKey) {
-      lastRenderKey = renderKey
-      if (attempt.authorizeUrl && openedUrl !== attempt.authorizeUrl) {
-        openedUrl = attempt.authorizeUrl
-        void Promise.resolve(openUrl(attempt.authorizeUrl)).catch(() => false)
-      }
-      options.onUpdate?.(state)
-    }
-    if (isTerminalAccountPhase(attempt.phase)) {
-      settled = true
-      cleanupSubscription()
-      resolveDone(state)
-    }
-  }
-
-  void (async () => {
-    let returned: AccountStateResult
-    try {
-      returned = await engine.accountSignIn(options.locale ? { locale: options.locale } : {})
-    } catch (err) {
-      settled = true
-      disposed = true
-      cleanupSubscription()
-      markReturned()
-      rejectDone(err)
-      return
-    }
-    markReturned()
-    if (disposed || settled) return
-    targetAttemptId = returned.attempt?.id ?? null
-    if (targetAttemptId === null) {
-      settled = true
-      cleanupSubscription()
-      resolveDone(returned)
-      return
-    }
-    for (const buffered of preReturnBuffer.splice(0)) {
-      if (settled) break
-      if (buffered.attempt?.id === targetAttemptId) applyState(buffered)
-    }
-    if (!settled) applyState(returned)
-  })()
-
-  async function cancelRpc(): Promise<AccountStateResult | null> {
-    if (!targetAttemptId || settled) return null
-    try {
-      return await engine.accountCancelSignIn({ attemptId: targetAttemptId })
-    } catch {
-      return null
-    }
-  }
-
-  return {
-    done,
-    async cancel() {
-      cancelRequested = true
-      if (!targetAttemptId) {
-        void returnedSignal.then(() => {
-          if (cancelRequested && !settled && targetAttemptId) void cancelRpc()
-        })
-        return null
-      }
-      if (settled) return null
-      return cancelRpc()
-    },
-    dispose() {
-      if (disposed) return
-      disposed = true
-      cleanupSubscription()
-    },
-  }
 }
 
 function formatCredentialBadge(
@@ -357,685 +187,231 @@ type ScreenView =
   | { kind: 'path-list' }
   | { kind: 'text-input'; prompt: TextInputPromptState }
 
-export class SettingScreenView implements Component, Focusable {
-  focused = false
-  private readonly copy: SettingCopy
-  private list: SelectList | null = null
-  private staticLines: string[] = []
-  private headerTitle = 'dsc setting'
-  private headerSubtitle = ''
-  private footerHint: string
-  private notice: { kind: NoticeKind; text: string } | null = null
-  private textPrompt: TextInputPromptState | null = null
-  private onBackAction: (() => void) | null = null
-  private onQuitAction: (() => void) | null = null
+type DefaultSubScreenKind =
+  | 'auxiliary-model'
+  | 'default-model'
+  | 'default-effort'
+  | 'default-permission'
+  | 'default-mode'
 
-  constructor(copy: SettingCopy = createSettingCopy('zh')) {
-    this.copy = copy
-    this.footerHint = copy('hint.menuNav')
-  }
-
-  setHandlers(handlers: { onBack: () => void; onQuit: () => void }): void {
-    this.onBackAction = handlers.onBack
-    this.onQuitAction = handlers.onQuit
-  }
-
-  setNotice(kind: NoticeKind, text: string): void {
-    this.notice = { kind, text }
-  }
-
-  clearNotice(): void {
-    this.notice = null
-  }
-
-  showMenu(opts: {
-    title: string
-    subtitle?: string
-    items: SelectItem[]
-    preselectValue?: string
-    maxVisible?: number
-    footerHint?: string
-    onSelect: (item: SelectItem) => void
-  }): void {
-    this.textPrompt = null
-    this.staticLines = []
-    this.headerTitle = opts.title
-    this.headerSubtitle = opts.subtitle ?? ''
-    this.footerHint = opts.footerHint ?? this.copy('hint.menuNav')
-    const list = new SelectList(opts.items, opts.maxVisible ?? 10, selectListTheme)
-    if (opts.preselectValue !== undefined) {
-      const idx = opts.items.findIndex((item) => item.value === opts.preselectValue)
-      if (idx >= 0) list.setSelectedIndex(idx)
-    }
-    list.onSelect = (item) => opts.onSelect(item)
-    list.onCancel = () => this.onBackAction?.()
-    this.list = list
-  }
-
-  showStatic(opts: {
-    title: string
-    subtitle?: string
-    lines: string[]
-    footerHint?: string
-  }): void {
-    this.textPrompt = null
-    this.list = null
-    this.headerTitle = opts.title
-    this.headerSubtitle = opts.subtitle ?? ''
-    this.staticLines = opts.lines
-    this.footerHint = opts.footerHint ?? this.copy('hint.staticBack')
-  }
-
-  showTextPrompt(prompt: TextInputPromptState): void {
-    this.list = null
-    this.staticLines = []
-    this.headerTitle = prompt.title
-    this.headerSubtitle = prompt.subtitle ?? ''
-    this.textPrompt = { ...prompt }
-    this.footerHint = prompt.allowEmpty
-      ? this.copy('hint.textPromptOptional')
-      : this.copy('hint.textPrompt')
-  }
-
-  handleInput(data: string): void {
-    if (isKeyRelease(data)) return
-    if (matchesKey(data, 'ctrl+c')) {
-      this.onQuitAction?.()
-      return
-    }
-
-    if (this.textPrompt) {
-      const prompt = this.textPrompt
-      if (matchesKey(data, 'escape')) {
-        prompt.onCancel()
-        return
-      }
-      if (matchesKey(data, 'enter')) {
-        const trimmed = prompt.value.trim()
-        if (!trimmed && !prompt.allowEmpty) {
-          this.setNotice('error', this.copy('prompt.required', { label: prompt.label }))
-          return
-        }
-        void Promise.resolve(prompt.onSubmit(trimmed))
-        return
-      }
-      if (matchesKey(data, 'backspace')) {
-        const chars = Array.from(prompt.value)
-        chars.pop()
-        prompt.value = chars.join('')
-        return
-      }
-      if (matchesKey(data, 'ctrl+u')) {
-        prompt.value = ''
-        return
-      }
-      // Support bracketed paste and regular printable characters
-      const pasted = data.startsWith('\x1b[200~') && data.endsWith('\x1b[201~')
-        ? data.slice(6, -6).replace(/[\r\n]+/g, '')
-        : null
-      if (pasted !== null) {
-        prompt.value += pasted
-        return
-      }
-      const printable = decodePrintableKey(data)
-      if (printable !== undefined && printable.length > 0) {
-        prompt.value += printable
-        return
-      }
-      if (!data.startsWith('\x1b') && !/[\x00-\x1f\x7f]/.test(data)) {
-        prompt.value += data
-      }
-      return
-    }
-
-    if (data === 'q' || data === 'Q') {
-      this.onQuitAction?.()
-      return
-    }
-    if (matchesKey(data, 'escape')) {
-      this.onBackAction?.()
-      return
-    }
-    if (this.list) {
-      this.list.handleInput(data)
-    }
-  }
-
-  invalidate(): void {
-    this.list?.invalidate()
-  }
-
-  render(width: number): string[] {
-    const w = Math.max(20, Math.floor(width))
-    const rule = semantic.muted('─'.repeat(Math.min(w, 78)))
-    const out: string[] = []
-    out.push(truncateToWidth(semantic.accentBold(this.headerTitle), w, ''))
-    if (this.headerSubtitle) {
-      out.push(truncateToWidth(semantic.muted(this.headerSubtitle), w, ''))
-    }
-    out.push(rule)
-
-    if (this.textPrompt) {
-      const p = this.textPrompt
-      const displayVal = p.masked
-        ? '•'.repeat(Array.from(p.value).length)
-        : p.value
-      const shown = displayVal.length > 0
-        ? `${displayVal}${semantic.accent('▏')}`
-        : `${semantic.muted(p.placeholder ?? '')}${semantic.accent('▏')}`
-      out.push(truncateToWidth(`${semantic.bold(p.label)}: ${shown}`, w, ''))
-      out.push('')
-    } else if (this.list) {
-      out.push(...this.list.render(w))
-    } else {
-      for (const line of this.staticLines) {
-        out.push(truncateToWidth(line, w, ''))
-      }
-    }
-
-    if (this.notice) {
-      out.push('')
-      const styled =
-        this.notice.kind === 'error'
-          ? semantic.error(`[error] ${this.notice.text}`)
-          : this.notice.kind === 'warning'
-            ? semantic.warning(`[warn] ${this.notice.text}`)
-            : this.notice.kind === 'success'
-              ? semantic.success(`[ok] ${this.notice.text}`)
-              : semantic.info(this.notice.text)
-      out.push(truncateToWidth(styled, w, ''))
-    }
-
-    out.push(rule)
-    out.push(truncateToWidth(semantic.muted(this.footerHint), w, ''))
-    return out.map((line) => truncateToWidth(line, Math.max(1, Math.floor(width) || 1), ''))
-  }
+interface DefaultSubScreenActions {
+  saveDefaults: (patch: SettingsDefaults) => void
+  resetDefault: (key: keyof SettingsDefaults) => void
+  saveAuxiliary: (patch: Partial<AuxiliarySettings>) => void
+  resetAuxiliaryModel: () => void
 }
 
-export interface WizardViewPort {
-  showTextPrompt(prompt: TextInputPromptState): void
-  showMenu(opts: {
-    title: string
-    subtitle?: string
-    items: SelectItem[]
-    preselectValue?: string
-    maxVisible?: number
-    footerHint?: string
-    onSelect: (item: SelectItem) => void
-  }): void
-  showStatic(opts: { title: string; subtitle?: string; lines: string[]; footerHint?: string }): void
-  setNotice(kind: NoticeKind, text: string): void
-  clearNotice(): void
+interface DefaultSubScreenSpec {
+  title: string
+  subtitle: string
+  items: SelectItem[]
+  preselectValue?: string
+  run: (itemValue: string) => string | null
 }
 
-export interface CustomProviderWizardDraft {
-  editing: boolean
-  id: string
-  displayName: string
-  api: string
-  baseURL: string
-  apiKey: string
-  apiKeyEnv: string
-  models: SettingsModelEntry[]
-  modelsCsv: string
-  reasoningEfforts: PiAiThinkingLevel[] | false
+interface DefaultSubScreenBuildContext {
+  copy: SettingCopy
+  locale: UiLocale
+  settings: DshCliSettings
+  providers: ProviderCatalogEntry[]
+  initResult?: RuntimeInitResult
+  settingsDisplay: string
+  actions: DefaultSubScreenActions
 }
 
-type WizardStep =
-  | 'id'
-  | 'protocol'
-  | 'baseUrl'
-  | 'apiKey'
-  | 'discovering'
-  | 'models'
-  | 'models-manual'
-  | 'reasoning'
-
-export interface CustomProviderWizardHooks {
-  engine?: ClientEngine
-  locale?: UiLocale
-  titlePrefix?: string
-  view: WizardViewPort
-  render: () => void
-  onCancelWizard: () => void
-  onCommitted: (result: { providerId: string; modelId: string }) => Promise<void> | void
-  persistProvider: (
-    providerId: string,
-    config: SettingsProviderConfig,
-  ) => Promise<DshCliSettings | void> | DshCliSettings | void
+interface DefaultSubScreenDescriptor {
+  titleKey: Parameters<SettingCopy>[0]
+  subtitleKey: Parameters<SettingCopy>[0]
+  buildItems: (ctx: DefaultSubScreenBuildContext) => { items: SelectItem[]; preselectValue?: string }
+  run: (itemValue: string, ctx: DefaultSubScreenBuildContext) => string | null
 }
 
-export class CustomProviderWizard {
-  private readonly copy: SettingCopy
-  private draft: CustomProviderWizardDraft
-  private step: WizardStep = 'id'
-  private generation = 0
-  private disposed = false
-  private committing = false
-  private baseProvider: SettingsProviderConfig | undefined
-  private discovered: DiscoveredModelEntry[] = []
-  private selectedIds = new Set<string>()
-
-  constructor(private readonly hooks: CustomProviderWizardHooks, draft?: CustomProviderWizardDraft) {
-    this.copy = createSettingCopy(hooks.locale ?? 'zh')
-    this.draft = draft ?? {
-      editing: false,
-      id: '',
-      displayName: '',
-      api: 'openai-completions',
-      baseURL: '',
-      apiKey: '',
-      apiKeyEnv: '',
-      models: [],
-      modelsCsv: '',
-      reasoningEfforts: ['low', 'medium', 'high'],
-    }
-  }
-
-  start(existingId?: string, existing?: SettingsProviderConfig): void {
-    this.baseProvider = existing ? { ...existing } : undefined
-    if (existingId !== undefined && existing) {
-      this.draft = {
-        editing: true,
-        id: existingId,
-        displayName: existing.displayName ?? existingId,
-        api: existing.api ?? 'openai-completions',
-        baseURL: existing.baseURL ?? '',
-        apiKey: '',
-        apiKeyEnv: deriveProviderApiKeyEnv(existingId),
-        models: (existing.models ?? []).map((m) => (typeof m === 'string' ? { id: m } : { ...m })),
-        modelsCsv: (existing.models ?? [])
-          .map((m) => (typeof m === 'string' ? m : m.id))
-          .join(', '),
-        reasoningEfforts: resolveInitialReasoningEfforts(existing),
+const DEFAULT_SUBSCREEN_DESCRIPTORS: Record<DefaultSubScreenKind, DefaultSubScreenDescriptor> = {
+  'auxiliary-model': {
+    titleKey: 'screen.auxiliary',
+    subtitleKey: 'default.savedSubtitle',
+    buildItems: ({ copy, settings, providers }) => {
+      const auxModel = settings.auxiliary?.model
+      const pairs: Array<{ provider: string; model: string }> = []
+      const items: SelectItem[] = [
+        { value: '__reset__', label: copy('aux.resetLabel'), description: copy('aux.resetDesc') },
+        { value: 'primary', label: copy('aux.primaryLabel'), description: copy('aux.primaryDesc') },
+        { value: 'auto', label: copy('aux.autoLabel'), description: copy('aux.autoDesc') },
+      ]
+      for (const p of providers) {
+        for (const m of p.models) {
+          const idx = pairs.length
+          pairs.push({ provider: p.id, model: m.id })
+          const isCurrent =
+            (typeof auxModel === 'string' && auxModel === `${p.id}/${m.id}`) ||
+            (auxModel !== undefined &&
+              typeof auxModel === 'object' &&
+              auxModel.provider === p.id &&
+              auxModel.model === m.id)
+          items.push({
+            value: String(idx),
+            label: m.id,
+            description: `${p.displayName ?? p.id}${isCurrent ? copy('aux.current') : ''}`,
+          })
+        }
       }
-      this.showProtocol()
-      return
-    }
-    this.promptId()
-  }
-
-  dispose(): void {
-    this.disposed = true
-    this.generation += 1
-  }
-
-  back(): void {
-    if (this.disposed) return
-    this.hooks.view.clearNotice()
-    switch (this.step) {
-      case 'id':
-        this.dispose()
-        this.hooks.onCancelWizard()
-        return
-      case 'protocol':
-        if (this.draft.editing) {
-          this.dispose()
-          this.hooks.onCancelWizard()
-        } else {
-          this.promptId()
-        }
-        return
-      case 'baseUrl':
-        this.showProtocol()
-        return
-      case 'apiKey':
-        this.promptBaseUrl()
-        return
-      case 'discovering':
-      case 'models':
-      case 'models-manual':
-        this.promptApiKey()
-        return
-      case 'reasoning':
-        if (this.discovered.length > 0) this.showDiscoveredModels()
-        else this.promptManualModels()
-        return
-    }
-  }
-
-  private title(suffixKey: 'wizard.suffixProtocol' | 'wizard.suffixBaseUrl' | 'wizard.suffixApiKey' | 'wizard.suffixModels' | 'wizard.suffixReasoning'): string {
-    const id = this.draft.id || this.copy('wizard.newId')
-    const title = this.copy('screen.wizardTitle', { id, suffix: this.copy(suffixKey) })
-    return this.hooks.titlePrefix ? `${this.hooks.titlePrefix}${title.replace(/^dsc setting/, '')}` : title
-  }
-
-  private promptId(): void {
-    this.step = 'id'
-    const title = this.copy('screen.wizardAdd')
-    this.hooks.view.showTextPrompt({
-      title: this.hooks.titlePrefix ? `${this.hooks.titlePrefix}${title.replace(/^dsc setting/, '')}` : title,
-      subtitle: this.copy('wizard.stepIdSubtitle'),
-      label: 'Provider ID',
-      value: this.draft.id,
-      placeholder: 'my-gw',
-      onSubmit: (id) => {
-        if (!PROVIDER_ID_RE.test(id)) {
-          this.hooks.view.setNotice('error', this.copy('wizard.idInvalid'))
-          this.hooks.render()
-          return
-        }
-        this.draft.id = id
-        this.draft.apiKeyEnv = deriveProviderApiKeyEnv(id)
-        this.hooks.view.clearNotice()
-        this.showProtocol()
-      },
-      onCancel: () => this.back(),
-    })
-    this.hooks.render()
-  }
-
-  private showProtocol(): void {
-    this.step = 'protocol'
-    this.hooks.view.showMenu({
-      title: this.title('wizard.suffixProtocol'),
-      subtitle: this.copy('wizard.stepProtocolSubtitle', { provider: this.draft.id }),
-      items: PI_AI_PROTOCOL_OPTIONS.map((o) => ({
-        value: o.id,
-        label: o.label,
-        description: o.id,
-      })),
-      preselectValue: this.draft.api,
-      footerHint: this.copy('hint.wizardMenu'),
-      onSelect: (item) => {
-        this.draft.api = item.value
-        this.hooks.view.clearNotice()
-        this.promptBaseUrl()
-      },
-    })
-    this.hooks.render()
-  }
-
-  private promptBaseUrl(): void {
-    this.step = 'baseUrl'
-    this.hooks.view.showTextPrompt({
-      title: this.title('wizard.suffixBaseUrl'),
-      subtitle: this.copy('wizard.stepBaseUrlSubtitle', { api: this.draft.api }),
-      label: 'Base URL',
-      value: this.draft.baseURL,
-      placeholder: 'https://api.example.com/v1',
-      onSubmit: (url) => {
-        if (!/^https?:\/\/\S+$/i.test(url)) {
-          this.hooks.view.setNotice('error', this.copy('wizard.baseUrlInvalid'))
-          this.hooks.render()
-          return
-        }
-        this.draft.baseURL = url
-        this.hooks.view.clearNotice()
-        this.promptApiKey()
-      },
-      onCancel: () => this.back(),
-    })
-    this.hooks.render()
-  }
-
-  private promptApiKey(): void {
-    this.step = 'apiKey'
-    this.draft.apiKeyEnv = deriveProviderApiKeyEnv(this.draft.id)
-    this.hooks.view.showTextPrompt({
-      title: this.title('wizard.suffixApiKey'),
-      subtitle: this.copy('wizard.stepApiKeySubtitle', { ref: this.draft.apiKeyEnv }),
-      label: `${this.draft.apiKeyEnv} value`,
-      value: this.draft.apiKey,
-      placeholder: this.copy('wizard.apiKeyPlaceholder'),
-      masked: true,
-      allowEmpty: true,
-      onSubmit: (secret) => {
-        this.draft.apiKey = secret
-        this.hooks.view.clearNotice()
-        void this.discoverModels()
-      },
-      onCancel: () => this.back(),
-    })
-    this.hooks.render()
-  }
-
-  private async discoverModels(): Promise<void> {
-    this.step = 'discovering'
-    const token = ++this.generation
-    this.hooks.view.showStatic({
-      title: this.title('wizard.suffixModels'),
-      subtitle: this.copy('wizard.stepDiscoveringSubtitle', { baseURL: this.draft.baseURL }),
-      lines: [
-        semantic.muted(this.copy('wizard.discoveringLine')),
-        semantic.muted(this.copy('hint.discovering')),
-      ],
-      footerHint: this.copy('hint.wizardMenu'),
-    })
-    this.hooks.render()
-
-    let failure: string | null = null
-    let models: DiscoveredModelEntry[] = []
-    if (!this.hooks.engine) {
-      failure = this.copy('wizard.noModelService')
-    } else {
-      try {
-        const res = await this.hooks.engine.discoverModels({
-          api: this.draft.api,
-          baseURL: this.draft.baseURL,
-          ...(this.draft.apiKey ? { apiKey: this.draft.apiKey } : {}),
-        })
-        models = res.models ?? []
-      } catch (err) {
-        failure = err instanceof Error ? err.message : String(err)
-      }
-    }
-
-    if (this.disposed || token !== this.generation) return
-    this.discovered = models
-    this.selectedIds = new Set(models.map((m) => m.id))
-    if (failure !== null || models.length === 0) {
-      this.hooks.view.setNotice(
-        'warning',
-        failure
-          ? this.copy('wizard.discoveryFailed', { failure })
-          : this.copy('wizard.noModelsReturned'),
-      )
-      this.promptManualModels(false)
-      return
-    }
-    this.showDiscoveredModels('__confirm__')
-  }
-
-  private showDiscoveredModels(preselectValue = '__confirm__'): void {
-    this.step = 'models'
-    const entriesById = new Map(this.discovered.map((m) => [m.id, m]))
-    const items: SelectItem[] = [
-      {
-        value: '__confirm__',
-        label: this.copy('wizard.confirmModelsLabel', {
-          selected: this.selectedIds.size,
-          total: this.discovered.length,
-        }),
-        description:
-          this.selectedIds.size === this.discovered.length
-            ? this.copy('wizard.confirmAllDesc')
-            : this.copy('wizard.confirmSelectedDesc'),
-      },
-      ...this.discovered.map((m) => {
-        const descParts = [
-          m.name && m.name !== m.id ? m.name : '',
-          m.contextWindow ? `ctx=${m.contextWindow}` : '',
-        ].filter(Boolean)
-        return {
-          value: `model:${m.id}`,
-          label: `${this.selectedIds.has(m.id) ? '[x]' : '[ ]'} ${m.id}`,
-          description: descParts.join(' · ') || this.copy('wizard.modelToggleDesc'),
-        }
-      }),
-      {
-        value: '__manual__',
-        label: this.copy('wizard.manualModelsLabel'),
-        description: this.copy('wizard.manualModelsDesc'),
-      },
-    ]
-    this.hooks.view.showMenu({
-      title: this.title('wizard.suffixModels'),
-      subtitle: this.copy('wizard.stepDiscoveredSubtitle', { count: this.discovered.length }),
-      items,
-      preselectValue,
-      maxVisible: 12,
-      footerHint: this.copy('hint.wizardMenu'),
-      onSelect: (item) => {
-        if (item.value === '__confirm__') {
-          if (this.selectedIds.size === 0) {
-            this.hooks.view.setNotice('error', this.copy('wizard.selectAtLeastOne'))
-            this.hooks.render()
-            return
-          }
-          this.draft.models = this.discovered
-            .filter((m) => this.selectedIds.has(m.id))
-            .map((m) => {
-              const extra: SettingsModelEntry = { id: m.id }
-              if (m.name !== undefined) extra.name = m.name
-              if (m.contextWindow !== undefined) extra.contextWindow = m.contextWindow
-              if (m.maxTokens !== undefined) extra.maxTokens = m.maxTokens
-              if (m.inputModalities !== undefined) extra.input = m.inputModalities
-              return extra
-            })
-          this.draft.modelsCsv = this.draft.models.map((m) => m.id).join(', ')
-          this.hooks.view.clearNotice()
-          this.showReasoning()
-          return
-        }
-        if (item.value === '__manual__') {
-          this.draft.modelsCsv = [...this.selectedIds].join(', ') || this.draft.modelsCsv
-          this.promptManualModels(true)
-          return
-        }
-        if (item.value.startsWith('model:')) {
-          const id = item.value.slice('model:'.length)
-          if (entriesById.has(id)) {
-            if (this.selectedIds.has(id)) this.selectedIds.delete(id)
-            else this.selectedIds.add(id)
-          }
-          this.showDiscoveredModels(item.value)
-        }
-      },
-    })
-    this.hooks.render()
-  }
-
-  private promptManualModels(clearNotice = true): void {
-    this.step = 'models-manual'
-    const prefill = this.draft.modelsCsv || this.draft.models.map((m) => m.id).join(', ') || [...this.selectedIds].join(', ')
-    this.hooks.view.showTextPrompt({
-      title: this.title('wizard.suffixModels'),
-      subtitle: this.copy('wizard.stepManualSubtitle'),
-      label: 'Models',
-      value: prefill,
-      placeholder: 'gpt-4o, deepseek-chat',
-      allowEmpty: false,
-      onSubmit: (csv) => {
-        const ids = csv.split(',').map((s) => s.trim()).filter(Boolean)
-        if (ids.length === 0) {
-          this.hooks.view.setNotice('error', this.copy('wizard.atLeastOneModel'))
-          this.hooks.render()
-          return
-        }
-        const discoveredMap = new Map(this.discovered.map((m) => [m.id, m]))
-        this.draft.models = ids.map((id) => {
-          const found = discoveredMap.get(id)
-          const entry: SettingsModelEntry = { id }
-          if (found?.name !== undefined) entry.name = found.name
-          if (found?.contextWindow !== undefined) entry.contextWindow = found.contextWindow
-          if (found?.maxTokens !== undefined) entry.maxTokens = found.maxTokens
-          if (found?.inputModalities !== undefined) entry.input = found.inputModalities
-          return entry
-        })
-        this.draft.modelsCsv = ids.join(', ')
-        this.hooks.view.clearNotice()
-        this.showReasoning()
-      },
-      onCancel: () => this.back(),
-    })
-    if (clearNotice) this.hooks.view.clearNotice()
-    this.hooks.render()
-  }
-
-  private showReasoning(): void {
-    this.step = 'reasoning'
-    const presets = reasoningPresets(this.copy)
-    this.hooks.view.showMenu({
-      title: this.title('wizard.suffixReasoning'),
-      subtitle: this.copy('wizard.stepReasoningSubtitle'),
-      items: presets.map((p) => ({
-        value: p.value,
-        label: p.label,
-        description: p.description,
-      })),
-      footerHint: this.copy('hint.wizardMenu'),
-      onSelect: (item) => {
-        const preset = presets.find((p) => p.value === item.value)
-        this.draft.reasoningEfforts = preset ? preset.efforts : ['low', 'medium', 'high']
-        void this.commit()
-      },
-    })
-    this.hooks.render()
-  }
-
-  private async commit(): Promise<void> {
-    if (this.committing || this.disposed) return
-    this.committing = true
-    const apiKeyEnv = deriveProviderApiKeyEnv(this.draft.id)
-    this.draft.apiKeyEnv = apiKeyEnv
-
-    if (this.draft.apiKey && this.hooks.engine) {
-      try {
-        await this.hooks.engine.setCredential({ ref: apiKeyEnv, value: this.draft.apiKey })
-      } catch (err) {
-        this.committing = false
-        this.hooks.view.setNotice(
-          'error',
-          this.copy('wizard.saveCredentialFailed', { message: (err as Error).message }),
+      let preselectValue: string | undefined
+      if (auxModel === 'primary' || auxModel === 'auto') {
+        preselectValue = auxModel
+      } else {
+        const curIdx = pairs.findIndex(
+          (x) =>
+            auxModel === `${x.provider}/${x.model}` ||
+            (auxModel !== undefined &&
+              typeof auxModel === 'object' &&
+              auxModel.provider === x.provider &&
+              auxModel.model === x.model),
         )
-        this.hooks.render()
-        return
+        if (curIdx >= 0) preselectValue = String(curIdx)
       }
-    }
-
-    const prevModels = new Map<string, SettingsModelEntry>()
-    for (const m of this.baseProvider?.models ?? []) {
-      const entry = typeof m === 'string' ? { id: m } : m
-      prevModels.set(entry.id, entry)
-    }
-    const providerConfig: SettingsProviderConfig = {
-      ...this.baseProvider,
-      displayName: this.draft.displayName || this.draft.id,
-      api: this.draft.api,
-      baseURL: this.draft.baseURL,
-      apiKeyEnv,
-      models: this.draft.models.map((m) => {
-        const existing = prevModels.get(m.id)
-        const merged: SettingsModelEntry = {
-          ...existing,
-          ...m,
-          reasoningEfforts: this.draft.reasoningEfforts,
+      return { items, ...(preselectValue !== undefined ? { preselectValue } : {}) }
+    },
+    run: (itemValue, { copy, providers, actions }) => {
+      if (itemValue === '__reset__') {
+        actions.resetAuxiliaryModel()
+        return copy('aux.resetNotice')
+      }
+      if (itemValue === 'primary') {
+        actions.saveAuxiliary({ model: 'primary' })
+        return copy('aux.primaryNotice')
+      }
+      if (itemValue === 'auto') {
+        actions.saveAuxiliary({ model: 'auto' })
+        return copy('aux.autoNotice')
+      }
+      const auxPairs: Array<{ provider: string; model: string }> = []
+      for (const p of providers) for (const m of p.models) auxPairs.push({ provider: p.id, model: m.id })
+      const pair = auxPairs[Number(itemValue)]
+      if (!pair) return null
+      const target = `${pair.provider}/${pair.model}`
+      actions.saveAuxiliary({ model: target })
+      return copy('aux.setNotice', { target })
+    },
+  },
+  'default-model': {
+    titleKey: 'screen.defaultModel',
+    subtitleKey: 'model.subtitle',
+    buildItems: ({ copy, settings, providers }) => {
+      const defs = settings.defaults ?? {}
+      const pairs: Array<{ provider: string; model: string }> = []
+      const items: SelectItem[] = [
+        { value: '__reset__', label: copy('model.resetLabel'), description: copy('model.resetDesc') },
+      ]
+      for (const p of providers) {
+        for (const m of p.models) {
+          const idx = pairs.length
+          pairs.push({ provider: p.id, model: m.id })
+          const isCurrent = defs.provider === p.id && defs.model === m.id
+          items.push({
+            value: String(idx),
+            label: m.id,
+            description: `${p.displayName ?? p.id}${isCurrent ? copy('aux.current') : ''}`,
+          })
         }
-        if (merged.multimodal !== undefined && merged.input !== undefined && m.multimodal === undefined) {
-          // Preserve the existing boolean switch over discovery-supplied advanced input arrays.
-          delete merged.input
-        }
-        return merged
-      }),
-    }
-
-    try {
-      await this.hooks.persistProvider(this.draft.id, providerConfig)
-    } catch (err) {
-      this.committing = false
-      this.hooks.view.setNotice(
-        'error',
-        this.copy('wizard.saveProviderFailed', { message: (err as Error).message }),
-      )
-      this.hooks.render()
-      return
-    }
-
-    const modelId = this.draft.models[0]?.id ?? ''
-    this.dispose()
-    await this.hooks.onCommitted({ providerId: this.draft.id, modelId })
-  }
+      }
+      const curIdx = pairs.findIndex((x) => x.provider === defs.provider && x.model === defs.model)
+      return { items, ...(curIdx >= 0 ? { preselectValue: String(curIdx) } : {}) }
+    },
+    run: (itemValue, { copy, providers, actions }) => {
+      if (itemValue === '__reset__') {
+        actions.resetDefault('provider')
+        actions.resetDefault('model')
+        return copy('model.resetNotice')
+      }
+      const pairs: Array<{ provider: string; model: string }> = []
+      for (const p of providers) for (const m of p.models) pairs.push({ provider: p.id, model: m.id })
+      const pair = pairs[Number(itemValue)]
+      if (!pair) return null
+      actions.saveDefaults({ provider: pair.provider, model: pair.model })
+      return copy('model.setNotice', { provider: pair.provider, model: pair.model })
+    },
+  },
+  'default-effort': {
+    titleKey: 'screen.defaultEffort',
+    subtitleKey: 'effort.subtitle',
+    buildItems: ({ copy, settings, providers }) => {
+      const defs = settings.defaults ?? {}
+      const matchedProvider = providers.find((p) => p.id === defs.provider)
+      const matchedModel = matchedProvider?.models.find((m) => m.id === defs.model)
+      const modelEfforts = matchedModel?.reasoning?.efforts ?? []
+      const fallbackEfforts = ['off', 'low', 'medium', 'high', 'max']
+      const items: SelectItem[] = [
+        { value: '__reset__', label: copy('effort.resetLabel'), description: copy('effort.resetDesc') },
+        ...(modelEfforts.length > 0
+          ? modelEfforts.map((e) => ({ value: e.id, label: e.name, description: e.description ?? e.id }))
+          : fallbackEfforts.map((e) => ({ value: e, label: e, description: e }))),
+      ]
+      return { items, ...(defs.effort !== undefined ? { preselectValue: defs.effort } : {}) }
+    },
+    run: (itemValue, { copy, actions }) => {
+      if (itemValue === '__reset__') {
+        actions.resetDefault('effort')
+        return copy('effort.resetNotice')
+      }
+      actions.saveDefaults({ effort: itemValue })
+      return copy('effort.setNotice', { value: itemValue })
+    },
+  },
+  'default-permission': {
+    titleKey: 'screen.defaultPermission',
+    subtitleKey: 'permission.subtitle',
+    buildItems: ({ copy, settings, initResult }) => {
+      const defs = settings.defaults ?? {}
+      const catalog = initResult?.permissions ?? []
+      const perms = catalog.length > 0
+        ? catalog.map((p) => ({ value: p.name, label: p.label ?? p.name, description: p.description ?? p.name }))
+        : defaultPermissions(copy)
+      const items: SelectItem[] = [
+        { value: '__reset__', label: copy('permission.resetLabel'), description: copy('permission.resetDesc') },
+        ...perms,
+      ]
+      return { items, ...(defs.permission !== undefined ? { preselectValue: defs.permission } : {}) }
+    },
+    run: (itemValue, { copy, actions }) => {
+      if (itemValue === '__reset__') {
+        actions.resetDefault('permission')
+        return copy('permission.resetNotice')
+      }
+      actions.saveDefaults({ permission: itemValue })
+      return copy('permission.setNotice', { value: itemValue })
+    },
+  },
+  'default-mode': {
+    titleKey: 'screen.defaultMode',
+    subtitleKey: 'mode.subtitle',
+    buildItems: ({ copy, settings, initResult, locale }) => {
+      const defs = settings.defaults ?? {}
+      const catalog = initResult?.modes ?? []
+      const modes = catalog.length > 0
+        ? catalog.map((m) => {
+            const display = resolveBuiltinModeDisplay(m, locale)
+            return {
+              value: m.id,
+              label: m.id,
+              description: `${display.name}${display.description ? ` · ${display.description}` : ''}`,
+            }
+          })
+        : defaultModes(copy).map((m) => ({ value: m.id, label: m.label, description: m.description }))
+      const items: SelectItem[] = [
+        { value: '__reset__', label: copy('mode.resetLabel'), description: copy('mode.resetDesc') },
+        ...modes,
+      ]
+      return { items, ...(defs.mode !== undefined ? { preselectValue: defs.mode } : {}) }
+    },
+    run: (itemValue, { copy, actions }) => {
+      if (itemValue === '__reset__') {
+        actions.resetDefault('mode')
+        return copy('mode.resetNotice')
+      }
+      actions.saveDefaults({ mode: itemValue })
+      return copy('mode.setNotice', { value: itemValue })
+    },
+  },
 }
 
 export class DshSettingApp {
@@ -1044,6 +420,7 @@ export class DshSettingApp {
   private readonly ctx: SettingAppContext
   private readonly locale: UiLocale
   private readonly copy: SettingCopy
+  private readonly tuiCopy: TuiCopy
   private readonly openUrl: (url: string) => Promise<boolean>
   private settings: DshCliSettings
   private providers: ProviderCatalogEntry[]
@@ -1060,8 +437,9 @@ export class DshSettingApp {
 
   constructor(ctx: SettingAppContext) {
     this.ctx = ctx
-    this.locale = ctx.locale ?? 'zh'
+    this.locale = ctx.locale ?? detectTerminalLocale()
     this.copy = createSettingCopy(this.locale)
+    this.tuiCopy = createTuiCopy(this.locale)
     this.openUrl = ctx.openUrl ?? openUrlInBrowser
     this.settings = structuredClone(ctx.settings)
     this.providers = (ctx.initResult?.providers ?? []).map((p) => structuredClone(p))
@@ -1069,11 +447,14 @@ export class DshSettingApp {
 
     const terminal = ctx.terminal ?? new ProcessTerminal()
     this.tui = new TuiMainScreen(terminal)
-    this.view = new SettingScreenView(this.copy)
+    this.view = new SettingScreenView(this.locale)
     this.view.setHandlers({
       onBack: () => this.goBack(),
       onQuit: () => {
         void this.requestExit()
+      },
+      onRequestRender: () => {
+        if (!this.disposed) this.tui.requestRender()
       },
     })
 
@@ -1229,6 +610,7 @@ export class DshSettingApp {
     if (refs.size === 0) return
     try {
       const res = await this.ctx.engine.describeCredentials({ refs: [...refs] })
+      if (this.disposed) return
       for (const [k, v] of Object.entries(res.items)) {
         this.credentialInfos.set(k, v)
       }
@@ -1237,10 +619,50 @@ export class DshSettingApp {
     }
   }
 
+  private defaultSubScreenActions(): DefaultSubScreenActions {
+    return {
+      saveDefaults: (patch) => {
+        this.settings = this.ctx.onSaveDefaults(patch)
+      },
+      resetDefault: (key) => {
+        this.settings = this.ctx.onResetDefaults(key)
+      },
+      saveAuxiliary: (patch) => {
+        this.settings = this.ctx.onSaveAuxiliary(patch)
+      },
+      resetAuxiliaryModel: () => {
+        this.settings = this.ctx.onResetAuxiliaryModel()
+      },
+    }
+  }
+
+  private buildDefaultSubScreenSpec(kind: DefaultSubScreenKind): DefaultSubScreenSpec {
+    const descriptor = DEFAULT_SUBSCREEN_DESCRIPTORS[kind]
+    const buildCtx: DefaultSubScreenBuildContext = {
+      copy: this.copy,
+      locale: this.locale,
+      settings: this.settings,
+      providers: this.providers,
+      ...(this.ctx.initResult ? { initResult: this.ctx.initResult } : {}),
+      settingsDisplay: formatHomePath(this.ctx.settingsPath, this.ctx.homeDir),
+      actions: this.defaultSubScreenActions(),
+    }
+    const built = descriptor.buildItems(buildCtx)
+    return {
+      title: this.copy(descriptor.titleKey),
+      subtitle: descriptor.subtitleKey === 'default.savedSubtitle'
+        ? this.copy(descriptor.subtitleKey, { path: buildCtx.settingsDisplay })
+        : this.copy(descriptor.subtitleKey),
+      items: built.items,
+      ...(built.preselectValue !== undefined ? { preselectValue: built.preselectValue } : {}),
+      run: (itemValue) => descriptor.run(itemValue, buildCtx),
+    }
+  }
+
   private renderCurrentScreen(): void {
     if (this.disposed) return
     const top = this.stack[this.stack.length - 1] ?? { kind: 'home' as const }
-    const settingsDisplay = abbreviateHome(this.ctx.settingsPath, this.ctx.homeDir)
+    const settingsDisplay = formatHomePath(this.ctx.settingsPath, this.ctx.homeDir)
 
     switch (top.kind) {
       case 'home': {
@@ -1389,7 +811,7 @@ export class DshSettingApp {
               return
             }
             if (item.value === 'account-logout') {
-              void this.handleAccountSignOut()
+              void this.handleAccountSignOut(top)
             }
           },
         })
@@ -1451,7 +873,7 @@ export class DshSettingApp {
           subtitle: `[${target.source}] · ${formatCredentialBadge(cred, keyRef, this.copy)}`,
           items,
           onSelect: (item) => {
-            this.view.clearNotice()
+            if (item.value !== 'remove') this.view.clearNotice()
             if (item.value === 'back') {
               this.goBack()
               return
@@ -1461,21 +883,16 @@ export class DshSettingApp {
               return
             }
             if (item.value === 'clear-key') {
-              void this.handleClearCredential(keyRef)
+              void this.handleClearCredential(keyRef, top)
               return
             }
             if (item.value === 'edit' && target.config) {
+              this.view.clearNotice()
               this.startCustomProviderWizard(target.id, target.config)
               return
             }
             if (item.value === 'remove') {
-              this.settings = this.ctx.onRemoveProvider(target.id)
-              this.view.setNotice(
-                'success',
-                this.copy('provider.removedNotice', { id: target.id }),
-              )
-              this.stack.pop()
-              this.renderCurrentScreen()
+              void this.handleRemoveProvider(target.id, top)
             }
           },
         })
@@ -1528,208 +945,19 @@ export class DshSettingApp {
         break
       }
 
-      case 'auxiliary-model': {
-        const auxModel = this.settings.auxiliary?.model
-        const pairs: Array<{ provider: string; model: string }> = []
-        const items: SelectItem[] = [
-          { value: '__reset__', label: this.copy('aux.resetLabel'), description: this.copy('aux.resetDesc') },
-          { value: 'primary', label: this.copy('aux.primaryLabel'), description: this.copy('aux.primaryDesc') },
-          { value: 'auto', label: this.copy('aux.autoLabel'), description: this.copy('aux.autoDesc') },
-        ]
-        for (const p of this.providers) {
-          for (const m of p.models) {
-            const idx = pairs.length
-            pairs.push({ provider: p.id, model: m.id })
-            const isCurrent =
-              (typeof auxModel === 'string' && auxModel === `${p.id}/${m.id}`) ||
-              (auxModel !== undefined &&
-                typeof auxModel === 'object' &&
-                auxModel.provider === p.id &&
-                auxModel.model === m.id)
-            items.push({
-              value: String(idx),
-              label: m.id,
-              description: `${p.displayName ?? p.id}${isCurrent ? this.copy('aux.current') : ''}`,
-            })
-          }
-        }
-        let preselectValue: string | undefined
-        if (auxModel === 'primary' || auxModel === 'auto') {
-          preselectValue = auxModel
-        } else {
-          const curIdx = pairs.findIndex(
-            (x) =>
-              auxModel === `${x.provider}/${x.model}` ||
-              (auxModel !== undefined &&
-                typeof auxModel === 'object' &&
-                auxModel.provider === x.provider &&
-                auxModel.model === x.model),
-          )
-          if (curIdx >= 0) preselectValue = String(curIdx)
-        }
-        this.view.showMenu({
-          title: this.copy('screen.auxiliary'),
-          subtitle: this.copy('default.savedSubtitle', { path: settingsDisplay }),
-          items,
-          preselectValue,
-          onSelect: (item) => {
-            if (item.value === '__reset__') {
-              this.settings = this.ctx.onResetAuxiliaryModel()
-              this.view.setNotice('success', this.copy('aux.resetNotice'))
-            } else if (item.value === 'primary') {
-              this.settings = this.ctx.onSaveAuxiliary({ model: 'primary' })
-              this.view.setNotice('success', this.copy('aux.primaryNotice'))
-            } else if (item.value === 'auto') {
-              this.settings = this.ctx.onSaveAuxiliary({ model: 'auto' })
-              this.view.setNotice('success', this.copy('aux.autoNotice'))
-            } else {
-              const pair = pairs[Number(item.value)]
-              if (pair) {
-                const target = `${pair.provider}/${pair.model}`
-                this.settings = this.ctx.onSaveAuxiliary({ model: target })
-                this.view.setNotice('success', this.copy('aux.setNotice', { target }))
-              }
-            }
-            this.stack.pop()
-            this.renderCurrentScreen()
-          },
-        })
-        break
-      }
-
-      case 'default-model': {
-        const defs = this.settings.defaults ?? {}
-        const pairs: Array<{ provider: string; model: string }> = []
-        const items: SelectItem[] = [
-          { value: '__reset__', label: this.copy('model.resetLabel'), description: this.copy('model.resetDesc') },
-        ]
-        for (const p of this.providers) {
-          for (const m of p.models) {
-            const idx = pairs.length
-            pairs.push({ provider: p.id, model: m.id })
-            const isCurrent = defs.provider === p.id && defs.model === m.id
-            items.push({
-              value: String(idx),
-              label: m.id,
-              description: `${p.displayName ?? p.id}${isCurrent ? this.copy('aux.current') : ''}`,
-            })
-          }
-        }
-        const curIdx = pairs.findIndex((x) => x.provider === defs.provider && x.model === defs.model)
-        this.view.showMenu({
-          title: this.copy('screen.defaultModel'),
-          subtitle: this.copy('model.subtitle'),
-          items,
-          preselectValue: curIdx >= 0 ? String(curIdx) : undefined,
-          onSelect: (item) => {
-            if (item.value === '__reset__') {
-              this.settings = this.ctx.onResetDefaults('provider')
-              this.settings = this.ctx.onResetDefaults('model')
-              this.view.setNotice('success', this.copy('model.resetNotice'))
-            } else {
-              const pair = pairs[Number(item.value)]
-              if (pair) {
-                this.settings = this.ctx.onSaveDefaults({ provider: pair.provider, model: pair.model })
-                this.view.setNotice(
-                  'success',
-                  this.copy('model.setNotice', { provider: pair.provider, model: pair.model }),
-                )
-              }
-            }
-            this.stack.pop()
-            this.renderCurrentScreen()
-          },
-        })
-        break
-      }
-
-      case 'default-effort': {
-        const defs = this.settings.defaults ?? {}
-        const matchedProvider = this.providers.find((p) => p.id === defs.provider)
-        const matchedModel = matchedProvider?.models.find((m) => m.id === defs.model)
-        const modelEfforts = matchedModel?.reasoning?.efforts ?? []
-        const fallbackEfforts = ['off', 'low', 'medium', 'high', 'max']
-        const items: SelectItem[] = [
-          { value: '__reset__', label: this.copy('effort.resetLabel'), description: this.copy('effort.resetDesc') },
-          ...(modelEfforts.length > 0
-            ? modelEfforts.map((e) => ({ value: e.id, label: e.name, description: e.description ?? e.id }))
-            : fallbackEfforts.map((e) => ({ value: e, label: e, description: e }))),
-        ]
-        this.view.showMenu({
-          title: this.copy('screen.defaultEffort'),
-          subtitle: this.copy('effort.subtitle'),
-          items,
-          preselectValue: defs.effort,
-          onSelect: (item) => {
-            if (item.value === '__reset__') {
-              this.settings = this.ctx.onResetDefaults('effort')
-              this.view.setNotice('success', this.copy('effort.resetNotice'))
-            } else {
-              this.settings = this.ctx.onSaveDefaults({ effort: item.value })
-              this.view.setNotice('success', this.copy('effort.setNotice', { value: item.value }))
-            }
-            this.stack.pop()
-            this.renderCurrentScreen()
-          },
-        })
-        break
-      }
-
-      case 'default-permission': {
-        const defs = this.settings.defaults ?? {}
-        const catalog = this.ctx.initResult?.permissions ?? []
-        const perms = catalog.length > 0
-          ? catalog.map((p) => ({ value: p.name, label: p.label ?? p.name, description: p.description ?? p.name }))
-          : defaultPermissions(this.copy)
-        const items: SelectItem[] = [
-          { value: '__reset__', label: this.copy('permission.resetLabel'), description: this.copy('permission.resetDesc') },
-          ...perms,
-        ]
-        this.view.showMenu({
-          title: this.copy('screen.defaultPermission'),
-          subtitle: this.copy('permission.subtitle'),
-          items,
-          preselectValue: defs.permission,
-          onSelect: (item) => {
-            if (item.value === '__reset__') {
-              this.settings = this.ctx.onResetDefaults('permission')
-              this.view.setNotice('success', this.copy('permission.resetNotice'))
-            } else {
-              this.settings = this.ctx.onSaveDefaults({ permission: item.value })
-              this.view.setNotice('success', this.copy('permission.setNotice', { value: item.value }))
-            }
-            this.stack.pop()
-            this.renderCurrentScreen()
-          },
-        })
-        break
-      }
-
+      case 'auxiliary-model':
+      case 'default-model':
+      case 'default-effort':
+      case 'default-permission':
       case 'default-mode': {
-        const defs = this.settings.defaults ?? {}
-        const catalog = this.ctx.initResult?.modes ?? []
-        const modes = catalog.length > 0
-          ? catalog.map((m) => ({ value: m.id, label: m.id, description: `${m.name}${m.description ? ` · ${m.description}` : ''}` }))
-          : defaultModes(this.copy).map((m) => ({ value: m.id, label: m.label, description: m.description }))
-        const items: SelectItem[] = [
-          { value: '__reset__', label: this.copy('mode.resetLabel'), description: this.copy('mode.resetDesc') },
-          ...modes,
-        ]
+        const spec = this.buildDefaultSubScreenSpec(top.kind)
         this.view.showMenu({
-          title: this.copy('screen.defaultMode'),
-          subtitle: this.copy('mode.subtitle'),
-          items,
-          preselectValue: defs.mode,
+          title: spec.title,
+          subtitle: spec.subtitle,
+          items: spec.items,
+          ...(spec.preselectValue !== undefined ? { preselectValue: spec.preselectValue } : {}),
           onSelect: (item) => {
-            if (item.value === '__reset__') {
-              this.settings = this.ctx.onResetDefaults('mode')
-              this.view.setNotice('success', this.copy('mode.resetNotice'))
-            } else {
-              this.settings = this.ctx.onSaveDefaults({ mode: item.value })
-              this.view.setNotice('success', this.copy('mode.setNotice', { value: item.value }))
-            }
-            this.stack.pop()
-            this.renderCurrentScreen()
+            void this.selectDefaultSubScreen(spec, item.value, top)
           },
         })
         break
@@ -1765,7 +993,7 @@ export class DshSettingApp {
           items,
           footerHint: this.copy('hint.mcpMenu'),
           onSelect: (item) => {
-            void this.handleRestartMcp(item.value)
+            void this.handleRestartMcp(item.value, top)
           },
         })
         break
@@ -1788,7 +1016,7 @@ export class DshSettingApp {
                 : entry.status === 'legacy'
                   ? semantic.warning(this.copy('path.badgeLegacy'))
                   : semantic.muted(this.copy('path.badgeAbsent'))
-          const displayPath = abbreviateHome(entry.path, this.ctx.homeDir)
+          const displayPath = formatHomePath(entry.path, this.ctx.homeDir)
           const noteSuffix = entry.note ? `  ${semantic.muted(entry.note)}` : ''
           lines.push(`  ${badge} ${entry.label}: ${displayPath}${noteSuffix}`)
         }
@@ -1808,6 +1036,59 @@ export class DshSettingApp {
     }
 
     this.tui.requestRender()
+  }
+
+  private async runSettingsMutation<T>(
+    fn: () => T | Promise<T>,
+    options: { formatError?: (message: string) => string; expectedView?: ScreenView } = {},
+  ): Promise<MutationOutcome<T>> {
+    try {
+      const value = await fn()
+      return { ok: true, value }
+    } catch (err) {
+      if (
+        !this.disposed &&
+        (options.expectedView === undefined || this.stack.at(-1) === options.expectedView)
+      ) {
+        const message = formatInlineErrorMessage(err, this.copy('signIn.unknownError'))
+        this.view.setNotice(
+          'error',
+          options.formatError ? options.formatError(message) : this.tuiCopy('settings.mutationFailed', { message }),
+        )
+        this.tui.requestRender()
+      }
+      return { ok: false }
+    }
+  }
+
+  private async selectDefaultSubScreen(
+    spec: DefaultSubScreenSpec,
+    itemValue: string,
+    expectedView: ScreenView,
+  ): Promise<void> {
+    const outcome = await this.runSettingsMutation(() => spec.run(itemValue), { expectedView })
+    if (
+      outcome.ok &&
+      outcome.value !== null &&
+      !this.disposed &&
+      this.stack.at(-1) === expectedView
+    ) {
+      this.view.setNotice('success', outcome.value)
+      this.stack.pop()
+      this.renderCurrentScreen()
+    }
+  }
+
+  private async handleRemoveProvider(providerId: string, expectedView: ScreenView): Promise<void> {
+    const outcome = await this.runSettingsMutation(() => {
+      this.settings = this.ctx.onRemoveProvider(providerId)
+      return this.copy('provider.removedNotice', { id: providerId })
+    }, { expectedView })
+    if (outcome.ok && !this.disposed && this.stack.at(-1) === expectedView) {
+      this.view.setNotice('success', outcome.value)
+      this.stack.pop()
+      this.renderCurrentScreen()
+    }
   }
 
   private renderAccountSignInProgress(state: AccountStateResult | null): void {
@@ -1851,7 +1132,8 @@ export class DshSettingApp {
     }
     this.activeSignInFlow?.dispose()
     this.accountSignInState = null
-    this.replaceTopView({ kind: 'provider-account-signin' })
+    const signInView: ScreenView = { kind: 'provider-account-signin' }
+    this.replaceTopView(signInView)
     const flow = startAccountSignInFlow(engine, {
       locale: this.locale,
       openUrl: this.openUrl,
@@ -1870,23 +1152,28 @@ export class DshSettingApp {
         this.activeSignInFlow = null
         const phase = finalState.attempt?.phase
         await this.refreshAccountState()
+        if (this.disposed || this.stack.at(-1) !== signInView) return
         if (phase === 'succeeded') {
+          let refreshFailure: string | null = null
           try {
             const refreshed = await engine.refreshProviders()
             this.providers = refreshed.providers
           } catch (err) {
+            refreshFailure = formatInlineErrorMessage(err, this.copy('signIn.unknownError'))
+          }
+          if (this.disposed || this.stack.at(-1) !== signInView) return
+          this.replaceTopView({ kind: 'provider-account' })
+          if (refreshFailure !== null) {
             this.view.setNotice(
               'warning',
-              this.copy('signIn.refreshFailed', { message: (err as Error).message }),
+              this.copy('signIn.refreshFailed', { message: refreshFailure }),
             )
+          } else {
+            this.view.setNotice('success', this.copy('signIn.success'))
           }
-          if (this.disposed) return
-          this.replaceTopView({ kind: 'provider-account' })
-          this.view.setNotice('success', this.copy('signIn.success'))
           this.renderCurrentScreen()
           return
         }
-        if (this.disposed) return
         this.replaceTopView({ kind: 'provider-account' })
         if (phase === 'cancelled') {
           this.view.setNotice('info', this.copy('signIn.cancelled'))
@@ -1905,13 +1192,14 @@ export class DshSettingApp {
       .catch((err: unknown) => {
         if (this.disposed || this.activeSignInFlow !== flow) return
         this.activeSignInFlow = null
+        if (this.stack.at(-1) !== signInView) return
         this.replaceTopView({ kind: 'provider-account' })
         this.view.setNotice('error', this.copy('signIn.failed', { reason: (err as Error).message }))
         this.renderCurrentScreen()
       })
   }
 
-  private async handleAccountSignOut(): Promise<void> {
+  private async handleAccountSignOut(expectedView: ScreenView): Promise<void> {
     if (!this.ctx.engine) {
       this.view.setNotice('error', this.copy('signIn.offlineLogout'))
       this.tui.requestRender()
@@ -1920,12 +1208,12 @@ export class DshSettingApp {
     try {
       await this.ctx.engine.accountSignOut({ locale: this.locale })
       await this.refreshAccountState()
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       this.renderCurrentScreen()
       this.view.setNotice('success', this.copy('signIn.logoutSuccess'))
       this.tui.requestRender()
     } catch (err) {
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       this.view.setNotice('error', this.copy('signIn.logoutFailed', { message: (err as Error).message }))
       this.tui.requestRender()
     }
@@ -1966,7 +1254,7 @@ export class DshSettingApp {
   }
 
   private promptCredentialSecret(ref: string, providerId: string): void {
-    this.pushView({
+    const viewSpec: ScreenView = {
       kind: 'text-input',
       prompt: {
         title: this.copy('screen.credential', { provider: providerId }),
@@ -1976,45 +1264,64 @@ export class DshSettingApp {
         placeholder: this.copy('credential.placeholder'),
         masked: true,
         onSubmit: async (secret) => {
-          await this.saveCredentialValue(ref, secret)
-          this.stack.pop()
-          this.renderCurrentScreen()
+          await this.submitCredentialSecret(ref, secret, viewSpec)
         },
         onCancel: () => this.goBack(),
       },
-    })
+    }
+    this.pushView(viewSpec)
   }
 
-  private async saveCredentialValue(ref: string, secret: string): Promise<void> {
-    if (!this.ctx.engine) {
-      this.view.setNotice('error', this.copy('credential.offlineWrite'))
-      return
-    }
-    try {
-      const res = await this.ctx.engine.setCredential({ ref, value: secret })
-      this.credentialInfos.set(ref, res.info)
+  private async submitCredentialSecret(ref: string, secret: string, expectedView: ScreenView): Promise<void> {
+    const outcome = await this.saveCredentialValue(ref, secret, expectedView)
+    if (outcome.ok && !this.disposed && this.stack.at(-1) === expectedView) {
       this.view.setNotice('success', this.copy('credential.savedNotice', { ref }))
-    } catch (err) {
-      this.view.setNotice(
-        'error',
-        this.copy('credential.saveFailed', { message: (err as Error).message }),
-      )
+      this.stack.pop()
+      this.renderCurrentScreen()
     }
   }
 
-  private async handleClearCredential(ref: string): Promise<void> {
+  private async saveCredentialValue(
+    ref: string,
+    secret: string,
+    expectedView: ScreenView,
+  ): Promise<MutationOutcome<{ ref: string }>> {
+    if (!this.ctx.engine) {
+      if (!this.disposed && this.stack.at(-1) === expectedView) {
+        this.view.setNotice('error', this.copy('credential.offlineWrite'))
+        this.tui.requestRender()
+      }
+      return { ok: false }
+    }
+    return this.runSettingsMutation(
+      async () => {
+        const res = await this.ctx.engine!.setCredential({ ref, value: secret })
+        if (!this.disposed) {
+          this.credentialInfos.set(ref, res.info)
+        }
+        return { ref }
+      },
+      {
+        formatError: (message) => this.copy('credential.saveFailed', { message }),
+        expectedView,
+      },
+    )
+  }
+
+  private async handleClearCredential(ref: string, expectedView: ScreenView): Promise<void> {
     if (!this.ctx.engine) {
       this.view.setNotice('error', this.copy('credential.offlineClear'))
+      this.tui.requestRender()
       return
     }
     try {
       const res = await this.ctx.engine.setCredential({ ref, value: null })
       this.credentialInfos.set(ref, res.info)
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       this.view.setNotice('success', this.copy('credential.clearedNotice', { ref }))
       this.renderCurrentScreen()
     } catch (err) {
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       this.view.setNotice(
         'error',
         this.copy('credential.clearFailed', { message: (err as Error).message }),
@@ -2023,7 +1330,7 @@ export class DshSettingApp {
     }
   }
 
-  private async handleRestartMcp(name: string): Promise<void> {
+  private async handleRestartMcp(name: string, expectedView: ScreenView): Promise<void> {
     if (!this.ctx.engine) {
       this.view.setNotice('warning', this.copy('mcp.offlineRestart'))
       this.tui.requestRender()
@@ -2034,7 +1341,7 @@ export class DshSettingApp {
     try {
       const res = await this.ctx.engine.getMcpStatus({ restart: name })
       this.mcpServers = res.servers.map((s) => ({ ...s }))
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       const target = this.mcpServers.find((s) => s.name === name)
       this.view.setNotice(
         target?.status === 'failed' ? 'error' : 'success',
@@ -2046,7 +1353,7 @@ export class DshSettingApp {
       )
       this.renderCurrentScreen()
     } catch (err) {
-      if (this.disposed) return
+      if (this.disposed || this.stack.at(-1) !== expectedView) return
       this.view.setNotice(
         'error',
         this.copy('mcp.restartFailed', { name, message: (err as Error).message }),

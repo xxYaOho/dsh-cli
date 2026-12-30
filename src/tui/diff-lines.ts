@@ -36,14 +36,18 @@ export function computeLineChanges(oldText: string | null, newText: string): Dif
   return out
 }
 
-export function countDiffStats(diff: FileDiff): DiffStats {
+function statsFromChanges(changes: readonly DiffLine[]): DiffStats {
   let adds = 0
   let dels = 0
-  for (const line of computeLineChanges(diff.oldText, diff.newText)) {
+  for (const line of changes) {
     if (line.kind === 'add') adds += 1
     else if (line.kind === 'del') dels += 1
   }
   return { adds, dels }
+}
+
+export function countDiffStats(diff: FileDiff): DiffStats {
+  return statsFromChanges(computeLineChanges(diff.oldText, diff.newText))
 }
 
 function wrapFullLine(line: string, width: number): string[] {
@@ -56,7 +60,7 @@ export function formatFullDiffLines(diffs: readonly FileDiff[], width: number): 
   const out: string[] = []
   for (const diff of diffs) {
     const changes = computeLineChanges(diff.oldText, diff.newText)
-    const stats = countDiffStats(diff)
+    const stats = statsFromChanges(changes)
     out.push(...wrapFullLine(`▸ ${diff.path}  +${stats.adds} -${stats.dels}`, safeWidth))
     for (const change of changes) {
       if (change.kind === 'ctx') continue
