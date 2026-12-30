@@ -39,6 +39,15 @@ dsc completion [zsh|bash|fish]  # 生成 Shell Tab 补全脚本
 - `install.sh` 同样支持 `--nightly` 安装 `main` 分支开发版。
 - `--ref <branch|tag>` 保留用于其它指定 ref；`--nightly` 与 `--ref` 同时给出会直接报错。
 
+### 更新下载与网络代理
+
+- 代理优先级：显式配置（`--proxy <url>`、`DSC_PROXY` 或兼容别名 `DST_PROXY`）> 环境变量 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY`（大小写均识别）> macOS 手动配置的 HTTP/HTTPS 系统代理（`scutil --proxy`，不含 SOCKS 与 PAC）> 直连。
+- `NO_PROXY` / `no_proxy` 命中的目标会跳过环境代理与系统代理直连；支持域名、通配符、端口、IPv4 CIDR 与 IPv6（含裸 `::1`）。`--proxy` / `DSC_PROXY` / `DST_PROXY` 属于显式配置，优先于 `NO_PROXY`。
+- 下载脚本、`install.sh` 中的 Git 同步与依赖安装均优先走代理；代理连接失败（网络错误、超时或 407/502/503/504）时自动回退直连，并输出所用代理（脱敏为 `协议://主机:端口`）与回退原因。Git/依赖安装的非网络失败（如分支不存在、依赖冲突）直接报错，不误报代理失败也不重试。
+- 代理尝试有超时上限：`dsc update` 下载脚本时代理尝试 15 秒、直连 45 秒；`install.sh` 的 Git 代理尝试使用 `http.lowSpeedLimit=1` 与 `http.lowSpeedTime=15`，npm/pnpm 代理尝试设置 `fetch-timeout=15000` 与 `fetch-retries=0`（同时兼容 npm、pnpm 10 与 pnpm 12 的环境变量名），并由 15 秒 watchdog 兜底终止超时进程组后回退直连；回退直连时恢复默认配置。
+- 子进程会继承合并后的 `NO_PROXY` 列表，按各自访问的主机决定是否绕过代理；`dsc update` 通过环境变量 `DSC_PROXY` 向 `install.sh` 传递显式代理，代理凭据不会出现在命令行参数中。
+- 日志不会输出代理凭据或完整下载 URL；`install.sh` 的临时错误/网络日志使用 `0600` 的 `mktemp` 文件并在正常退出或中断时清理，代理解析结果不落盘。无效的代理地址会被警告并忽略（`--proxy` 非法时直接报错退出），随后按优先级尝试下一个来源或直连。
+
 ---
 
 ## 命令行选项

@@ -937,6 +937,7 @@ export interface UpdateCommandOptions {
   skipDsh?: boolean
   nightly?: boolean
   ref?: string
+  proxy?: string
   dir?: string
   binDir?: string
   repo?: string
