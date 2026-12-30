@@ -7,6 +7,10 @@
 > - <ingest|lint|code> | <主题或页面> | <一句话说明>
 > ~~~
 
+## 2026-12-31
+- ingest | DSH 0.4.0-alpha.1 跟进、兼容门禁与流式重置 | 补充真实 dsh 集成测试中 `turn.finished` 异步到达与慢路径掩盖竞态注记及对应 raw 源材料
+- code | code/INDEX.md | 同步 ER 计划 A/B/C 与 yes-garden 收尾后的代码地图至 a3502cd（含单次 git rev-parse 缓存、四控制器拆解与 src/tui 无拒错 Promise 静态门禁）
+
 ## 2026-12-30
 - code | code/INDEX.md 与过程详单/AltScreen 协同页 | 同步代码地图至 d542048（补齐 update/install 代理探测与回退直连、process-lifecycle 进程组回收与 session-lock 锁持有者区分、Ctrl+S 插话、Caps Lock Ctrl 归一化与侧栏终端原生 chrome/nav rail 重设计），同步两篇 TUI 决策页并校准 context 漂移
 - code | code/INDEX.md 与引用/过程详单/AltScreen 协同页 | 修复同 turn 插话引用撞号：`activeTurnQuoteIndexes` 在当前运行 turn 内避让编号、`turn.finished`/断连/会话切换清空，补齐初始消息+连续两条插话及 foldHistory 恢复展开回归；顺带统一 Shell 提示清除文档与历史绑定 200 条容量上限

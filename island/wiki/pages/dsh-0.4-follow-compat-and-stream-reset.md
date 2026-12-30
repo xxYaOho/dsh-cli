@@ -2,8 +2,8 @@
 title: DSH 0.4.0-alpha.1 跟进、兼容门禁与流式重置
 type: decision
 created: 2026-12-24
-updated: 2026-12-24
-sources: [raw/2026-12-24-dsh-0.4-follow-decisions.md]
+updated: 2026-12-31
+sources: [raw/2026-12-24-dsh-0.4-follow-decisions.md, raw/2026-12-31-dsh-smoke-turn-finished-race.md]
 topic: 工程基线
 tags: [dsh, dshCompat, upgrade, storage-migration, auxiliary-model, stream-attempt, bridge, tui]
 status: current
@@ -14,7 +14,7 @@ context: 2
 
 总结 dsc 跟进 DSH `0.4.0-alpha.1` 的长期决策、安装器护栏、辅助模型配置与流式 attempt 重置契约，以及未做真实付费计费验证的边界。
 
-**来源：[DSH 0.4.0-alpha.1 跟进决策、兼容门禁与流式重置记录](../raw/2026-12-24-dsh-0.4-follow-decisions.md)**
+**来源：[DSH 0.4.0-alpha.1 跟进决策、兼容门禁与流式重置记录](../raw/2026-12-24-dsh-0.4-follow-decisions.md)、[DSH 0.4 真实集成测试中 `turn.finished` 异步到达与慢路径掩盖竞态](../raw/2026-12-31-dsh-smoke-turn-finished-race.md)**
 
 ## 1. 兼容元数据单源
 
@@ -44,6 +44,7 @@ context: 2
 - 副屏打开会 flush 并 `freezeActiveAssistantForOverlay()` 置空 `activeAssistantMd`，须通过 `uncommittedAssistantBlocks` 保留引用，确保冻结期间 reset 仍能移除半截块。
 - `compact()` 成功返回前 best-effort `buildStatus` 并 emit `status.updated`；`max-tokens` 结束映射为可见截断错误。
 - 验证：确定性测试覆盖多 chunk 不 reset、attempt 切换、副屏冻结 reset、deferred 回放与 tool step 保留；真实 0.4 loopback smoke 在单步 turn 切片断言 `ok done` 完整且无 reset。未用真实付费模型触发 `max-tokens` 截断重试实测体感。
+- 集成测试注记（适用真实 `dsh` 同会话连续 turn 测试）：真实 `dsh` 发出 `tool.finished` 后，`turn.finished` 异步延后到达，此前曾被慢速 `buildStatus()`（~59ms）碰巧掩盖；优化后立刻暴露竞态，连续用例结束前须显式等待 `turn.finished`（复核：`mise run check:integration`，见 `tests/smoke/bridge-smoke.test.ts` 用例 10）。
 
 ## 5. 后续跟版
 
