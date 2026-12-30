@@ -6,7 +6,9 @@
  * 1. package.json must not declare any @deepseek-ai/* dependency.
  * 2. Frontend/shared directories (src/cli, src/protocol, src/tui, src/index.ts, bin)
  *    must never import/export/require any @deepseek-ai/* package or any module inside src/bridge.
- * 3. src/ and bin/ must not contain lowercase "dst" remnants (legacy rename residue; uppercase DST_* env vars are exempt).
+ * 3. Downward layering, main-TUI isolation from setting-app/onboarding, no handwritten `interpolate(`,
+ *    and no unguarded `void Promise.resolve(...)` without rejection handling in src/tui/.
+ * 4. src/ and bin/ must not contain lowercase "dst" remnants (legacy rename residue; uppercase DST_* env vars are exempt).
  */
 
 import fs from 'node:fs'
@@ -47,6 +49,95 @@ function lineNumberAt(text, index) {
     if (text.charCodeAt(i) === 10) line += 1
   }
   return line
+}
+
+function findMatchingDelimiter(source, openIndex, openChar, closeChar) {
+  let depth = 0
+  let quote = null
+  for (let i = openIndex; i < source.length; i += 1) {
+    const ch = source[i]
+    if (quote) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === openChar) depth += 1
+    else if (ch === closeChar) {
+      depth -= 1
+      if (depth === 0) return i
+    }
+  }
+  return -1
+}
+
+function hasSecondTopLevelArg(source, openParenIndex, closeParenIndex) {
+  let depth = 0
+  let quote = null
+  for (let i = openParenIndex + 1; i < closeParenIndex; i += 1) {
+    const ch = source[i]
+    if (quote) {
+      if (ch === '\\') {
+        i += 1
+        continue
+      }
+      if (ch === quote) quote = null
+      continue
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch
+      continue
+    }
+    if (ch === '(' || ch === '[' || ch === '{') depth += 1
+    else if (ch === ')' || ch === ']' || ch === '}') depth -= 1
+    else if (ch === ',' && depth === 0) {
+      if (source.slice(i + 1, closeParenIndex).trim().length > 0) return true
+    }
+  }
+  return false
+}
+
+function findUnguardedVoidPromiseResolve(cleaned) {
+  const lines = []
+  const re = /\bvoid\s+Promise\.resolve\s*\(/g
+  let match
+  while ((match = re.exec(cleaned)) !== null) {
+    const openParen = cleaned.indexOf('(', match.index)
+    let cursor = findMatchingDelimiter(cleaned, openParen, '(', ')')
+    if (cursor === -1) continue
+    cursor += 1
+    let guarded = false
+    while (cursor < cleaned.length) {
+      while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor += 1
+      if (cleaned[cursor] !== '.') break
+      cursor += 1
+      while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor += 1
+      const idMatch = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(cleaned.slice(cursor))
+      if (!idMatch) break
+      const method = idMatch[0]
+      cursor += method.length
+      while (cursor < cleaned.length && /\s/.test(cleaned[cursor])) cursor += 1
+      if (cleaned[cursor] !== '(') break
+      const callEnd = findMatchingDelimiter(cleaned, cursor, '(', ')')
+      if (callEnd === -1) break
+      if (method === 'catch') {
+        guarded = true
+      } else if (method === 'then') {
+        guarded = hasSecondTopLevelArg(cleaned, cursor, callEnd)
+      }
+      cursor = callEnd + 1
+    }
+    if (!guarded) {
+      lines.push(lineNumberAt(cleaned, match.index))
+    }
+  }
+  return lines
 }
 
 function resolveRelativeTarget(filePath, specifier, rootDir) {
@@ -208,6 +299,13 @@ export function checkBoundaries(rootDir) {
         file: path.relative(rootDir, filePath),
         line: lineNumberAt(cleaned, interpMatch.index),
         reason: 'Forbidden handwritten "function interpolate(" in src/tui/ (use createCopyTranslator/interpolateCopy from src/cli/i18n.ts)',
+      })
+    }
+    for (const line of findUnguardedVoidPromiseResolve(cleaned)) {
+      violations.push({
+        file: path.relative(rootDir, filePath),
+        line,
+        reason: 'Forbidden unguarded "void Promise.resolve(...)" in src/tui/ (attach .catch(...) or 2-arg .then(onFulfilled, onRejected))',
       })
     }
   }

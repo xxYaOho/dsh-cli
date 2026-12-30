@@ -290,3 +290,53 @@ test('check-boundaries blocks main-TUI imports of setting-app/onboarding and han
     fs.rmSync(badDir, { recursive: true, force: true })
   }
 })
+
+test('check-boundaries blocks unguarded void Promise.resolve in src/tui/ while allowing guarded chains', () => {
+  const cleanDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'ok-tui-promises' }),
+    'src/tui/guarded.ts': [
+      'export function run(fn: () => Promise<void>) {',
+      '  void Promise.resolve(fn()).catch(() => undefined)',
+      '  void Promise.resolve().then(() => fn()).catch(() => undefined).finally(() => {})',
+      '  void Promise.resolve(fn()).then(() => {}, () => {})',
+      '}',
+      '',
+    ].join('\n'),
+  })
+  try {
+    const out = execFileSync(process.execPath, [SCRIPT, cleanDir], { encoding: 'utf8' })
+    assert.match(out, /check-boundaries: OK/)
+  } finally {
+    fs.rmSync(cleanDir, { recursive: true, force: true })
+  }
+
+  const badDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'bad-tui-promises' }),
+    'src/tui/unguarded.ts': [
+      'export function run(fn: () => Promise<void>) {',
+      '  void Promise.resolve(fn())',
+      '  void Promise.resolve().then(() => fn(),)',
+      '  void Promise.resolve().then(() => fn()).finally(() => {})',
+      '  void Promise.resolve(fn()).catch(() => {}).then(() => fn())',
+      '}',
+      '',
+    ].join('\n'),
+  })
+  try {
+    let failed = false
+    let stderr = ''
+    try {
+      execFileSync(process.execPath, [SCRIPT, badDir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      failed = true
+      stderr = String((err as { stderr?: string }).stderr ?? '')
+    }
+    assert.equal(failed, true)
+    assert.match(stderr, /src\/tui\/unguarded\.ts:2/)
+    assert.match(stderr, /src\/tui\/unguarded\.ts:3/)
+    assert.match(stderr, /src\/tui\/unguarded\.ts:4/)
+    assert.match(stderr, /src\/tui\/unguarded\.ts:5/)
+  } finally {
+    fs.rmSync(badDir, { recursive: true, force: true })
+  }
+})

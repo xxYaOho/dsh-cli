@@ -44,6 +44,8 @@ function makeHistoryTurns(n: number): HistoryTurn[] {
   }))
 }
 
+const FIXTURE_CWD = '/workspace/demo-repo'
+
 function baseStatus(cwd: string): StatusSnapshot {
   return {
     provider: 'mock-provider',
@@ -81,12 +83,12 @@ async function createHarness(opts: {
   const mt = new MemoryTerminal(cols, rows, false)
   const xt = new XTerm({ cols, rows, scrollback: 50000, allowProposedApi: true })
   const engine = new MockEngine({
-    initialStatus: { cwd: process.cwd(), branch: 'main' },
+    initialStatus: { cwd: FIXTURE_CWD, branch: 'main' },
     ...(opts.engineOptions ?? {}),
     ...(opts.driver ? { onTurn: opts.driver } : {}),
   })
   const init = await engine.init()
-  const created = await engine.createSession({ cwd: process.cwd() })
+  const created = await engine.createSession({ cwd: FIXTURE_CWD })
   const session = opts.initialSession ? { ...opts.initialSession, sessionId: created.sessionId } : created
 
   const app = new DshTuiApp(engine, init, session, {
@@ -231,7 +233,7 @@ test('ANSI 1: 100x30 with 200+ history lines, 60 tok/s stream, tool collapse, ba
   const turns = makeHistoryTurns(40)
   const initialSession: SessionResumeResult = {
     sessionId: 'long-session',
-    status: baseStatus(process.cwd()),
+    status: baseStatus(FIXTURE_CWD),
     history: { totalTurns: turns.length, omittedTurns: 0, turns },
   }
 
@@ -1232,7 +1234,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
   }]
   const initialSession: SessionResumeResult = {
     sessionId: 'resume-phase',
-    status: baseStatus(process.cwd()),
+    status: baseStatus(FIXTURE_CWD),
     history: { totalTurns: 1, omittedTurns: 0, turns },
   }
   const h = await createHarness({ cols: 100, rows: 24, initialSession })
@@ -1273,7 +1275,7 @@ test('Reference-definition regression: 80x12 about overlay defers late Markdown 
     : turn)
   const initialSession: SessionResumeResult = {
     sessionId: 'reference-history',
-    status: baseStatus(process.cwd()),
+    status: baseStatus(FIXTURE_CWD),
     history: { totalTurns: historyTurns.length, omittedTurns: 0, turns: historyTurns },
   }
 
@@ -1416,7 +1418,7 @@ test('Session lifecycle: /resume replaces the process store and /new, /clear, /m
   }]
   const initialSession: SessionResumeResult = {
     sessionId: 'session-a',
-    status: baseStatus(process.cwd()),
+    status: baseStatus(FIXTURE_CWD),
     history: { totalTurns: 1, omittedTurns: 0, turns: turnsA },
   }
   const h = await createHarness({
@@ -1506,7 +1508,7 @@ test('bottom dock stays pinned to viewport last row across over-screen autocompl
   const turns = makeHistoryTurns(30)
   const initialSession: SessionResumeResult = {
     sessionId: 'bottom-pin-session',
-    status: baseStatus(process.cwd()),
+    status: baseStatus(FIXTURE_CWD),
     history: { totalTurns: turns.length, omittedTurns: 0, turns },
   }
   const h = await createHarness({
@@ -1603,7 +1605,7 @@ test('AltScreen wave-only 80ms ticks never rewrite upper ScrollView rows and kee
     driver,
     initialSession: {
       sessionId: 'wave-session',
-      status: baseStatus(process.cwd()),
+      status: baseStatus(FIXTURE_CWD),
       history: { totalTurns: 20, omittedTurns: 0, turns: makeHistoryTurns(20) },
     },
   })
@@ -1777,7 +1779,7 @@ test('AltScreen over-screen scrollBy(-10) pins bottom dock and background stream
     rows: 24,
     initialSession: {
       sessionId: 'scroll-pin-session',
-      status: baseStatus(process.cwd()),
+      status: baseStatus(FIXTURE_CWD),
       history: { totalTurns: 25, omittedTurns: 0, turns: makeHistoryTurns(25) },
     },
   })

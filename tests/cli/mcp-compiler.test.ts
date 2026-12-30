@@ -226,3 +226,25 @@ test('compileProjectMcp rejects invalid timeout/reconnect/toolLoading instead of
     }
   }
 })
+
+test('compileProjectMcp distinguishes MCP_READ_ERROR from INVALID_MCP_JSON', () => {
+  const tmp = makeTempDir('dsh-mcp-read-err-')
+  fs.mkdirSync(path.join(tmp, '.git'), { recursive: true })
+  try {
+    // A directory at .mcp.json deterministically fails readFileSync (EISDIR) across macOS/Linux/root.
+    fs.mkdirSync(path.join(tmp, '.mcp.json'))
+    assert.throws(
+      () => compileProjectMcp(tmp, { includeUserAgents: false }),
+      (err: unknown) => err instanceof McpCompileError && err.code === 'MCP_READ_ERROR',
+    )
+
+    fs.rmSync(path.join(tmp, '.mcp.json'), { recursive: true, force: true })
+    fs.writeFileSync(path.join(tmp, '.mcp.json'), '{ invalid json', 'utf8')
+    assert.throws(
+      () => compileProjectMcp(tmp, { includeUserAgents: false }),
+      (err: unknown) => err instanceof McpCompileError && err.code === 'INVALID_MCP_JSON',
+    )
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
