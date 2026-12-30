@@ -1,6 +1,7 @@
 import { replaceControlCharacters, stripTerminalSequences } from '@earendil-works/pi-tui'
 import type { HistoryToolEntry } from '../protocol/types.js'
 import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
+import { subagentStatusLabel } from './process-store.js'
 import type { ProcessStep, ProcessTurnRecord, SubagentActivityRecord } from './process-store.js'
 
 export interface ProcessTreeNode {
@@ -13,17 +14,6 @@ export interface ProcessTreeNode {
   tool?: HistoryToolEntry
   assistantText?: string
   subagent?: SubagentActivityRecord
-}
-
-const SUBAGENT_STATUS_LABELS: Record<NonNullable<SubagentActivityRecord['status']>, string> = {
-  running: 'running',
-  completed: 'done',
-  cancelled: 'cancelled',
-  error: 'failed',
-}
-
-function subagentStatusLabel(status: NonNullable<SubagentActivityRecord['status']> | undefined): string {
-  return SUBAGENT_STATUS_LABELS[status ?? 'running']
 }
 
 function sanitize(text: string): string {

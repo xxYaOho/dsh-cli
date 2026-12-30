@@ -10,10 +10,10 @@ import {
 import {
   AssistantMarkdownBlock,
   LiveActivityBar,
+  ProcessRowView,
   computeLineChanges,
   computeMutableBandBudget,
   renderScrollToEndIndicator,
-  FileDiffComponent,
   TranscriptContainer,
   WAITING_HOLD_MS,
   type MutableBandBudget,
@@ -24,7 +24,6 @@ import {
   renderBeachSurfWaveAtPhase,
 } from '../../dist/tui/activity-wave.js'
 import { BannerHeader } from '../../dist/tui/banner.js'
-import type { ProcessPhaseBlock } from '../../dist/tui/process-store.js'
 import {
   StatusBar,
   HintBar,
@@ -48,7 +47,6 @@ import {
 } from '../../dist/tui/overlays.js'
 import { DshEditor } from '../../dist/tui/autocomplete.js'
 import type {
-  FileDiff,
   RuntimeInitResult,
   StatusSnapshot,
 } from '../../dist/protocol/types.js'
@@ -139,7 +137,8 @@ test('renderScrollToEndIndicator returns a compact themed label without hardcode
   assert.equal(typeof raw, 'string')
   assert.ok(!raw.includes('\n') && !raw.includes('\r'), 'indicator is a single-line label')
   const plain = stripTerminalSequences(raw)
-  assert.ok(plain.includes('↓') && plain.includes('回到最新'), `readable jump-to-end label: ${plain}`)
+  assert.ok(plain.includes('↓') && plain.includes('To latest'), `readable jump-to-end label: ${plain}`)
+  assert.ok(stripTerminalSequences(renderScrollToEndIndicator('zh')).includes('回到最新'))
   assert.ok(visibleWidth(raw) > 0 && visibleWidth(raw) <= 16, `compact indicator width: ${visibleWidth(raw)}`)
   assert.ok(raw.includes('\x1b['), 'uses theme semantic/inverse styling')
   assert.ok(!raw.includes('\x1b[48;'), `no explicit background color block: ${JSON.stringify(raw)}`)
@@ -184,37 +183,30 @@ test('AltScreen budget reserves >=1 ScrollView row for rows 2..40 and StatusBar 
   }
 })
 
-test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, LiveActivityBar, FileDiff, StatusBar, cards all fit', () => {
+test('width matrix 20/32/40/80/120 with CJK+emoji: BannerHeader, LiveActivityBar, ProcessRowView, StatusBar, cards all fit', () => {
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   const toolbox = new LiveActivityBar()
   toolbox.toolStarted('c1', 'edit_工具🔧', '{"path":"很长的中文路径/文件名称/子目录/file-name-with-very-long-token.ts"}')
   toolbox.toolCallDelta('c2', 'bash_执行🚀', '{"command":"echo 中文与emoji👋🏽混合输出测试很长的命令参数"}')
 
-  const diffs: FileDiff[] = [
-    {
-      path: 'src/超长目录名称/组件渲染器🚀.ts',
-      oldText: 'const a = 1\n删除的旧行内容很长很长\n',
-      newText: 'const a = 2\n新增的🚀中文行内容同样很长很长用于测试宽度\n+emoji\n',
-    },
-  ]
-  const diffComp = new FileDiffComponent(diffs)
+  const toolRow = new ProcessRowView(['• Edited src/超长目录名称/组件渲染器🚀.ts +2 -1'])
   const sbar = new StatusBar({ ...status, contextPercent: undefined, contextWindow: undefined, contextTokens: undefined })
 
   const cardSlotTest = (rows: number) => {
     const mt = new MemoryTerminal(80, rows)
     const tui = new TuiMainScreen(mt)
-    const card = new ApprovalCard({ requestId: 'a1', toolName: 'bash_危险命令🔥', reason: '需要执行一个很长的命令理由与中文说明文本内容'.repeat(3) }, { onRespond() {} })
+    const card = new ApprovalCard({ requestId: 'a1', toolName: 'bash_危险命令🔥', reason: '需要执行一个很长的命令理由与中文说明文本内容'.repeat(3) }, { onRespond() {} }, { locale: 'zh' })
     card.setMaxRows(Math.max(2, rows - 3))
     return { card, tui }
   }
   const qCard = new QuestionCard('q1', [
     { id: 'q1', question: '这是一个包含 emoji 🚀 与较长中文描述的问题标题用来验证多行折行不越界', options: [{ label: '选项 A 中文与 emoji 🧪' }, { label: 'B' }] },
-  ], { onSubmit() {}, onCancel() {} })
+  ], { onSubmit() {}, onCancel() {} }, { locale: 'zh' })
 
   for (const w of [20, 32, 40, 80, 120]) {
     assertWidths(banner.render(w), w, 'banner')
     assertWidths(toolbox.render(w), w, 'toolbox')
-    assertWidths(diffComp.render(w), w, 'diff')
+    assertWidths(toolRow.render(w), w, 'process-row')
     assertWidths(sbar.render(w), w, 'statusbar')
     qCard.setMaxRows(8)
     assertWidths(qCard.render(w), w, 'qcard')
@@ -478,15 +470,6 @@ test('ApprovalCard safely renders localized displayReason and reason objects', (
   assert.doesNotThrow(() => nonString.render(80))
 })
 
-test('FileDiffComponent renders path header and +/- colored lines', () => {
-  const comp = new FileDiffComponent([{ path: 'README.md', oldText: 'old line', newText: 'new line' }])
-  const lines = comp.render(80).map(stripTerminalSequences)
-  assert.ok(lines.some((l) => l.includes('README.md')))
-  assert.ok(lines.some((l) => l.startsWith('- ') || l.includes('- old line')))
-  assert.ok(lines.some((l) => l.includes('+ new line')))
-  assert.ok(comp.render(80).some((l) => l.includes('\x1b[38;5;2m')))
-})
-
 test('bottom-left overlays: /models, /effort (opaque + unsupported), /worktree, /permission (auto risk), /resume', () => {
   const mt = new MemoryTerminal(100, 30)
   const tui = new TuiMainScreen(mt)
@@ -664,7 +647,7 @@ test('TranscriptContainer append-only helpers preserve references, insert 1-row 
   assert.equal(t.blockCount, 1)
   const md = t.appendAssistantMarkdown('hello')
   t.appendUserMessage('user 中文')
-  t.appendToolSummary('edit README', true, [{ path: 'README.md', oldText: 'a', newText: 'b' }])
+  t.appendProcessRow(new ProcessRowView(['• Edited README.md +1 -1']))
   t.appendDivider('新会话')
   assert.equal(t.blockCount, 5)
   assert.equal(t.children[0], banner)
@@ -690,77 +673,30 @@ test('TranscriptContainer append-only helpers preserve references, insert 1-row 
   assert.equal(t.blockCount, 1)
 })
 
-test('renderers re-exports computeLineChanges from diff-lines and FileDiffComponent keeps 120-line cap', () => {
+test('renderers re-exports computeLineChanges from diff-lines', () => {
   assert.equal(computeLineChanges, computeDiffLinesRef)
-  const many = Array.from({ length: 200 }, (_, i) => `line ${i}`).join('\n')
-  const comp = new FileDiffComponent([{ path: 'big.txt', oldText: 'old', newText: many }])
-  assert.ok(comp.render(80).length <= 125)
 })
 
 test('TranscriptContainer keeps adjacent process blocks gap-free while preserving content boundaries and blockCount', () => {
-  const thoughtOnly = new TranscriptContainer()
-  const thoughtPhase = thoughtOnly.appendPhaseSummary({
-    kind: 'phase',
-    durationMs: 6200,
-    hadThinking: true,
-    counts: { commands: 0, reads: 0, searches: 0, skills: 0, tools: 0 },
-    edits: [],
-    failures: [],
-  })
-  assert.equal(
-    stripTerminalSequences(thoughtPhase.render(80)[0] ?? ''),
-    '▸ Thought for 6s',
-    'thinking-only phases stay minimal',
-  )
-
   const t = new TranscriptContainer()
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   t.appendBanner(banner)
-  const thought = t.appendThinkingFolded(6200)
-  const phase = t.appendPhaseSummary({
-    kind: 'phase',
-    durationMs: 18_400,
-    hadThinking: true,
-    counts: { commands: 10, reads: 2, searches: 0, skills: 1, tools: 0 },
-    edits: [{
-      callId: 'edit-1',
-      name: 'edit',
-      ok: true,
-      summary: 'edited',
-      diffs: [{ path: 'src/tui/app.ts', oldText: 'a\nb\nc', newText: 'a\nx\nc\nnew' }],
-    }],
-    failures: [{
-      callId: 'skill-fail',
-      name: 'skill',
-      argumentsJson: '{"name":"yes-wiki"}',
-      ok: false,
-      summary: '<skill_content>' + 'x'.repeat(200),
-      error: 'permission denied',
-    }],
-  })
-  const edited = t.appendEditedSummary([{ path: 'src/tui/app.ts', oldText: 'a', newText: 'b' }])
-  t.appendToolSummary('bash false: exit 1', false)
+  const firstProcess = t.appendProcessRow(new ProcessRowView(['▸ Thought 6s']))
+  const secondProcess = t.appendProcessRow(new ProcessRowView(['• Edited src/tui/app.ts +3 -2', '  context line']))
+  const thirdProcess = t.appendProcessRow(new ProcessRowView(['✗ bash exit 1']))
   const assistant = t.appendAssistantMarkdown('回答正文')
   assert.equal(t.children[0], banner)
-  assert.equal(t.children[2], thought)
-  assert.equal(t.children[3], phase)
-  assert.equal(t.children[4], edited)
-  assert.equal(t.children[5]?.render(80).length, 1, 'tool summary stays directly adjacent to prior process blocks')
-  assert.equal(stripTerminalSequences(t.children[6]?.render(80)[0] ?? ''), '')
-  assert.equal(t.children[7], assistant)
-  assert.equal(t.blockCount, 6)
-  const phasePlain = phase.render(120).map(stripTerminalSequences)
-  assert.deepEqual(phasePlain, [
-    '▸ Worked for 18s · 10 commands · 2 reads · 1 skill',
-    '• Edited src/tui/app.ts +3 -2',
-    '✗ skill · yes-wiki: permission denied',
-  ])
-  assert.ok(!phasePlain.join('\n').includes('<skill_content'), 'raw skill content is never surfaced')
-  assert.ok(!phasePlain.some((line) => line === ''), 'phase block has zero internal blank lines')
+  assert.equal(t.children[2], firstProcess)
+  assert.equal(t.children[3], secondProcess)
+  assert.equal(t.children[4], thirdProcess)
+  assert.equal(t.children[4]?.render(80).length, 1, 'process rows stay directly adjacent to prior process blocks')
+  assert.equal(stripTerminalSequences(t.children[5]?.render(80)[0] ?? ''), '')
+  assert.equal(t.children[6], assistant)
+  assert.equal(t.blockCount, 5)
   for (const w of [10, 20, 40, 80, 120]) assertWidths(t.render(w), w, `gap-free process transcript w=${w}`)
 })
 
-test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock hanging indent, folded thinking, explore & edited summaries', () => {
+test('Codex layout blocks: user bg band + › anchor and AssistantMarkdownBlock hanging indent', () => {
   const t = new TranscriptContainer()
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   t.appendBanner(banner)
@@ -797,46 +733,8 @@ test('Codex layout blocks: user bg band + › anchor, AssistantMarkdownBlock han
     assert.ok(!stripTerminalSequences(lines.join('')).includes('•'), 'width<=2 must not force bullet prefix')
   }
 
-  const thought = t.appendThinkingFolded(6200)
-  const thoughtLines = thought.render(80)
-  assert.equal(thoughtLines.length, 1)
-  assert.ok(stripTerminalSequences(thoughtLines[0] ?? '').includes('▸ Thought for 6s'))
-  assertWidths(thought.render(3), 3, 'thought w=3')
-
-  const exploreTools = [
-    { callId: '1', name: 'read', ok: true, summary: 'ok', argumentsJson: '{"file_path":"src/a.ts"}' },
-    { callId: '2', name: 'read', ok: true, summary: 'ok', argumentsJson: '{"file_path":"src/b.ts"}' },
-    { callId: '3', name: 'read_image', ok: true, summary: 'ok', argumentsJson: '{"file_path":"img/图.png"}' },
-    { callId: '4', name: 'grep', ok: true, summary: 'ok', argumentsJson: '{"pattern":"foo"}' },
-    { callId: '5', name: 'glob', ok: true, summary: 'ok', argumentsJson: '{"pattern":"**/*.ts"}' },
-  ]
-  const explore = t.appendExploreGroup({ kind: 'explore', tools: exploreTools })
-  const expLines = explore.render(120).map(stripTerminalSequences)
-  assert.equal(expLines.length, 2)
-  assert.ok(expLines[0]?.includes('Explored 3 files, 2 searches'), expLines[0])
-  assert.ok((expLines[1] ?? '').trim().length > 0, 'second line is compact sub-summary')
-  for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(explore.render(w), w, `explore w=${w}`)
-  const exploreArr = t.appendExploreGroup(exploreTools)
-  assert.equal(exploreArr.render(80).length, 2)
-
-  const edited = t.appendEditedSummary([
-    { path: 'src/tui/renderers.ts', oldText: 'a\nb\nc', newText: 'a\nx\nc\nnew' },
-    { path: '中文/路径🚀.ts', oldText: '1\n2', newText: '1' },
-  ])
-  const edLines = edited.render(120).map(stripTerminalSequences)
-  assert.equal(edLines.length, 2)
-  assert.ok(edLines[0]?.includes('• Edited src/tui/renderers.ts +3 -2'), edLines[0])
-  assert.ok(edLines[1]?.includes('• Edited 中文/路径🚀.ts +0 -1'), edLines[1])
-  for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(edited.render(w), w, `edited w=${w}`)
-
-  const beforeCount = t.blockCount
-  t.appendToolSummary('bash: ok\nsecond line with  extra   spaces', true)
-  assert.equal(t.blockCount, beforeCount + 1)
-  assert.equal(t.children[t.children.length - 1]?.render(20).length, 1)
-  assertWidths(t.children[t.children.length - 1]?.render(20) ?? [], 20, 'tool summary compact 1 line')
-  t.appendToolSummary('read failed: 权限不足', false)
-  const errLine = stripTerminalSequences(t.children[t.children.length - 1]?.render(80)[0] ?? '')
-  assert.ok(errLine.includes('✗') && errLine.includes('权限不足'), errLine)
+  t.appendProcessRow(new ProcessRowView(['▸ Thought 6s']))
+  t.appendProcessRow(new ProcessRowView(['• Edited src/tui/renderers.ts +3 -2']))
 
   for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(t.render(w), w, `transcript full w=${w}`)
 })
@@ -1107,16 +1005,9 @@ test('TranscriptContainer.removeAssistantMarkdown removes the block and its sepa
   assert.equal(transcript.children[0], second)
 
   const phased = new TranscriptContainer()
-  const phaseBlock: ProcessPhaseBlock = {
-    kind: 'phase',
-    hadThinking: true,
-    counts: { commands: 0, reads: 1, searches: 0, skills: 0, tools: 0 },
-    edits: [],
-    failures: [],
-  }
-  const processOne = phased.appendPhaseSummary(phaseBlock)
+  const processOne = phased.appendProcessRow(new ProcessRowView(['• read a.ts']))
   const middle = phased.appendAssistantMarkdown('middle')
-  const processTwo = phased.appendPhaseSummary(phaseBlock)
+  const processTwo = phased.appendProcessRow(new ProcessRowView(['• read b.ts']))
   assert.equal(phased.blockCount, 3)
   assert.equal(phased.children.length, 5)
 
@@ -1125,7 +1016,7 @@ test('TranscriptContainer.removeAssistantMarkdown removes the block and its sepa
   assert.equal(phased.children.length, 2, 'process blocks become adjacent without a separator blank')
   assert.equal(phased.children[0], processOne)
   assert.equal(phased.children[1], processTwo)
-  const processThree = phased.appendPhaseSummary(phaseBlock)
+  const processThree = phased.appendProcessRow(new ProcessRowView(['• read c.ts']))
   assert.equal(phased.blockCount, 3)
   assert.equal(phased.children.length, 3)
   assert.equal(phased.children[2], processThree)

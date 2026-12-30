@@ -170,7 +170,7 @@ test('expanded details keep full thinking, arguments, summary, error, assistant 
   assert.ok(text.includes('思考第二行🚀'))
   assert.ok(text.includes('argumentsJson:'))
   assert.ok(text.includes('sleep 中文🚀'))
-  assert.ok(text.includes('(未记录)'))
+  assert.ok(text.includes('(not recorded)'))
   assert.ok(text.includes('SUMMARY_LINE_1'))
   assert.ok(text.includes('SUMMARY_LINE_2'))
   assert.ok(text.includes('ERROR_FULL_TEXT'))

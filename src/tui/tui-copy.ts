@@ -133,6 +133,20 @@ const TUI_EN = {
   'status.detailTitle': 'Session status',
   'status.mcpTitle': 'MCP servers',
   'status.mcpEmpty': '(No MCP servers configured)',
+
+  'render.scrollToEnd': ' ↓ To latest ',
+  'render.summaryDrawerHint': '⇧→ process',
+  'steer.submitting': 'Steer submitting…',
+  'steer.pending': 'Steer queued · applies after the current step',
+  'steer.received': 'Steer received · preparing for next step',
+  'steer.requeued': 'Steer requeued · waiting for next step',
+  'steer.claimed': 'Steer read',
+  'steer.discarded': 'Steer not read · cancelled',
+  'steer.failed': 'Failed to send steer',
+  'image.collapsedOne': '1 image path collapsed · Ctrl+O expand',
+  'image.collapsedMany': '{count} image paths collapsed · Ctrl+O expand',
+  'image.collapseHint': 'Ctrl+O collapse image paths',
+  'sidebar.argsNotRecorded': '(not recorded)',
 } as const
 
 export type TuiCopyKey = keyof typeof TUI_EN
@@ -251,6 +265,20 @@ const TUI_ZH: Record<TuiCopyKey, string> = {
   'status.detailTitle': '会话状态',
   'status.mcpTitle': 'MCP 服务状态',
   'status.mcpEmpty': '（未配置 MCP server）',
+
+  'render.scrollToEnd': ' ↓ 回到最新 ',
+  'render.summaryDrawerHint': '⇧→ 过程',
+  'steer.submitting': '插话提交中…',
+  'steer.pending': '插话已提交 · 当前步骤结束后生效',
+  'steer.received': '插话已接收 · 准备进入下一步',
+  'steer.requeued': '插话已退回队列 · 等待下一步',
+  'steer.claimed': '插话已读取',
+  'steer.discarded': '插话未读取 · 已取消',
+  'steer.failed': '插话发送失败',
+  'image.collapsedOne': '1 张图片路径已收起 · Ctrl+O 展开',
+  'image.collapsedMany': '{count} 张图片路径已收起 · Ctrl+O 展开',
+  'image.collapseHint': 'Ctrl+O 收起图片路径',
+  'sidebar.argsNotRecorded': '(未记录)',
 }
 
 export const TUI_COPY: CopyTable<TuiCopyKey> = { en: TUI_EN, zh: TUI_ZH }

@@ -97,7 +97,7 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('[image-1]'), collapsed)
     assert.ok(collapsed.includes('[image-2]'), collapsed)
-    assert.ok(collapsed.includes('2 张图片路径已收起 · Ctrl+O 展开'), collapsed)
+    assert.ok(collapsed.includes('2 image paths collapsed · Ctrl+O expand'), collapsed)
     assert.ok(!collapsed.includes(fixture.shot), 'collapsed transcript must hide original path')
     assert.ok(!collapsed.includes(fixture.second), 'collapsed transcript must hide original path')
     assert.ok(!collapsed.includes('[image-map]'), 'mapping block must stay out of the transcript')
@@ -114,8 +114,8 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     const expanded = transcriptPlain(h.app)
     assert.ok(expanded.includes(`[image-1] ${fixture.shot}`), expanded)
     assert.ok(expanded.includes(`[image-2] ${fixture.second}`), expanded)
-    assert.ok(expanded.includes('Ctrl+O 收起图片路径'), expanded)
-    assert.ok(!expanded.includes('图片路径已收起'), expanded)
+    assert.ok(expanded.includes('Ctrl+O collapse image paths'), expanded)
+    assert.ok(!expanded.includes('collapsed'), expanded)
     for (const width of [20, 32, 40, 80, 120]) {
       const lines = h.app.transcript.render(width)
       for (const line of lines) {
@@ -126,7 +126,7 @@ test('pasted multi-image paths render placeholders, collapse paths by default, a
     h.mt.emitInput('\x0f')
     h.app.tui.renderNow()
     const collapsedAgain = transcriptPlain(h.app)
-    assert.ok(collapsedAgain.includes('2 张图片路径已收起 · Ctrl+O 展开'))
+    assert.ok(collapsedAgain.includes('2 image paths collapsed · Ctrl+O expand'))
     assert.ok(!collapsedAgain.includes(fixture.shot))
 
     await h.app.submitPrompt('普通消息没有映射块')
@@ -206,7 +206,7 @@ test('resume restores session-wide numbering from omitted turns and keeps placeh
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('[image-2]'), collapsed)
     assert.ok(!collapsed.includes(fixture.second), 'resumed path must stay collapsed')
-    assert.ok(collapsed.includes('1 张图片路径已收起 · Ctrl+O 展开'), collapsed)
+    assert.ok(collapsed.includes('1 image path collapsed · Ctrl+O expand'), collapsed)
 
     await h.app.submitPrompt(`看 [image-1] 和 ${fixture.second}`)
     const sent = h.engine.sentTurns[0] as TurnSendParams
@@ -382,7 +382,7 @@ test('pasting image paths into the editor rewrites them to placeholders immediat
     assert.equal(h.app.editor.getText(), '')
     const transcript = transcriptPlain(h.app)
     assert.ok(transcript.includes(draftText))
-    assert.ok(transcript.includes('2 张图片路径已收起 · Ctrl+O 展开'))
+    assert.ok(transcript.includes('2 image paths collapsed · Ctrl+O expand'))
     assert.ok(!transcript.includes(fixture.shot))
   } finally {
     await h.app.dispose()

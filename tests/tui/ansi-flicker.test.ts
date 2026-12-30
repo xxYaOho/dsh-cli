@@ -1029,12 +1029,12 @@ test('process hint lives on the collapsed summary row and transient hints use th
     await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
     await h.flush()
     const collapsed = transcriptPlain(h.app)
-    assert.ok(collapsed.includes('⇧→ 过程'), 'completed summary row carries the drawer hint')
+    assert.ok(collapsed.includes('⇧→ process'), 'completed summary row carries the drawer hint')
     assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
     assert.ok(!statusBarPlain(h.app).includes('cache hit --'), 'unreported cache stays hidden in the bottom bar')
 
     await h.app.submitPrompt('/clear')
-    await waitFor(() => !transcriptPlain(h.app).includes('⇧→ 过程'), 2000, 'summary clears after /clear')
+    await waitFor(() => !transcriptPlain(h.app).includes('⇧→ process'), 2000, 'summary clears after /clear')
     await h.flush()
     assertScreenWidths(h.app, 100, 'after /clear')
     assertNoClear(h, 'process hint lifecycle')
@@ -1124,7 +1124,7 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
     assert.match(
       beforeInspector,
-      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ 过程/,
+      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ process/,
       beforeInspector,
     )
     assert.ok(!beforeInspector.includes('• Edited src/a.ts +1 -1'), 'live edit rows collapse into the summary')
@@ -1240,7 +1240,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
     h.mt.emitInput('x')
     await h.flush()
     const main = transcriptPlain(h.app, 140)
-    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ 过程'), main)
+    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ process'), main)
     assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded summary')
     assert.ok(!main.includes('• Edited src/a.ts +1 -1'), 'completed history rows stay folded')
     assert.ok(!main.includes('RESUME_SECRET_THINKING'))
@@ -1802,14 +1802,14 @@ test('AltScreen over-screen scrollBy(-10) pins bottom dock and background stream
     assert.equal(h.app.scrollView.scrollTop, readingTop, 'background stream must not pull scrolled-up viewport back to bottom')
 
     const screenText = screenPlainFromTui(h.app).join('\n')
-    assert.ok(screenText.includes('回到最新'), `scroll-to-end indicator visible while scrolled away:\n${screenText}`)
+    assert.ok(screenText.includes('To latest'), `scroll-to-end indicator visible while scrolled away:\n${screenText}`)
     const statusLast = (stripTerminalSequences(h.app.statusBar.render(100).at(-1) ?? '')).trimEnd()
     assert.equal((screenPlainFromTui(h.app).at(-1) ?? '').trimEnd(), statusLast, 'status bar bottom row still pinned while scrolled')
     assertNoClear(h, 'scrolled-up background streaming')
 
     h.app.scrollView.scrollToEnd()
     h.app.tui.renderNow()
-    assert.ok(!screenPlainFromTui(h.app).join('\n').includes('回到最新'), 'indicator disappears once back at bottom')
+    assert.ok(!screenPlainFromTui(h.app).join('\n').includes('To latest'), 'indicator disappears once back at bottom')
     h.app.handleEvent({ kind: 'turn.finished', turnId: 'scroll-stream-turn', reason: 'completed' })
   } finally {
     await h.close()

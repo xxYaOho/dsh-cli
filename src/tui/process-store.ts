@@ -91,12 +91,7 @@ export interface ProcessPhaseBlock {
   failures: HistoryToolEntry[]
 }
 
-export type ProcessBlock =
-  | ProcessPhaseBlock
-  | { kind: 'thinking'; text: string; durationMs: number }
-  | { kind: 'explore'; tools: HistoryToolEntry[] }
-  | { kind: 'edited'; tool: HistoryToolEntry }
-  | { kind: 'tool'; tool: HistoryToolEntry }
+export type ProcessBlock = ProcessPhaseBlock
 
 export type ProcessDisplayBlock = ProcessPhaseBlock | { kind: 'assistant'; text: string }
 

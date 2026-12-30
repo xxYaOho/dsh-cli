@@ -13,6 +13,7 @@ import {
   type TuiMouseEvent,
   type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { HistoryToolEntry } from '../protocol/types.js'
 import { countDiffStats, formatFullDiffLines } from './diff-lines.js'
 import {
@@ -25,6 +26,8 @@ import {
 } from './process-tree-model.js'
 import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
 import { subagentStatusLabel, type ProcessTurnRecord, type SubagentActivityRecord } from './process-store.js'
+import { joinLeftRight, padVisibleRight } from './layout-utils.js'
+import { createTuiCopy, type TuiCopy } from './tui-copy.js'
 import {
   BRAND_PRIMARY_HEX,
   drawerSelectionBgAnsi,
@@ -61,27 +64,6 @@ function fgHex(hex: string): string {
 }
 
 const BRAND_RAIL_FG = fgHex(BRAND_PRIMARY_HEX)
-
-export interface SidebarNavTab {
-  id: string
-  label: string
-  shortLabel?: string
-  count?: number
-}
-
-interface TabHitRange {
-  id: string
-  start: number
-  end: number
-}
-
-interface HeaderHitMap {
-  tabs: TabHitRange[]
-}
-
-function emptyHeaderHits(): HeaderHitMap {
-  return { tabs: [] }
-}
 
 interface RenderableRow {
   text: string
@@ -127,6 +109,7 @@ export interface SidebarPanelOptions {
   onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
   appearance?: AppAppearance
   surfaceColors?: TerminalSurfaceColors
+  locale?: UiLocale
 }
 
 export interface DrawerOptions {
@@ -140,23 +123,7 @@ export interface DrawerOptions {
   onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
   appearance?: AppAppearance
   surfaceColors?: TerminalSurfaceColors
-}
-
-function padRight(str: string, width: number): string {
-  if (width <= 0) return ''
-  const truncated = visibleWidth(str) > width ? truncateToWidth(str, width, '') : str
-  const pad = Math.max(0, width - visibleWidth(truncated))
-  return truncated + ' '.repeat(pad)
-}
-
-function joinLeftRight(left: string, right: string, width: number, minGap = 2): string {
-  if (width <= 0) return ''
-  const rw = visibleWidth(right)
-  if (rw === 0 || rw + minGap >= width) return padRight(truncateToWidth(left, width, '…'), width)
-  const leftBudget = width - rw - minGap
-  const clippedLeft = visibleWidth(left) > leftBudget ? truncateToWidth(left, leftBudget, '…') : left
-  const gap = Math.max(minGap, width - visibleWidth(clippedLeft) - rw)
-  return clippedLeft + ' '.repeat(gap) + right
+  locale?: UiLocale
 }
 
 function countVisible(value: number): number {
@@ -253,7 +220,7 @@ export class SidebarPanel implements Component {
   private appearance: AppAppearance
   private surfaceColors: TerminalSurfaceColors | undefined
   private selectionBgAnsi: string
-  private activeTabId = 'process'
+  private readonly t: TuiCopy
   private toastTimer: ReturnType<typeof setTimeout> | null = null
 
   private processNodes: ProcessTreeNode[] = []
@@ -266,11 +233,10 @@ export class SidebarPanel implements Component {
   private processInputMode = false
   private processInputText = ''
   private processInterruptConfirm = false
-  private headerHits: HeaderHitMap = emptyHeaderHits()
-  private headerRowY = 0
 
   constructor(options: SidebarPanelOptions) {
     this.options = options
+    this.t = createTuiCopy(options.locale ?? detectTerminalLocale())
     this.appearance = options.appearance ?? 'dark'
     this.surfaceColors = options.surfaceColors
     this.selectionBgAnsi = drawerSelectionBgAnsi(this.appearance, this.surfaceColors)
@@ -333,8 +299,6 @@ export class SidebarPanel implements Component {
 
   open(): void {
     this.active = true
-    this.activeTabId = 'process'
-    this.headerHits = emptyHeaderHits()
     this.toast = ''
     this.resetProcessModal()
     this.processScroll = 0
@@ -348,7 +312,6 @@ export class SidebarPanel implements Component {
 
   closeState(): void {
     this.active = false
-    this.headerHits = emptyHeaderHits()
     this.resetProcessModal()
     this.clearTimers()
     this.markDirty()
@@ -386,71 +349,24 @@ export class SidebarPanel implements Component {
     this.repaint()
   }
 
-  private getNavTabs(nodeCount: number): readonly SidebarNavTab[] {
-    return [
-      {
-        id: 'process',
-        label: 'Process',
-        shortLabel: 'Proc',
-        ...(nodeCount > 0 ? { count: nodeCount } : {}),
-      },
-    ]
-  }
-
-  private renderNavHeader(
+  private renderHeader(
     contentW: number,
-    tabs: readonly SidebarNavTab[],
-    contentLeftCol: number,
-    compact: boolean,
+    nodeCount: number,
     rightAccessory = '',
   ): { headerLine: string; railLine: string } {
-    const tabGap = compact ? 2 : 3
+    const label = 'Process'
+    const countText = nodeCount > 0 ? ` ${nodeCount}` : ''
+    const segWidth = visibleWidth(`${label}${countText}`)
+    const tabRow = `${BOLD}${label}${NORMAL_INTENSITY}${countText ? `${ANSI_MUTED}${countText}${FG_DEFAULT}` : ''}`
     const rightWidth = visibleWidth(rightAccessory)
     const tabsBudget = rightWidth > 0 ? Math.max(4, contentW - rightWidth - 2) : contentW
-    let tabRow = ''
-    let cursor = 0
-    let activeSpan = { start: 0, len: 0 }
-    const hits: TabHitRange[] = []
-
-    for (let i = 0; i < tabs.length; i += 1) {
-      const tab = tabs[i]
-      if (!tab) continue
-      const active = tab.id === this.activeTabId
-      const useShort = compact && tabs.length > 1
-      const label = useShort && tab.shortLabel ? tab.shortLabel : tab.label
-      const countText = (!compact || tabs.length === 1) && tab.count !== undefined ? ` ${tab.count}` : ''
-      const segPlain = `${label}${countText}`
-      const segWidth = visibleWidth(segPlain)
-      if (i > 0) {
-        if (cursor + tabGap + segWidth > tabsBudget) break
-        tabRow += ' '.repeat(tabGap)
-        cursor += tabGap
-      }
-      const segStyled = active
-        ? `${BOLD}${label}${NORMAL_INTENSITY}${countText ? `${ANSI_MUTED}${countText}${FG_DEFAULT}` : ''}`
-        : `${ANSI_MUTED}${label}${countText ? `${DIM}${countText}${NORMAL_INTENSITY}` : ''}${FG_DEFAULT}`
-      if (active) activeSpan = { start: cursor, len: Math.min(segWidth, tabsBudget - cursor) }
-      if (segWidth > 0) {
-        hits.push({
-          id: tab.id,
-          start: contentLeftCol + cursor,
-          end: contentLeftCol + Math.min(tabsBudget, cursor + segWidth) - 1,
-        })
-      }
-      tabRow += segStyled
-      cursor += segWidth
-    }
-
-    this.headerHits = { tabs: hits }
     const headerLine = rightAccessory === ''
-      ? padRight(truncateToWidth(tabRow, contentW, ''), contentW)
+      ? padVisibleRight(truncateToWidth(tabRow, contentW, ''), contentW)
       : joinLeftRight(tabRow, rightAccessory, contentW, 2)
 
-    const railPre = Math.min(contentW, activeSpan.start)
-    const railMid = Math.max(0, Math.min(contentW - railPre, activeSpan.len))
-    const railPost = Math.max(0, contentW - railPre - railMid)
+    const railMid = Math.max(0, Math.min(contentW, segWidth, tabsBudget))
+    const railPost = Math.max(0, contentW - railMid)
     const railLine =
-      (railPre > 0 ? `${DIM}${'─'.repeat(railPre)}${NORMAL_INTENSITY}` : '') +
       (railMid > 0 ? `${BRAND_RAIL_FG}${'━'.repeat(railMid)}${FG_DEFAULT}` : '') +
       (railPost > 0 ? `${DIM}${'─'.repeat(railPost)}${NORMAL_INTENSITY}` : '')
 
@@ -818,7 +734,7 @@ export class SidebarPanel implements Component {
     this.appendZoomField(
       rows,
       'argumentsJson:',
-      tool.argumentsJson === undefined || tool.argumentsJson.trim() === '' ? '(未记录)' : tool.argumentsJson,
+      tool.argumentsJson === undefined || tool.argumentsJson.trim() === '' ? this.t('sidebar.argsNotRecorded') : tool.argumentsJson,
       contentW,
     )
     this.appendZoomField(rows, 'summary:', tool.summary, contentW)
@@ -881,13 +797,13 @@ export class SidebarPanel implements Component {
 
     const frameRow = (row: RenderableRow | string): string => {
       if (typeof row !== 'string' && row.highlighted) {
-        const inner = `${' '.repeat(bleedL)}${padRight(row.text, contentW)}${' '.repeat(bleedR)}`
+        const inner = `${' '.repeat(bleedL)}${padVisibleRight(row.text, contentW)}${' '.repeat(bleedR)}`
         const painted = paintRowBackground(inner, this.selectionBgAnsi)
         const line = `${leftEdge}${' '.repeat(padL - bleedL)}${painted}${' '.repeat(padR - bleedR)}`
         return BG_DEFAULT + truncateToWidth(line, width, '') + RESET
       }
       const text = typeof row === 'string' ? row : row.text
-      const line = `${leftEdge}${' '.repeat(padL)}${padRight(text, contentW)}${' '.repeat(padR)}`
+      const line = `${leftEdge}${' '.repeat(padL)}${padVisibleRight(text, contentW)}${' '.repeat(padR)}`
       return BG_DEFAULT + truncateToWidth(line, width, '') + RESET
     }
 
@@ -896,8 +812,6 @@ export class SidebarPanel implements Component {
       : this.buildDrawerProcessRows(contentW)
 
     const topBreathing = H >= 12 ? 1 : 0
-    this.headerRowY = topBreathing
-    const tabs = this.getNavTabs(this.processNodes.length)
     let rightAccessory = ''
     if (this.zoomed) {
       const focusIndex =
@@ -907,11 +821,9 @@ export class SidebarPanel implements Component {
       const focus = focusIndex >= 0 ? `${focusIndex + 1}/${this.processNodes.length}` : `0/${this.processNodes.length}`
       rightAccessory = `${ANSI_MUTED}nodes ${focus}${FG_DEFAULT}`
     }
-    const { headerLine, railLine } = this.renderNavHeader(
+    const { headerLine, railLine } = this.renderHeader(
       contentW,
-      tabs,
-      dividerCols + padL,
-      compact,
+      this.processNodes.length,
       rightAccessory,
     )
 
@@ -996,14 +908,6 @@ export class SidebarPanel implements Component {
       this.processRevealFocus = false
       this.markDirty()
       return { handled: true, render: true }
-    }
-    if (event.type === 'click' && event.button === 'left' && event.y === this.headerRowY) {
-      const hit = this.headerHits.tabs.find((tab) => event.x >= tab.start && event.x <= tab.end)
-      if (hit !== undefined && hit.id !== this.activeTabId) {
-        this.activeTabId = hit.id
-        this.markDirty()
-        return { handled: true, render: true }
-      }
     }
     return undefined
   }
@@ -1142,8 +1046,14 @@ export class SidebarPanel implements Component {
       this.repaint()
       if (record === undefined || text === '') return
       void Promise.resolve(this.options.onSubagentPrompt?.(record, text)).then(
-        () => this.showToast(`Sent to ${record.name}`),
-        (error: unknown) => this.showToast(`Send failed: ${error instanceof Error ? error.message : String(error)}`),
+        () => {
+          if (!this.active) return
+          this.showToast(`Sent to ${record.name}`)
+        },
+        (error: unknown) => {
+          if (!this.active) return
+          this.showToast(`Send failed: ${error instanceof Error ? error.message : String(error)}`)
+        },
       )
       return
     }
@@ -1173,8 +1083,14 @@ export class SidebarPanel implements Component {
     }
     this.processInterruptConfirm = false
     void Promise.resolve(this.options.onSubagentInterrupt(record)).then(
-      () => this.showToast(`Interrupt requested for ${record.name}`),
-      (error: unknown) => this.showToast(`Interrupt failed: ${error instanceof Error ? error.message : String(error)}`),
+      () => {
+        if (!this.active) return
+        this.showToast(`Interrupt requested for ${record.name}`)
+      },
+      (error: unknown) => {
+        if (!this.active) return
+        this.showToast(`Interrupt failed: ${error instanceof Error ? error.message : String(error)}`)
+      },
     )
     this.repaint()
   }
@@ -1217,6 +1133,7 @@ export class DrawerController {
       requestRender: options.requestRender,
       ...(options.appearance === undefined ? {} : { appearance: options.appearance }),
       ...(options.surfaceColors === undefined ? {} : { surfaceColors: options.surfaceColors }),
+      ...(options.locale === undefined ? {} : { locale: options.locale }),
       ...(options.onSubagentPrompt === undefined ? {} : { onSubagentPrompt: options.onSubagentPrompt }),
       ...(options.onSubagentInterrupt === undefined ? {} : { onSubagentInterrupt: options.onSubagentInterrupt }),
       onRequestClose: () => this.close(),
