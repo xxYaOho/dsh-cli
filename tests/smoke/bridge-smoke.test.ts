@@ -1238,6 +1238,9 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       assert.equal(typeof editStep.tool.argumentsJson, 'string')
       const parsedArguments = JSON.parse(editStep.tool.argumentsJson ?? '{}') as { file_path?: string }
       assert.ok(parsedArguments.file_path?.endsWith('diff-target.txt'), 'tool argumentsJson preserves invocation details')
+      const turnFinished = await waitForEvent(fixture.events, (event) => event.kind === 'turn.finished', from)
+      assert.equal(turnFinished.kind, 'turn.finished')
+      assert.equal(turnFinished.reason, 'completed', 'DIFF_TEST turn completes before resuming its history')
     })
 
     await t.test('10b image attachments reach the model with placeholder mapping and resume history', async () => {
