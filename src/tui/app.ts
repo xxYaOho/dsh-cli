@@ -10,7 +10,6 @@ import {
   type Component,
   type Markdown,
   type OverlayBounds,
-  type OverlayHandle,
   type Terminal,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
@@ -42,13 +41,9 @@ import { DshAltScreenTui } from './alt-screen-tui.js'
 import { BannerHeader } from './banner.js'
 import { DshAutocompleteProvider, DshEditor } from './autocomplete.js'
 import {
-  MAX_QUOTE_CAPTURE_CHARS,
-  classifyQuoteCapture,
-  extractHistorySnippets,
-  type HistoryMessage,
-  type QuoteCaptureResult,
   readSystemClipboard,
   writeSystemClipboard,
+  type HistoryMessage,
 } from './clipboard.js'
 import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import {
@@ -59,26 +54,12 @@ import {
   type BuiltinName,
 } from './input-parser.js'
 import {
-  MAX_PENDING_SHELL_CONTEXT,
-  MAX_SHELL_RECORDS,
-  ShellCommandBlock,
-  ShellOutputViewer,
-  formatShellContextBlock,
   getShellCopy,
-  resolveLocalShellTimeoutMs,
-  runLocalShellCommand,
-  type LocalShellHandle,
   type ShellCommandRecord,
-  type ShellCommandStatus,
 } from './local-shell.js'
-import {
-  appendImageMapBlock,
-  extractImageReferenceIndexes,
-  imagePlaceholder,
-} from '../protocol/image-refs.js'
+import { appendImageMapBlock } from '../protocol/image-refs.js'
 import { parsePromptMapBlocks } from '../protocol/prompt-maps.js'
-import { appendQuoteMapBlock, quotePlaceholder } from '../protocol/quote-refs.js'
-import { scanImagePathSpans, type ImagePathRewriteResult } from './image-input.js'
+import { appendQuoteMapBlock } from '../protocol/quote-refs.js'
 import {
   AboutScreenController,
   createAboutAuthAdapter,
@@ -90,12 +71,11 @@ import {
   type ProcessTurnEndReason,
   type SubagentActivityRecord,
 } from './process-store.js'
-import { formatQuoteSourceLabel, getQuoteCopy } from './quote-copy.js'
-import {
-  appendQuoteBlockToDraft,
-  collectInlineQuoteBlockIndexes,
-  parseInlineQuoteDraft,
-} from './quote-draft.js'
+import { getQuoteCopy } from './quote-copy.js'
+import { QuoteDraftController } from './controllers/quote-controller.js'
+import { ImageDraftController } from './controllers/image-controller.js'
+import { ACTIVE_STEER_STATES, SteerTracker, type SteerRecord } from './controllers/steer-tracker.js'
+import { LocalShellController } from './controllers/local-shell-controller.js'
 import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey } from './sidebar.js'
 import {
   computeMutableBandBudget,
@@ -107,8 +87,6 @@ import {
   TranscriptContainer,
   LiveActivityBar,
   type MutableBandBudget,
-  type SteerMessageStatus,
-  type UserMessageBlock,
 } from './renderers.js'
 import { StreamCoalescer } from './stream-coalescer.js'
 import { HintBar, McpStatusView, StatusBar, StatusDetailView } from './status-bar.js'
@@ -164,26 +142,6 @@ interface FollowUpItem {
   quotes: QuoteReference[]
 }
 
-interface SteerRecord {
-  state: SteerMessageStatus
-  historyEntry: HistoryMessage
-  historyIndex: number
-  messageId: string
-  block?: UserMessageBlock
-}
-
-const STEER_TRANSITIONS: Record<SteerMessageStatus, readonly SteerMessageStatus[]> = {
-  submitting: ['pending', 'received', 'requeued', 'claimed', 'discarded', 'failed'],
-  pending: ['received', 'requeued', 'claimed', 'discarded', 'failed'],
-  received: ['requeued', 'claimed', 'discarded'],
-  requeued: ['received', 'claimed', 'discarded'],
-  failed: ['received', 'requeued', 'claimed', 'discarded'],
-  claimed: [],
-  discarded: [],
-}
-
-const ACTIVE_STEER_STATES: readonly SteerMessageStatus[] = ['submitting', 'pending', 'received', 'requeued']
-
 type DeferredMainOp =
   | { kind: 'process-row'; view: Component }
   | { kind: 'process-remove'; view: Component }
@@ -199,7 +157,6 @@ type DeferredMainOp =
 
 const DOUBLE_CTRL_C_MS = 1500
 const INSERT_CHORD_TIMEOUT_MS = 1500
-const MAX_HISTORY_QUOTE_BINDINGS = 200
 
 interface LiveProcessEntry {
   view: ProcessRowView
@@ -271,47 +228,23 @@ export class DshTuiApp {
   private readonly followUpQueue: FollowUpItem[] = []
   private activeOverlay: SelectOverlayController | null = null
   private readonly sessionHistory: HistoryMessage[] = []
-  private readonly steerRecords: SteerRecord[] = []
-  private readonly steerRecordsByMessageId = new Map<string, SteerRecord>()
   private nextAssistantSegmentId = 1
   private activeAssistantSegmentId = 1
-  private readonly imageCatalog = new Map<number, string>()
-  private readonly draftImageIndexes = new Set<number>()
-  private nextImageNumber = 1
-  private readonly quoteCatalog = new Map<number, QuoteReference>()
-  private nextQuoteNumber = 1
   private readonly activeTurnQuoteIndexes = new Set<number>()
-  private draftQuoteOriginalsView: Component | null = null
-  private draftQuoteOriginalsSignature = ''
-  private imagePathsExpanded = false
   private activeHistoryAssistant: HistoryMessage | null = null
   private readonly drawer: DrawerController
   private drawerActive = false
   private appearance: AppAppearance = 'dark'
   private readonly unsubscribeColorScheme: () => void
-  private lastQuotedClipboard: string | null = null
-  private quoteSnippetIdx = -1
-  private pendingSnippetQuoteId: number | null = null
-  private quoteHint: { kind: 'source' | 'truncated' | 'shell'; text: string } | null = null
-  private readonly historyQuoteBindings = new Map<string, QuoteReference[]>()
-  private historyDraftQuoteSnapshot: {
-    catalog: Map<number, QuoteReference>
-    nextQuoteNumber: number
-    quoteSnippetIdx: number
-    pendingSnippetQuoteId: number | null
-  } | null = null
   private aboutView: AboutScreenController | null = null
   private aboutActive = false
   private readonly locale: UiLocale
   private readonly shellEnv: NodeJS.ProcessEnv
-  private nextShellId = 1
-  private readonly shellRecords: ShellCommandRecord[] = []
-  private readonly shellQueue: string[] = []
-  private activeShell: { record: ShellCommandRecord; handle: LocalShellHandle } | null = null
-  private readonly pendingShellContext: ShellCommandRecord[] = []
-  private droppedShellContextCount = 0
+  private readonly imageController: ImageDraftController
+  private readonly quoteController: QuoteDraftController
+  private readonly steerTracker: SteerTracker
+  private readonly localShell: LocalShellController
   private sessionSwitching = false
-  private shellViewer: { viewer: ShellOutputViewer; handle: OverlayHandle } | null = null
   private readonly deferredMainOps: DeferredMainOp[] = []
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
@@ -339,7 +272,7 @@ export class DshTuiApp {
       mouse: true,
       wheelScrollLines: 'auto',
       copyOnSelect: true,
-      scrollToEndIndicator: renderScrollToEndIndicator,
+      scrollToEndIndicator: () => renderScrollToEndIndicator(this.locale),
       onBeforeRender: () => this.handleBeforeRender(),
       copySelection: async (text) => {
         let nativeOk = false
@@ -367,6 +300,7 @@ export class DshTuiApp {
       getCols: () => this.tui.terminal.columns,
       requestRender: () => this.tui.requestRender(),
       appearance: this.appearance,
+      locale: this.locale,
       onClosed: () => this.handleDrawerClosed(),
       onSubagentPrompt: (record, text) => this.sendSubagentPrompt(record, text),
       onSubagentInterrupt: (record) => this.interruptSubagent(record),
@@ -396,6 +330,94 @@ export class DshTuiApp {
       }),
     )
 
+    this.imageController = new ImageDraftController({
+      locale: this.locale,
+      initResult: this.initResult,
+      getStatus: () => this.currentStatus,
+      getHomeDir: () => options.homeDir,
+      getTranscript: () => this.transcript,
+      getEditorText: () => this.editor.getText(),
+      hasQuoteContent: () => this.transcript.hasQuoteBlocks() || this.quoteController.hasCatalogQuotes(),
+      appendNotice: (text) => this.transcript.appendNotice(text),
+      setHint: (text) => this.hintBar.setHint(text),
+      refreshQuoteOriginals: () => this.quoteController.refreshDraftQuoteOriginalsView(),
+      scheduleRender: () => this.scheduleRender(),
+    })
+    this.quoteController = new QuoteDraftController({
+      locale: this.locale,
+      activeTurnQuoteIndexes: this.activeTurnQuoteIndexes,
+      getEditorText: () => this.editor.getText(),
+      applyQuoteDraftEdit: (text, line, col) => {
+        this.editor.setText(text)
+        this.editor.setCursorPosition(line, col)
+        this.tui.setFocus(this.editor)
+      },
+      getSessionHistory: () => this.sessionHistory,
+      readClipboard: () => this.readClipboard(),
+      readSelectionText: () => this.tui.readActiveSelectionText(),
+      resetTextSelection: () => this.tui.resetTextSelection(),
+      findQuoteLine: (text) => {
+        const width = Math.max(1, Math.floor(this.scrollView.getContentWidth(this.tui.terminal.columns)) || 1)
+        return this.transcript.findQuoteLine(text, width)
+      },
+      appendStaticLines: (lines) => this.transcript.appendStaticLines(lines),
+      removeTranscriptView: (view) => this.transcript.removeLogical(view),
+      isImagePathsExpanded: () => this.imageController.isImagePathsExpanded,
+      isEditorFocused: () => this.tui.getFocusedComponent() === this.editor,
+      focusEditor: () => this.tui.setFocus(this.editor),
+      canInsertQuote: () => !this.disposed && !this.drawerActive && !this.aboutActive && !this.hasActiveCard(),
+      prepareQuoteInsertion: () => this.prepareQuoteInsertion(),
+      getHint: () => this.hintBar.getHint(),
+      setHint: (text) => this.hintBar.setHint(text),
+      scheduleRender: () => this.scheduleRender(),
+    })
+    this.steerTracker = new SteerTracker({
+      getSessionHistory: () => this.sessionHistory,
+      setHint: (text) => this.hintBar.setHint(text),
+      scheduleRender: () => this.scheduleRender(),
+    })
+    this.localShell = new LocalShellController({
+      locale: this.locale,
+      shellEnv: this.shellEnv,
+      ...(options.shell !== undefined ? { shell: options.shell } : {}),
+      ...(options.shellTimeoutMs !== undefined ? { shellTimeoutMs: options.shellTimeoutMs } : {}),
+      getCwd: () => this.currentStatus.cwd,
+      isSessionSwitching: () => this.sessionSwitching,
+      isDisconnected: () => this.disconnecting,
+      isDisposed: () => this.disposed,
+      isAboutActive: () => this.aboutActive,
+      hasActiveCard: () => this.hasActiveCard(),
+      getRows: () => this.tui.terminal.rows,
+      showViewerOverlay: (viewer) =>
+        this.tui.showOverlay(viewer, {
+          anchor: 'top-left',
+          width: '100%',
+          margin: 0,
+        }),
+      setFocusToRestoreTarget: () => this.tui.setFocus(this.focusRestoreTarget()),
+      closeActiveOverlay: () => {
+        if (!this.activeOverlay) return
+        const overlay = this.activeOverlay
+        this.activeOverlay = null
+        overlay.close()
+      },
+      closeDrawerIfOpen: () => {
+        if (this.drawerActive) this.drawer.close()
+      },
+      flushPendingAssistantStream: () => this.flushPendingAssistantStream(),
+      closeAutocomplete: () => this.editor.closeAutocomplete(),
+      appendTranscriptView: (view) => this.dispatchMainOp({ kind: 'view', view }),
+      appendTranscriptNotice: (text) => {
+        this.flushPendingAssistantStream()
+        this.transcript.appendNotice(text)
+        this.scheduleRender()
+      },
+      addEditorHistory: (text) => this.editor.addToHistory(text),
+      setHint: (text) => this.hintBar.setHint(text),
+      scheduleRender: () => this.scheduleRender(),
+      requestViewerRender: () => this.tui.requestRender(),
+    })
+
     if ('history' in initialSession) {
       this.appendResumeHistory(initialSession.history)
     }
@@ -404,8 +426,8 @@ export class DshTuiApp {
       paddingX: 1,
       appearance: this.appearance,
       locale: this.locale,
-      rewriteImagePaths: (text) => this.rewriteLiveImagePaths(text),
-      getQuoteText: (index) => this.quoteCatalog.get(index)?.text,
+      rewriteImagePaths: (text) => this.imageController.rewriteLiveImagePaths(text),
+      getQuoteText: (index) => this.quoteController.getQuoteText(index),
     })
     this.cardSlot = new InlineCardSlot(this.tui, () => this.focusRestoreTarget())
     this.autocompleteProvider = new DshAutocompleteProvider({
@@ -420,7 +442,7 @@ export class DshTuiApp {
       this.syncBudgetBeforeRender()
     }
     this.editor.onHistoryNavigate = (text, browsing, wasBrowsing) => {
-      this.handleHistoryQuoteNavigate(text, browsing, wasBrowsing)
+      this.quoteController.handleHistoryQuoteNavigate(text, browsing, wasBrowsing)
     }
     this.editor.onBeforeRender = () => {
       this.syncBudgetBeforeRender()
@@ -484,6 +506,26 @@ export class DshTuiApp {
 
   get queuedCount(): number {
     return this.followUpQueue.length
+  }
+
+  private get activeShell(): LocalShellController['activeShell'] {
+    return this.localShell.activeShell
+  }
+
+  private get pendingShellContext(): readonly ShellCommandRecord[] {
+    return this.localShell.pendingShellContext
+  }
+
+  private get droppedShellContextCount(): number {
+    return this.localShell.droppedShellContextCount
+  }
+
+  private get steerRecordsByMessageId(): SteerTracker['recordsByMessageId'] {
+    return this.steerTracker.recordsByMessageId
+  }
+
+  private pushPendingShellContext(record: ShellCommandRecord): void {
+    this.localShell.pushPendingShellContext(record)
   }
 
   get isSidebarOpen(): boolean {
@@ -560,13 +602,8 @@ export class DshTuiApp {
     this.unsubscribeDisconnect()
     this.unsubscribeColorScheme()
     this.activeOverlay?.close()
-    const activeShell = this.activeShell
-    this.activeShell = null
-    this.shellQueue.length = 0
-    if (this.shellViewer) {
-      this.shellViewer.handle.hide()
-      this.shellViewer = null
-    }
+    this.activeOverlay = null
+    const activeShell = this.localShell.detachActiveShellForExit()
     const hadSubscreen = this.aboutActive || this.aboutView !== null
     const aboutView = this.aboutView
     this.aboutView = null
@@ -582,7 +619,7 @@ export class DshTuiApp {
     this.deferredMainOps.length = 0
     if (activeShell) {
       // Exit path: skip the graceful TERM window so SIGTERM-ignoring groups cannot linger.
-      activeShell.handle.kill()
+      activeShell.kill()
       await new Promise<void>((resolve) => {
         let done = false
         const finish = (): void => {
@@ -592,7 +629,7 @@ export class DshTuiApp {
           resolve()
         }
         const timer = setTimeout(finish, 1000)
-        void activeShell.handle.promise.then(finish)
+        void activeShell.promise.then(finish)
       })
     }
   }
@@ -609,6 +646,37 @@ export class DshTuiApp {
     this.committedProcessEntryCount = 0
     this.toolRowViews.clear()
     this.activeThinkingRow = null
+  }
+
+  private resetSessionRuntimeState(): void {
+    this.followUpQueue.length = 0
+    this.sessionHistory.length = 0
+    this.lastFinishedTurnId = null
+    this.pendingPlanTarget = null
+    this.pendingTurnUserText = null
+    this.turnId = null
+    this.streamCoalescer.clear()
+    this.activeAssistantMd = null
+    this.activeAssistantSegmentText = ''
+    this.uncommittedAssistantBlocks.length = 0
+    this.assistantSegmentBaseText = ''
+    this.assistantTurnText = ''
+    this.activeHistoryAssistant = null
+    this.activeAssistantSegmentId = ++this.nextAssistantSegmentId
+    this.processStore.clear()
+    this.resetTurnProcessViews()
+    this.activeTurnQuoteIndexes.clear()
+    this.imageController.resetForSession()
+    this.quoteController.resetForSession()
+    this.steerTracker.resetForSession()
+    this.localShell.resetForSession()
+    this.toolBox.setRunning(false)
+    this.toolBox.clear()
+    this.editor.setText('')
+    this.hintBar.setHint(null)
+    this.statusBar.setStatus(this.currentStatus)
+    this.closeCardAndRestoreFocus()
+    this.tui.setFocus(this.editor)
   }
 
   private updateThinkingRow(text: string): void {
@@ -687,7 +755,7 @@ export class DshTuiApp {
     this.dispatchMainOp({
       kind: 'process-collapse',
       views: entries.map((entry) => entry.view),
-      replacement: createTurnSummaryView(turn),
+      replacement: createTurnSummaryView(turn, this.locale),
     })
   }
 
@@ -759,22 +827,22 @@ export class DshTuiApp {
       }
 
       case 'steer.received': {
-        this.applySteerLifecycle(event.messageId, 'received')
+        this.steerTracker.applyLifecycle(event.messageId, 'received')
         break
       }
 
       case 'steer.requeued': {
-        this.applySteerLifecycle(event.messageId, 'requeued')
+        this.steerTracker.applyLifecycle(event.messageId, 'requeued')
         break
       }
 
       case 'steer.claimed': {
-        this.applySteerLifecycle(event.messageId, 'claimed')
+        this.steerTracker.applyLifecycle(event.messageId, 'claimed')
         break
       }
 
       case 'steer.discarded': {
-        this.applySteerLifecycle(event.messageId, 'discarded')
+        this.steerTracker.applyLifecycle(event.messageId, 'discarded')
         break
       }
 
@@ -832,6 +900,7 @@ export class DshTuiApp {
                 .catch((err: unknown) => this.appendRpcFailure(err))
             },
           },
+          { locale: this.locale },
         )
         this.dispatchMainOp({ kind: 'card', card, hint: '审批待处理 · Esc 取消轮次' })
         this.scheduleRender()
@@ -855,6 +924,7 @@ export class DshTuiApp {
               void this.requestCancelTurn()
             },
           },
+          { locale: this.locale },
         )
         this.dispatchMainOp({ kind: 'card', card, hint: '问卷待回答 · Esc 取消轮次' })
         this.scheduleRender()
@@ -877,7 +947,7 @@ export class DshTuiApp {
         const finishKey = `${this.currentSessionId}:${event.turnId}`
         if (finishKey === this.lastFinishedTurnId) break
         this.lastFinishedTurnId = finishKey
-        if (event.reason === 'cancelled') this.discardPendingSteers()
+        if (event.reason === 'cancelled') this.steerTracker.discardPending()
         this.settleLocalTurn(event.reason, event.metrics)
         this.hintBar.setHint(null)
         if (event.reason === 'cancelled') {
@@ -986,9 +1056,8 @@ export class DshTuiApp {
     this.cancellingState = false
     this.activeTurnQuoteIndexes.clear()
     this.followUpQueue.length = 0
-    this.pendingShellContext.length = 0
-    this.droppedShellContextCount = 0
-    this.discardPendingSteers()
+    this.localShell.clearPendingContext()
+    this.steerTracker.discardPending()
     this.finishAssistantSegment()
     this.toolBox.setRunning(false)
     this.toolBox.clear()
@@ -1030,12 +1099,12 @@ export class DshTuiApp {
     if (insertShortcut !== undefined) return insertShortcut
 
     if (matchesKey(data, 'ctrl+o') || data === '\x0f') {
-      this.toggleImagePaths()
+      this.imageController.toggleImagePaths()
       return { consume: true }
     }
 
     if (isQuoteTriggerKey(data)) {
-      this.insertQuoteFromSource()
+      this.quoteController.insertQuoteFromSource()
       return { consume: true }
     }
 
@@ -1053,11 +1122,11 @@ export class DshTuiApp {
     }
 
     if (data === '\x10' || matchesKey(data, 'ctrl+p')) {
-      this.insertQuoteFromHistorySnippet(1)
+      this.quoteController.insertQuoteFromHistorySnippet(1)
       return { consume: true }
     }
     if (data === '\x0e' || matchesKey(data, 'ctrl+n')) {
-      this.insertQuoteFromHistorySnippet(-1)
+      this.quoteController.insertQuoteFromHistorySnippet(-1)
       return { consume: true }
     }
 
@@ -1067,8 +1136,8 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'escape')) {
-      if (this.shellViewer) {
-        this.closeShellViewer()
+      if (this.localShell.hasViewer) {
+        this.localShell.closeViewer()
         return { consume: true }
       }
       if (this.activeOverlay) {
@@ -1107,7 +1176,7 @@ export class DshTuiApp {
         }
         return { consume: true }
       }
-      if (this.cancelActiveShellCommand()) {
+      if (this.localShell.cancelActiveShellCommand()) {
         return { consume: true }
       }
       if (this.editor.isShellInputMode()) {
@@ -1122,7 +1191,7 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'ctrl+c')) {
-      if (this.activeShell && !this.hasActiveCard() && this.cancelActiveShellCommand()) {
+      if (this.activeShell && !this.hasActiveCard() && this.localShell.cancelActiveShellCommand()) {
         this.lastCtrlCAt = 0
         return { consume: true }
       }
@@ -1267,44 +1336,11 @@ export class DshTuiApp {
   }
 
   private handleDraftTextChange(text: string): void {
-    this.onDraftTextChanged(text)
-    this.refreshDraftQuoteOriginalsView()
-  }
-
-  private onDraftTextChanged(text: string): void {
-    const hint = this.quoteHint
-    if (hint === null) return
-    if (this.hintBar.getHint() !== hint.text) {
-      this.quoteHint = null
-      return
-    }
-    const shouldClear =
-      hint.kind === 'source' ||
-      (hint.kind === 'shell' && !isShellCommandDraft(text)) ||
-      (hint.kind === 'truncated' && collectInlineQuoteBlockIndexes(text).length === 0)
-    if (shouldClear) {
-      this.quoteHint = null
-      this.hintBar.setHint(null)
-      this.scheduleRender()
-    }
-  }
-
-  private showQuoteHint(kind: 'source' | 'truncated' | 'shell', text: string): void {
-    this.quoteHint = { kind, text }
-    this.hintBar.setHint(text)
-    this.scheduleRender()
-  }
-
-  private clearQuoteHint(): void {
-    const hint = this.quoteHint
-    this.quoteHint = null
-    if (hint !== null && this.hintBar.getHint() === hint.text) {
-      this.hintBar.setHint(null)
-    }
+    this.quoteController.handleDraftTextChanged(text)
   }
 
   private prepareQuoteInsertion(): void {
-    if (this.shellViewer) this.closeShellViewer()
+    this.localShell.closeViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1314,175 +1350,9 @@ export class DshTuiApp {
     this.editor.closeAutocomplete()
   }
 
-  private canInsertQuote(): boolean {
-    return !this.disposed && !this.drawerActive && !this.aboutActive && !this.hasActiveCard()
-  }
-
-  /** Capture selection/clipboard and append an inline [quote-N] block immediately. */
-  insertQuoteFromSource(): void {
-    if (!this.canInsertQuote()) return
-    if (isShellCommandDraft(this.editor.getText())) {
-      this.showQuoteHint('shell', getQuoteCopy(this.locale)('shellDraftBlocked'))
-      return
-    }
-    this.prepareQuoteInsertion()
-    const copy = getQuoteCopy(this.locale)
-    const selectedText = this.tui.readActiveSelectionText()?.trim() ?? ''
-    let capture: QuoteCaptureResult
-    if (selectedText) {
-      capture = { quoteText: selectedText, source: 'session', reusedLastClipboard: false }
-      this.tui.resetTextSelection()
-    } else {
-      capture = classifyQuoteCapture(this.readClipboard(), this.sessionHistory, this.lastQuotedClipboard)
-    }
-    if (!capture.quoteText) {
-      this.showQuoteHint(
-        'source',
-        copy(capture.reusedLastClipboard ? 'quoteClipboardReused' : 'quoteNeedClipboard'),
-      )
-      return
-    }
-    const source: QuoteSourceKind =
-      capture.source === 'snippet' ? 'snippet' : capture.source === 'clipboard' ? 'clipboard' : 'session'
-    this.historyDraftQuoteSnapshot = null
-    const reference = this.allocateQuoteReference(capture.quoteText, source)
-    if (source === 'session' || source === 'clipboard') {
-      this.lastQuotedClipboard = capture.quoteText
-    }
-    this.quoteSnippetIdx = -1
-    this.pendingSnippetQuoteId = null
-    this.clearQuoteHint()
-    this.insertQuoteDraftBlock(reference)
-    if (capture.truncated) {
-      this.showQuoteHint(
-        'truncated',
-        copy('quoteClipboardTruncated', { max: MAX_QUOTE_CAPTURE_CHARS }),
-      )
-    } else {
-      this.scheduleRender()
-    }
-  }
-
-  /** Insert or cycle an inline quote from the latest assistant paragraphs. */
-  insertQuoteFromHistorySnippet(delta: number): void {
-    if (this.tui.getFocusedComponent() !== this.editor) return
-    if (!this.canInsertQuote()) return
-    if (isShellCommandDraft(this.editor.getText())) {
-      this.showQuoteHint('shell', getQuoteCopy(this.locale)('shellDraftBlocked'))
-      return
-    }
-    this.prepareQuoteInsertion()
-    const copy = getQuoteCopy(this.locale)
-    const snippets = extractHistorySnippets(this.sessionHistory)
-    if (snippets.length === 0) {
-      this.showQuoteHint('source', copy('quoteNoSnippets'))
-      return
-    }
-    this.historyDraftQuoteSnapshot = null
-    const blocks = parseInlineQuoteDraft(this.editor.getText()).blocks
-    const pendingRef =
-      this.pendingSnippetQuoteId === null ? undefined : this.quoteCatalog.get(this.pendingSnippetQuoteId)
-    const pendingBlock =
-      pendingRef !== undefined &&
-      pendingRef.source === 'snippet' &&
-      blocks.some((block) => block.index === pendingRef.index && block.comment.trim() === '')
-        ? pendingRef
-        : undefined
-
-    if (pendingBlock !== undefined) {
-      const current = this.quoteSnippetIdx < 0 ? 0 : this.quoteSnippetIdx
-      this.quoteSnippetIdx = (current + delta + snippets.length) % snippets.length
-      const chosen = snippets[this.quoteSnippetIdx] ?? ''
-      const updated = this.buildQuoteReference(pendingBlock.index, chosen, 'snippet')
-      this.quoteCatalog.set(updated.index, updated)
-      this.draftQuoteOriginalsSignature = ''
-      this.clearQuoteHint()
-      this.refreshDraftQuoteOriginalsView()
-      this.tui.setFocus(this.editor)
-      this.scheduleRender()
-      return
-    }
-
-    this.pendingSnippetQuoteId = null
-    if (this.quoteSnippetIdx < 0) {
-      this.quoteSnippetIdx = 0
-    } else {
-      this.quoteSnippetIdx = (this.quoteSnippetIdx + delta + snippets.length) % snippets.length
-    }
-    const chosen = snippets[this.quoteSnippetIdx] ?? ''
-    const reference = this.allocateQuoteReference(chosen, 'snippet')
-    this.pendingSnippetQuoteId = reference.index
-    this.clearQuoteHint()
-    this.insertQuoteDraftBlock(reference)
-    this.scheduleRender()
-  }
-
-  private insertQuoteDraftBlock(reference: QuoteReference): void {
-    const placeholder = quotePlaceholder(reference.index)
-    const next = appendQuoteBlockToDraft(this.editor.getText(), placeholder, '')
-    this.editor.setText(next.text)
-    this.editor.setCursorPosition(next.commentLine, next.commentCol)
-    this.tui.setFocus(this.editor)
-  }
-
-  private rememberHistoryQuotes(
-    text: string,
-    quotes: readonly QuoteReference[] | undefined,
-  ): void {
-    const key = text.trim()
-    if (key === '') return
-    this.historyQuoteBindings.set(key, (quotes ?? []).map((quote) => ({ ...quote })))
-    while (this.historyQuoteBindings.size > MAX_HISTORY_QUOTE_BINDINGS) {
-      const oldest = this.historyQuoteBindings.keys().next().value
-      if (oldest === undefined) break
-      this.historyQuoteBindings.delete(oldest)
-    }
-  }
-
-  private handleHistoryQuoteNavigate(text: string, browsing: boolean, wasBrowsing: boolean): void {
-    if (browsing) {
-      if (!wasBrowsing) {
-        this.historyDraftQuoteSnapshot = {
-          catalog: new Map(this.quoteCatalog),
-          nextQuoteNumber: this.nextQuoteNumber,
-          quoteSnippetIdx: this.quoteSnippetIdx,
-          pendingSnippetQuoteId: this.pendingSnippetQuoteId,
-        }
-      }
-      const refs = this.historyQuoteBindings.get(text.trim()) ?? []
-      this.quoteCatalog.clear()
-      for (const ref of refs) this.quoteCatalog.set(ref.index, { ...ref })
-      this.nextQuoteNumber = 1
-      this.quoteSnippetIdx = -1
-      this.pendingSnippetQuoteId = null
-      this.draftQuoteOriginalsSignature = ''
-      this.refreshDraftQuoteOriginalsView()
-      this.scheduleRender()
-      return
-    }
-    if (wasBrowsing) {
-      const snapshot = this.historyDraftQuoteSnapshot
-      this.historyDraftQuoteSnapshot = null
-      this.quoteCatalog.clear()
-      if (snapshot !== null) {
-        for (const [index, ref] of snapshot.catalog) this.quoteCatalog.set(index, ref)
-        this.nextQuoteNumber = snapshot.nextQuoteNumber
-        this.quoteSnippetIdx = snapshot.quoteSnippetIdx
-        this.pendingSnippetQuoteId = snapshot.pendingSnippetQuoteId
-      } else {
-        this.nextQuoteNumber = 1
-        this.quoteSnippetIdx = -1
-        this.pendingSnippetQuoteId = null
-      }
-      this.draftQuoteOriginalsSignature = ''
-      this.refreshDraftQuoteOriginalsView()
-      this.scheduleRender()
-    }
-  }
-
   openSidebar(): void {
     if (this.disposed || this.aboutActive) return
-    if (this.shellViewer) this.closeShellViewer()
+    this.localShell.closeViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1512,7 +1382,7 @@ export class DshTuiApp {
 
   openAboutScreen(): void {
     if (this.disposed || this.drawerActive || this.aboutActive) return
-    if (this.shellViewer) this.closeShellViewer()
+    this.localShell.closeViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1527,12 +1397,13 @@ export class DshTuiApp {
     const aboutView = new AboutScreenController(this.tui.terminal, {
       version: this.options.version,
       coreVersion: this.initResult.dshVersion,
+      locale: this.locale,
       manageAltScreen: false,
       auth: createAboutAuthAdapter({
         getEngine: () => this.engine,
         initialState: 'probing',
         closeLabel: 'Close',
-        locale: this.options.locale,
+        locale: this.locale,
         onLoginSuccess: () => {
           void this.engine.refreshProviders().catch(() => undefined)
         },
@@ -1570,205 +1441,9 @@ export class DshTuiApp {
     this.tui.resumeFromSubscreen()
   }
 
-  private resetImageCatalog(): void {
-    this.imageCatalog.clear()
-    this.draftImageIndexes.clear()
-    this.nextImageNumber = 1
-    this.imagePathsExpanded = false
-    this.removeDraftQuoteOriginalsView()
-    this.transcript.setImagePathsExpanded(false)
-    this.transcript.setQuotePathsExpanded(false)
-  }
-
-  private registerImageEntries(entries: readonly ImageReference[] | undefined): void {
-    if (entries === undefined) return
-    for (const entry of entries) {
-      if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0) continue
-      if (!this.imageCatalog.has(entry.index)) this.imageCatalog.set(entry.index, entry.path)
-      if (entry.index >= this.nextImageNumber) this.nextImageNumber = entry.index + 1
-    }
-  }
-
-  private resetQuoteDraft(): void {
-    this.quoteCatalog.clear()
-    this.nextQuoteNumber = 1
-    this.quoteSnippetIdx = -1
-    this.pendingSnippetQuoteId = null
-    this.lastQuotedClipboard = null
-    this.historyDraftQuoteSnapshot = null
-    this.removeDraftQuoteOriginalsView()
-    this.clearQuoteHint()
-  }
-
-  private buildQuoteReference(index: number, text: string, source: QuoteSourceKind): QuoteReference {
-    let sourceLine: number | undefined
-    const width = Math.max(1, Math.floor(this.scrollView.getContentWidth(this.tui.terminal.columns)) || 1)
-    const line = this.transcript.findQuoteLine(text, width)
-    if (line >= 0) sourceLine = line + 1
-    return {
-      index,
-      text,
-      source,
-      ...(sourceLine !== undefined ? { sourceLine } : {}),
-    }
-  }
-
-  private allocateQuoteReference(text: string, source: QuoteSourceKind): QuoteReference {
-    const used = new Set(parseInlineQuoteDraft(this.editor.getText()).blocks.map((block) => block.index))
-    let index = Math.max(1, Math.floor(this.nextQuoteNumber))
-    while (used.has(index) || this.activeTurnQuoteIndexes.has(index)) index += 1
-    this.nextQuoteNumber = index + 1
-    const reference = this.buildQuoteReference(index, text, source)
-    this.quoteCatalog.set(index, reference)
-    return reference
-  }
-
-  private removeDraftQuoteOriginalsView(): void {
-    if (this.draftQuoteOriginalsView === null) return
-    this.transcript.removeLogical(this.draftQuoteOriginalsView)
-    this.draftQuoteOriginalsView = null
-    this.draftQuoteOriginalsSignature = ''
-  }
-
-  private refreshDraftQuoteOriginalsView(): void {
-    if (!this.imagePathsExpanded) {
-      this.removeDraftQuoteOriginalsView()
-      return
-    }
-    const indexes = collectInlineQuoteBlockIndexes(this.editor.getText()).filter((index) =>
-      this.quoteCatalog.has(index),
-    )
-    const signature = indexes.join(',')
-    if (signature === this.draftQuoteOriginalsSignature) return
-    this.removeDraftQuoteOriginalsView()
-    this.draftQuoteOriginalsSignature = signature
-    if (indexes.length === 0) return
-    const copy = getQuoteCopy(this.locale)
-    const lines: string[] = [semantic.muted(copy('draftQuotesHeader'))]
-    for (const index of indexes) {
-      const reference = this.quoteCatalog.get(index)
-      if (reference === undefined) continue
-      lines.push(
-        semantic.muted(
-          `${quotePlaceholder(index)} · ${formatQuoteSourceLabel(reference, this.locale)}`,
-        ),
-      )
-      for (const textLine of reference.text.split('\n')) {
-        lines.push(semantic.muted(`  │ ${textLine}`))
-      }
-    }
-    this.draftQuoteOriginalsView = this.transcript.appendStaticLines(lines)
-  }
-
-  private currentModelInputModalities(): ModelInputModality[] | undefined {
-    return this.initResult.providers
-      .find((provider) => provider.id === this.currentStatus.provider)
-      ?.models.find((model) => model.id === this.currentStatus.model)
-      ?.inputModalities
-  }
-
-  private currentModelAcceptsImages(): boolean {
-    const modalities = this.currentModelInputModalities()
-    return modalities === undefined || modalities.includes('image')
-  }
-
-  private blockedImageNotice(): string {
-    return [
-      `当前模型 ${this.currentStatus.provider}/${this.currentStatus.model} 不支持图片输入，已拦截发送并保留草稿。`,
-      '请切换到支持图片的模型；若该服务商实际支持图片，可在 settings.json 中为服务商或模型设置 "multimodal": true（高级用法可用 "defaultInput"/"input" 数组），',
-      '自定义路由可加 --multimodal（高级用法可用 --default-input text,image 或 --input text,image）。',
-    ].join('')
-  }
-
-  private notifyImagesBlocked(hint: string): void {
-    this.transcript.appendNotice(this.blockedImageNotice())
-    this.hintBar.setHint(hint)
-    this.scheduleRender()
-  }
-
-  private imageScanOptions(): { cwd: string; homeDir?: string } {
-    return {
-      cwd: this.currentStatus.cwd,
-      ...(this.options.homeDir !== undefined ? { homeDir: this.options.homeDir } : {}),
-    }
-  }
-
-  private allocateImageReference(imagePath: string): ImageReference {
-    const index = this.nextImageNumber
-    this.nextImageNumber += 1
-    this.imageCatalog.set(index, imagePath)
-    this.draftImageIndexes.add(index)
-    return { index, path: imagePath }
-  }
-
-  private hasDraftImageReference(text: string): boolean {
-    return extractImageReferenceIndexes(text).some((index) => this.draftImageIndexes.has(index))
-  }
-
-  private imagesBlockedForCurrentModel(text: string, hint = '当前模型不支持图片输入 · 已保留草稿'): boolean {
-    if (this.currentModelAcceptsImages()) return false
-    if (!this.hasDraftImageReference(text) && scanImagePathSpans(text, this.imageScanOptions()).length === 0) {
-      return false
-    }
-    this.notifyImagesBlocked(hint)
-    return true
-  }
-
-  private rewriteLiveImagePaths(text: string): ImagePathRewriteResult & { images: ImageReference[] } {
-    if (text.length === 0) return { text, edits: [], images: [] }
-    const spans = scanImagePathSpans(text, this.imageScanOptions())
-    if (spans.length === 0) return { text, edits: [], images: [] }
-    const edits: ImagePathRewriteResult['edits'] = []
-    const images: ImageReference[] = []
-    let out = ''
-    let cursor = 0
-    for (const span of spans) {
-      const image = this.allocateImageReference(span.path)
-      const replacement = imagePlaceholder(image.index)
-      images.push(image)
-      edits.push({ start: span.start, end: span.end, replacement })
-      out += text.slice(cursor, span.start) + replacement
-      cursor = span.end
-    }
-    out += text.slice(cursor)
-    return { text: out, edits, images }
-  }
-
-  private rewriteDraftImagePaths(text: string): { text: string; images: ImageReference[] } {
-    const rewritten = this.rewriteLiveImagePaths(text)
-    return { text: rewritten.text, images: rewritten.images }
-  }
-
   private buildFollowUpItem(text: string, files: string[], newImages: readonly ImageReference[]): FollowUpItem {
-    const entries: ImageMapEntry[] = []
-    const attachedImages: ImageReference[] = []
-    const seen = new Set<number>()
-    for (const index of extractImageReferenceIndexes(text)) {
-      const imagePath = this.imageCatalog.get(index)
-      if (imagePath === undefined || seen.has(index)) continue
-      seen.add(index)
-      const attached = this.draftImageIndexes.delete(index)
-      entries.push({ index, path: imagePath, attached })
-      if (attached) attachedImages.push({ index, path: imagePath })
-    }
-    for (const image of newImages) {
-      if (seen.has(image.index)) continue
-      seen.add(image.index)
-      this.draftImageIndexes.delete(image.index)
-      entries.push({ index: image.index, path: image.path, attached: true })
-      attachedImages.push({ index: image.index, path: image.path })
-    }
-    const quoteEntries: QuoteReference[] = []
-    for (const index of collectInlineQuoteBlockIndexes(text)) {
-      const quote = this.quoteCatalog.get(index)
-      if (quote === undefined) continue
-      quoteEntries.push({
-        index: quote.index,
-        text: quote.text,
-        source: quote.source,
-        ...(quote.sourceLine !== undefined ? { sourceLine: quote.sourceLine } : {}),
-      })
-    }
+    const { entries, attachedImages } = this.imageController.consumeImageEntries(text, newImages)
+    const quoteEntries = this.quoteController.collectQuoteEntries(text)
     return {
       text,
       modelText: appendQuoteMapBlock(appendImageMapBlock(text, entries), quoteEntries),
@@ -1779,44 +1454,10 @@ export class DshTuiApp {
     }
   }
 
-  private toggleImagePaths(): void {
-    const copy = getQuoteCopy(this.locale)
-    const hasImages = this.imageCatalog.size > 0
-    const hasQuotes = this.transcript.hasQuoteBlocks() || this.quoteCatalog.size > 0
-    if (!hasImages && !hasQuotes) {
-      this.hintBar.setHint(copy('noQuotesOrImages'))
-      this.scheduleRender()
-      return
-    }
-    this.imagePathsExpanded = !this.imagePathsExpanded
-    this.transcript.setImagePathsExpanded(this.imagePathsExpanded)
-    this.transcript.setQuotePathsExpanded(this.imagePathsExpanded)
-    if (this.imagePathsExpanded) {
-      const editorDrafts = extractImageReferenceIndexes(this.editor.getText())
-        .filter((index) => this.draftImageIndexes.has(index) && this.imageCatalog.has(index))
-      if (editorDrafts.length > 0) {
-        const draftList = editorDrafts
-          .map((index) => `${imagePlaceholder(index)} ${this.imageCatalog.get(index) ?? ''}`)
-          .join(' · ')
-        this.transcript.appendNotice(`草稿图片原始路径: ${draftList}`)
-      }
-    }
-    this.refreshDraftQuoteOriginalsView()
-    const hint = hasQuotes
-      ? this.imagePathsExpanded
-        ? copy('toggleExpanded')
-        : copy('toggleCollapsed')
-      : this.imagePathsExpanded
-        ? '已展开图片原始路径 · Ctrl+O 收起'
-        : '已收起图片原始路径 · Ctrl+O 展开'
-    this.hintBar.setHint(hint)
-    this.scheduleRender()
-  }
-
   private async enqueueOrDispatchTurn(item: FollowUpItem): Promise<void> {
     if (!item.text) return
-    if (item.images.length > 0 && !this.currentModelAcceptsImages()) {
-      this.notifyImagesBlocked('当前模型不支持图片输入 · 未发送')
+    if (item.images.length > 0 && !this.imageController.currentModelAcceptsImages()) {
+      this.imageController.notifyImagesBlocked('当前模型不支持图片输入 · 未发送')
       return
     }
     if (this.runningState || this.cancellingState) {
@@ -1842,24 +1483,24 @@ export class DshTuiApp {
 
     if (parsed.kind === 'shell') {
       if (source === 'insert') this.editor.setText('')
-      this.handleSubmittedShell(parsed.command)
+      this.localShell.handleSubmittedShell(parsed.command)
       return
     }
 
     if (!parsed.text.trim()) return
 
-    if (this.imagesBlockedForCurrentModel(parsed.text)) {
+    if (this.imageController.imagesBlockedForCurrentModel(parsed.text)) {
       this.editor.setText(raw)
       return
     }
 
-    const rewritten = this.rewriteDraftImagePaths(parsed.text)
+    const rewritten = this.imageController.rewriteDraftImagePaths(parsed.text)
     const item = this.buildFollowUpItem(rewritten.text, parsed.files, rewritten.images)
     const isSteer = source === 'insert' && this.runningState && !this.cancellingState
     if (isSteer) {
       for (const quote of item.quotes ?? []) this.activeTurnQuoteIndexes.add(quote.index)
     }
-    this.resetQuoteDraft()
+    this.quoteController.resetForSession()
     if (source === 'insert') {
       this.editor.setText('')
       if (isSteer) {
@@ -1879,10 +1520,10 @@ export class DshTuiApp {
     this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages, quotes: item.quotes })
     this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
-    this.rememberHistoryQuotes(item.text, item.quotes)
+    this.quoteController.rememberHistoryQuotes(item.text, item.quotes)
     this.editor.disableSubmit = false
     this.scheduleRender()
-    const shellContext = this.takeShellContext()
+    const shellContext = this.localShell.takeShellContext()
     const modelText = shellContext.block
       ? `${shellContext.block}\n\n${item.modelText}`
       : item.modelText
@@ -1895,7 +1536,7 @@ export class DshTuiApp {
         mode: 'followup',
       })
     } catch (err) {
-      this.restoreShellContext(shellContext)
+      this.localShell.restoreShellContext(shellContext)
       this.pendingTurnUserText = null
       this.settleLocalTurn('error')
       this.appendRpcFailure(err)
@@ -1903,73 +1544,10 @@ export class DshTuiApp {
     }
   }
 
-  private createSteerRecord(text: string, messageId: string): SteerRecord {
-    const historyEntry: HistoryMessage = { role: 'user', text }
-    const record: SteerRecord = {
-      state: 'submitting',
-      historyEntry,
-      historyIndex: this.sessionHistory.length,
-      messageId,
-    }
-    this.steerRecords.push(record)
-    this.steerRecordsByMessageId.set(messageId, record)
-    this.sessionHistory.push(historyEntry)
-    return record
-  }
-
-  private updateSteerHint(preferred: SteerMessageStatus): void {
-    const active = this.steerRecords.filter((record) => ACTIVE_STEER_STATES.includes(record.state))
-    if (active.some((record) => record.state === 'submitting' || record.state === 'pending')) {
-      this.hintBar.setHint('已插话 · 当前步骤结束后生效')
-    } else if (active.some((record) => record.state === 'requeued')) {
-      this.hintBar.setHint('插话已退回队列 · 等待下一步')
-    } else if (active.some((record) => record.state === 'received')) {
-      this.hintBar.setHint('插话已接收 · 准备进入下一步')
-    } else if (preferred === 'claimed') {
-      this.hintBar.setHint('插话已读取')
-    } else if (preferred === 'discarded') {
-      this.hintBar.setHint('插话未读取 · 已取消')
-    } else if (preferred === 'failed') {
-      this.hintBar.setHint(null)
-    }
-  }
-
-  private setSteerState(record: SteerRecord, state: SteerMessageStatus): boolean {
-    if (!STEER_TRANSITIONS[record.state].includes(state)) return false
-    record.state = state
-    record.block?.setSteerStatus(state)
-    if (state === 'discarded' || state === 'failed') {
-      const index = this.sessionHistory.indexOf(record.historyEntry)
-      if (index !== -1) this.sessionHistory.splice(index, 1)
-    } else if (!this.sessionHistory.includes(record.historyEntry)) {
-      this.sessionHistory.splice(Math.min(record.historyIndex, this.sessionHistory.length), 0, record.historyEntry)
-    }
-    this.updateSteerHint(state)
-    this.scheduleRender()
-    return true
-  }
-
-  private applySteerLifecycle(messageId: string, state: 'received' | 'requeued' | 'claimed' | 'discarded'): void {
-    const record = this.steerRecordsByMessageId.get(messageId)
-    if (record === undefined) return
-    this.setSteerState(record, state)
-  }
-
-  private discardPendingSteers(): void {
-    for (const record of this.steerRecords) {
-      if (ACTIVE_STEER_STATES.includes(record.state)) this.setSteerState(record, 'discarded')
-    }
-  }
-
-  private resetSteerTracking(): void {
-    this.steerRecords.length = 0
-    this.steerRecordsByMessageId.clear()
-  }
-
   private async dispatchSteer(item: FollowUpItem): Promise<void> {
     const sessionIdAtSend = this.currentSessionId
     const messageId = randomUUID()
-    const record = this.createSteerRecord(item.text, messageId)
+    const record = this.steerTracker.createRecord(item.text, messageId)
     this.dispatchMainOp({
       kind: 'user',
       text: item.text,
@@ -1978,10 +1556,10 @@ export class DshTuiApp {
       steer: record,
     })
     this.editor.addToHistory(item.text)
-    this.rememberHistoryQuotes(item.text, item.quotes)
-    this.updateSteerHint('submitting')
+    this.quoteController.rememberHistoryQuotes(item.text, item.quotes)
+    this.steerTracker.updateHint('submitting')
     this.scheduleRender()
-    const shellContext = this.takeShellContext()
+    const shellContext = this.localShell.takeShellContext()
     const modelText = shellContext.block
       ? `${shellContext.block}\n\n${item.modelText}`
       : item.modelText
@@ -2009,22 +1587,22 @@ export class DshTuiApp {
         record.messageId = result.messageId
         this.steerRecordsByMessageId.set(result.messageId, record)
       }
-      if (record.state === 'submitting') this.setSteerState(record, 'pending')
+      if (record.state === 'submitting') this.steerTracker.setState(record, 'pending')
     } catch (err) {
       if (sessionStale()) return
       if (err instanceof ProtocolError && err.code === 'SESSION_NOT_ACTIVE') {
-        this.setSteerState(record, 'discarded')
+        this.steerTracker.setState(record, 'discarded')
         this.scheduleRender()
         return
       }
-      this.restoreShellContext(shellContext)
+      this.localShell.restoreShellContext(shellContext)
       if (err instanceof ProtocolError && err.code === 'TURN_CANCELLED') {
-        this.setSteerState(record, 'discarded')
+        this.steerTracker.setState(record, 'discarded')
         this.scheduleRender()
         return
       }
       if (record.state === 'submitting' || record.state === 'pending') {
-        this.setSteerState(record, 'failed')
+        this.steerTracker.setState(record, 'failed')
       }
       this.appendRpcFailure(err)
       this.scheduleRender()
@@ -2265,35 +1843,7 @@ export class DshTuiApp {
         this.openAboutScreen()
         return
       case 'shell': {
-        const t = getShellCopy(this.locale)
-        const arg = args.trim().toLowerCase()
-        let record: ShellCommandRecord | undefined
-        if (arg === '' || arg === 'last') {
-          record = this.shellRecords[this.shellRecords.length - 1]
-        } else {
-          const match = /^#?(\d+)$/.exec(arg)
-          if (!match?.[1]) {
-            this.flushPendingAssistantStream()
-            this.transcript.appendNotice(t('viewerUsage'))
-            this.scheduleRender()
-            return
-          }
-          const id = Number.parseInt(match[1], 10)
-          record = this.shellRecords.find((item) => item.id === id)
-          if (!record) {
-            this.flushPendingAssistantStream()
-            this.transcript.appendNotice(t('viewerNotFound', { id }))
-            this.scheduleRender()
-            return
-          }
-        }
-        if (!record) {
-          this.flushPendingAssistantStream()
-          this.transcript.appendNotice(t('viewerEmpty'))
-          this.scheduleRender()
-          return
-        }
-        this.openShellViewer(record)
+        this.localShell.runViewerCommand(args)
         return
       }
 
@@ -2488,31 +2038,10 @@ export class DshTuiApp {
         initialPermission: this.currentStatus.permission,
       })
       this.currentSessionId = res.sessionId
-      this.lastFinishedTurnId = null
-      this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
-      this.toolBox.clear()
-      this.followUpQueue.length = 0
-      this.sessionHistory.length = 0
-      this.resetSteerTracking()
-      this.resetImageCatalog()
-      this.activeAssistantMd = null
-      this.activeAssistantSegmentText = ''
-      this.uncommittedAssistantBlocks.length = 0
-      this.assistantSegmentBaseText = ''
-      this.assistantTurnText = ''
-      this.activeHistoryAssistant = null
-      this.processStore.clear()
-      this.resetTurnProcessViews()
-      this.activeTurnQuoteIndexes.clear()
-      this.resetQuoteDraft()
-      this.clearShellSessionState()
-      this.editor.setText('')
-      this.hintBar.setHint(null)
-      this.statusBar.setStatus(this.currentStatus)
-      this.tui.setFocus(this.editor)
+      this.resetSessionRuntimeState()
       this.flushPendingAssistantStream()
       this.transcript.appendDivider(`切换模式: ${match.name} (${match.id}) · 已创建新会话 ${res.sessionId}`)
       this.applyBudget()
@@ -2577,34 +2106,13 @@ export class DshTuiApp {
         initialPermission: this.currentStatus.permission,
       })
       this.currentSessionId = res.sessionId
-      this.lastFinishedTurnId = null
-      this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
-      this.toolBox.clear()
-      this.followUpQueue.length = 0
-      this.sessionHistory.length = 0
-      this.resetSteerTracking()
-      this.resetImageCatalog()
-      this.activeAssistantMd = null
-      this.activeAssistantSegmentText = ''
-      this.uncommittedAssistantBlocks.length = 0
-      this.assistantSegmentBaseText = ''
-      this.assistantTurnText = ''
-      this.activeHistoryAssistant = null
-      this.processStore.clear()
-      this.resetTurnProcessViews()
-      this.activeTurnQuoteIndexes.clear()
-      this.resetQuoteDraft()
-      this.clearShellSessionState()
-      this.editor.setText('')
-      this.hintBar.setHint(null)
-      this.statusBar.setStatus(this.currentStatus)
-      this.tui.setFocus(this.editor)
+      this.resetSessionRuntimeState()
+      this.flushPendingAssistantStream()
 
       if (clearScreen) {
-        this.flushPendingAssistantStream()
         const freshBanner = new BannerHeader({
           version: this.options.version,
           status: this.currentStatus,
@@ -2616,7 +2124,6 @@ export class DshTuiApp {
         this.scrollView.scrollToEnd()
         this.tui.resetTextSelection()
       } else {
-        this.flushPendingAssistantStream()
         this.transcript.appendDivider(`新会话 ${res.sessionId}`)
       }
       this.applyBudget()
@@ -2652,26 +2159,10 @@ export class DshTuiApp {
         },
       )
       this.currentSessionId = res.sessionId
-      this.lastFinishedTurnId = null
-      this.pendingPlanTarget = null
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
-      this.sessionHistory.length = 0
-      this.resetSteerTracking()
-      this.activeAssistantMd = null
-      this.activeAssistantSegmentText = ''
-      this.uncommittedAssistantBlocks.length = 0
-      this.assistantSegmentBaseText = ''
-      this.assistantTurnText = ''
-      this.activeHistoryAssistant = null
-      this.activeTurnQuoteIndexes.clear()
-      this.resetQuoteDraft()
-      this.clearShellSessionState()
-      this.resetTurnProcessViews()
-      this.editor.setText('')
-      this.hintBar.setHint(null)
-      this.statusBar.setStatus(this.currentStatus)
+      this.resetSessionRuntimeState()
       this.flushPendingAssistantStream()
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)
@@ -2726,11 +2217,11 @@ export class DshTuiApp {
         ...(quotes.length > 0 ? { quotes } : {}),
       }
     })
-    this.resetImageCatalog()
-    this.registerImageEntries(history.images)
-    for (const turn of normalizedTurns) this.registerImageEntries(turn.images)
+    this.imageController.resetForSession()
+    this.quoteController.resetForSession()
+    this.imageController.registerEntries(history.images)
+    for (const turn of normalizedTurns) this.imageController.registerEntries(turn.images)
     this.activeTurnQuoteIndexes.clear()
-    this.resetQuoteDraft()
     this.processStore.importResumeHistory(normalizedTurns)
     const turns = this.processStore.turns
     for (let index = 0; index < turns.length; index += 1) {
@@ -2746,7 +2237,7 @@ export class DshTuiApp {
       if (userText) this.sessionHistory.push({ role: 'user', text: userText })
       for (const notice of turn.notices ?? []) this.transcript.appendNotice(notice)
       if (turn.steps.some((step) => step.kind !== 'assistant')) {
-        this.transcript.appendProcessRow(createTurnSummaryView(turn))
+        this.transcript.appendProcessRow(createTurnSummaryView(turn, this.locale))
       }
       for (const step of turn.steps) {
         if (step.kind !== 'assistant' || step.text === '') continue
@@ -2760,221 +2251,6 @@ export class DshTuiApp {
     if (this.cardSlot.activeCard) return this.cardSlot.activeCard
     if (this.drawerActive) return this.drawer.panel
     return this.editor
-  }
-
-  private handleSubmittedShell(rawCommand: string): void {
-    const t = getShellCopy(this.locale)
-    const command = rawCommand.trim()
-    if (!command) {
-      this.hintBar.setHint(t('usageHint'))
-      this.scheduleRender()
-      return
-    }
-    if (this.hasActiveCard()) {
-      this.dispatchMainOp({ kind: 'notice', text: t('cardBlockedHint') })
-      this.scheduleRender()
-      return
-    }
-    if (this.sessionSwitching) {
-      this.dispatchMainOp({ kind: 'notice', text: t('sessionSwitchingHint') })
-      this.scheduleRender()
-      return
-    }
-    this.editor.addToHistory(`! ${command}`)
-    if (this.activeShell) {
-      this.shellQueue.push(command)
-      this.hintBar.setHint(t('queuedHint', { count: this.shellQueue.length }))
-      this.scheduleRender()
-      return
-    }
-    this.startShellCommand(command)
-  }
-
-  private startShellCommand(command: string): void {
-    if (this.sessionSwitching) return
-    const t = getShellCopy(this.locale)
-    const cwd = this.currentStatus.cwd || process.cwd()
-    const timeoutMs = resolveLocalShellTimeoutMs(this.shellEnv, this.options.shellTimeoutMs)
-    const record: ShellCommandRecord = {
-      id: this.nextShellId,
-      command,
-      cwd,
-      startedAt: Date.now(),
-      timeoutMs,
-      output: '',
-      outputTruncated: false,
-      revision: 0,
-      status: 'running',
-      exitCode: null,
-      signal: null,
-      durationMs: 0,
-      timedOut: false,
-      cancelled: false,
-    }
-    this.nextShellId += 1
-    this.shellRecords.push(record)
-    if (this.shellRecords.length > MAX_SHELL_RECORDS) {
-      this.shellRecords.splice(0, this.shellRecords.length - MAX_SHELL_RECORDS)
-    }
-    const view = new ShellCommandBlock(record, this.locale)
-    this.dispatchMainOp({ kind: 'view', view })
-    const handle = runLocalShellCommand({
-      command,
-      cwd,
-      env: this.shellEnv,
-      timeoutMs,
-      ...(this.options.shell !== undefined ? { shell: this.options.shell } : {}),
-      onOutput: (snapshot) => {
-        if (this.disposed) return
-        record.output = snapshot.output
-        record.outputTruncated = snapshot.outputTruncated
-        record.revision += 1
-        this.scheduleRender()
-      },
-    })
-    this.activeShell = { record, handle }
-    this.hintBar.setHint(t('runningHint'))
-    this.scheduleRender()
-    void handle.promise.then((result) => {
-      record.output = result.output
-      record.outputTruncated = result.outputTruncated
-      record.exitCode = result.exitCode
-      record.signal = result.signal
-      record.durationMs = result.durationMs
-      record.timedOut = result.timedOut
-      record.cancelled = result.cancelled
-      if (result.spawnError !== undefined) record.spawnError = result.spawnError
-      const status: ShellCommandStatus = result.cancelled
-        ? 'cancelled'
-        : result.timedOut
-          ? 'timed-out'
-          : result.spawnError !== undefined
-            ? 'spawn-failed'
-            : result.exitCode === 0
-              ? 'success'
-              : 'failed'
-      record.status = status
-      record.revision += 1
-      if (this.activeShell?.handle === handle) this.activeShell = null
-      if (this.disposed) return
-      if (status !== 'cancelled' && !this.disconnecting) {
-        this.pushPendingShellContext(record)
-      }
-      if (this.shellQueue.length > 0) {
-        const next = this.shellQueue.shift()
-        if (next !== undefined) {
-          this.startShellCommand(next)
-          if (this.shellQueue.length > 0) {
-            this.hintBar.setHint(t('queuedHint', { count: this.shellQueue.length }))
-          }
-        }
-      } else if (status !== 'cancelled') {
-        this.hintBar.setHint(null)
-      }
-      this.scheduleRender()
-    })
-  }
-
-  private cancelActiveShellCommand(): boolean {
-    const active = this.activeShell
-    if (!active) return false
-    if (!active.handle.cancel()) {
-      // The shell leader already exited and the process group is still in its
-      // bounded cleanup window. Consume the key instead of leaking it to the
-      // model turn or exit chord, drop queued shell commands, and explain why.
-      this.shellQueue.length = 0
-      this.hintBar.setHint(getShellCopy(this.locale)('cleaningUpHint'))
-      this.scheduleRender()
-      return true
-    }
-    this.shellQueue.length = 0
-    this.hintBar.setHint(getShellCopy(this.locale)('interruptedHint'))
-    this.scheduleRender()
-    return true
-  }
-
-  private clearShellSessionState(): void {
-    this.pendingShellContext.length = 0
-    this.droppedShellContextCount = 0
-    this.shellQueue.length = 0
-    if (this.activeShell) {
-      const active = this.activeShell
-      this.activeShell = null
-      active.handle.kill()
-    }
-  }
-
-  private pushPendingShellContext(record: ShellCommandRecord): void {
-    this.pendingShellContext.push(record)
-    while (this.pendingShellContext.length > MAX_PENDING_SHELL_CONTEXT) {
-      this.pendingShellContext.shift()
-      this.droppedShellContextCount += 1
-    }
-  }
-
-  private takeShellContext(): {
-    block: string
-    records: ShellCommandRecord[]
-    dropped: number
-  } {
-    if (this.pendingShellContext.length === 0 && this.droppedShellContextCount === 0) {
-      return { block: '', records: [], dropped: 0 }
-    }
-    const records = this.pendingShellContext.splice(0)
-    const dropped = this.droppedShellContextCount
-    this.droppedShellContextCount = 0
-    return { block: formatShellContextBlock(records, dropped), records, dropped }
-  }
-
-  private restoreShellContext(context: {
-    records: ShellCommandRecord[]
-    dropped: number
-  }): void {
-    if (context.records.length === 0 && context.dropped === 0) return
-    this.pendingShellContext.unshift(...context.records)
-    this.droppedShellContextCount += context.dropped
-    while (this.pendingShellContext.length > MAX_PENDING_SHELL_CONTEXT) {
-      this.pendingShellContext.shift()
-      this.droppedShellContextCount += 1
-    }
-  }
-
-  private openShellViewer(record: ShellCommandRecord): void {
-    if (this.disposed || this.aboutActive) return
-    if (this.shellViewer) this.closeShellViewer()
-    if (this.activeOverlay) {
-      const overlay = this.activeOverlay
-      this.activeOverlay = null
-      overlay.close()
-    }
-    if (this.drawerActive) this.drawer.close()
-    this.flushPendingAssistantStream()
-    this.editor.closeAutocomplete()
-    const viewer = new ShellOutputViewer(record, {
-      locale: this.locale,
-      getRows: () => this.tui.terminal.rows,
-      onClose: () => this.closeShellViewer(),
-      requestRender: () => {
-        if (!this.disposed) this.tui.requestRender()
-      },
-    })
-    const handle = this.tui.showOverlay(viewer, {
-      anchor: 'top-left',
-      width: '100%',
-      margin: 0,
-    })
-    handle.focus()
-    this.shellViewer = { viewer, handle }
-    this.scheduleRender()
-  }
-
-  private closeShellViewer(): void {
-    const viewer = this.shellViewer
-    if (!viewer) return
-    this.shellViewer = null
-    viewer.handle.hide()
-    this.tui.setFocus(this.focusRestoreTarget())
-    this.scheduleRender()
   }
 
   private closeCardAndRestoreFocus(): void {
@@ -3177,10 +2453,8 @@ export class DshTuiApp {
         this.transcript.appendView(op.view)
         break
       case 'card': {
-        if (this.shellViewer) {
-          const viewer = this.shellViewer
-          this.shellViewer = null
-          viewer.handle.hide()
+        if (this.localShell.hasViewer) {
+          this.localShell.closeViewer()
         }
         this.editor.disableSubmit = true
         this.hintBar.setHint(op.hint)
