@@ -128,7 +128,9 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
   for (const key of [TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW]) {
     assert.deepEqual(byId(missingShared.rows, key), { model: 'primary' })
   }
-  assert.ok(missingShared.warnings.some((w) => w.includes('typo-model') && w.includes('已回退为主模型 (primary)')))
+  assert.ok(
+    missingShared.warnings.some((w) => w.includes('typo-model') && w.includes('fell back to the primary model (primary)')),
+  )
 
   const noPrimary = resolveFinalAuxiliaryRows({
     settings: { title: 'shared-m' },
@@ -137,7 +139,9 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     catalogProviders: CATALOG,
   })
   assert.deepEqual(byId(noPrimary.rows, TITLE), { model: 'primary' })
-  assert.ok(noPrimary.warnings.some((w) => w.includes('shared-m') && w.includes('已回退为主模型 (primary)')))
+  assert.ok(
+    noPrimary.warnings.some((w) => w.includes('shared-m') && w.includes('fell back to the primary model (primary)')),
+  )
 
   const taskMissNotInheritShared = resolveFinalAuxiliaryRows({
     settings: { model: 'main-p/shared-m', title: 'p2/missing' },
@@ -184,7 +188,9 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
   assert.deepEqual(byId(orphanAux.rows, TITLE), { model: 'primary' })
   assert.deepEqual(byId(orphanAux.rows, AUTO_REVIEW), { model: 'primary' })
   assert.equal(byId(orphanAux.rows, SHARED), undefined)
-  assert.ok(orphanAux.warnings.some((w) => w.includes('共享辅助模型未指定可用模型') && w.includes('(primary)')))
+  assert.ok(
+    orphanAux.warnings.some((w) => w.includes('shared auxiliary model') && w.includes('(primary)')),
+  )
 
   const primaryShared = resolveFinalAuxiliaryRows({
     settings: { model: 'primary' },
@@ -249,7 +255,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
   assert.deepEqual(byId(effort.rows, TIMELINE), { model: { provider: 'main-p', model: 'effortless' } })
   assert.deepEqual(byId(effort.rows, TRANSLATION), { model: 'primary' })
   assert.deepEqual(byId(effort.rows, AUTO_REVIEW), { model: { provider: 'p2', model: 'm2' } })
-  assert.ok(effort.warnings.some((w) => w.includes('reasoningEffort') && w.includes('已忽略')))
+  assert.ok(effort.warnings.some((w) => w.includes('reasoningEffort') && w.includes('was ignored')))
 
   const explicitPrimaryShared = resolveFinalAuxiliaryRows({
     settings: { model: 'primary', title: 'primary' },

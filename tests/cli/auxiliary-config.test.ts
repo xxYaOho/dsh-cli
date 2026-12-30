@@ -3,6 +3,7 @@ import test from 'node:test'
 import {
   AUXILIARY_ENV_KEYS,
   parseAuxiliaryTarget,
+  resolveFinalAuxiliaryRows,
   resolveAuxiliaryValues,
   type AuxiliaryTaskKey,
 } from '../../dist/cli/auxiliary-config.js'
@@ -277,4 +278,81 @@ test('resolveAuxiliaryValues returns reasoningEffort only when non-blank string'
     resolveAuxiliaryValues({ settings: { reasoningEffort: 123 as unknown as string } }).reasoningEffort,
     undefined,
   )
+})
+
+const CJK_RE = /[\u3000-\u303F\u3400-\u9FFF\uFF00-\uFFEF]/
+
+test('parseAuxiliaryTarget emits bilingual errors with explicit locale and no CJK for en', () => {
+  const cases: Array<[unknown, 'shared' | 'task']> = [
+    ['', 'shared'],
+    ['   ', 'task'],
+    ['auxiliary', 'shared'],
+    ['auto', 'task'],
+    ['provider/', 'task'],
+    ['//model', 'task'],
+    [' / ', 'shared'],
+    [{ provider: 'p' }, 'task'],
+    [{ provider: 'p', model: '' }, 'shared'],
+    [42, 'task'],
+  ]
+  for (const [raw, scope] of cases) {
+    const en = parseAuxiliaryTarget(raw, scope, 'en')
+    const zh = parseAuxiliaryTarget(raw, scope, 'zh')
+    assert.ok('error' in en && 'error' in zh, `expected localized errors for ${JSON.stringify(raw)}`)
+    assert.equal(CJK_RE.test(en.error), false, `en error contains CJK: ${en.error}`)
+    assert.ok(/[\u3400-\u9FFF]/.test(zh.error), `zh error should contain CJK: ${zh.error}`)
+    assert.notEqual(en.error, zh.error)
+  }
+})
+
+test('resolveAuxiliaryValues and resolveFinalAuxiliaryRows localize warnings and keep fallbacks', () => {
+  const env = {
+    DSH_CLI_AUXILIARY_MODEL: '/',
+    DSH_CLI_AUXILIARY_TITLE_MODEL: 'auto',
+    DSH_CLI_AUXILIARY_TIMELINE_MODEL: '//bad',
+  }
+  const en = resolveAuxiliaryValues({ env, locale: 'en' })
+  const zh = resolveAuxiliaryValues({ env, locale: 'zh' })
+  assert.deepEqual(en.shared.value, { kind: 'primary' })
+  assert.deepEqual(zh.shared.value, { kind: 'primary' })
+  assert.ok(en.shared.warnings.length >= 1)
+  assert.ok(en.tasks.title.warnings.length >= 1)
+  assert.ok(en.tasks.timeline.warnings.length >= 1)
+  const enWarnings = [
+    ...en.shared.warnings,
+    ...en.tasks.title.warnings,
+    ...en.tasks.timeline.warnings,
+  ]
+  const zhWarnings = [
+    ...zh.shared.warnings,
+    ...zh.tasks.title.warnings,
+    ...zh.tasks.timeline.warnings,
+  ]
+  for (const warning of enWarnings) {
+    assert.equal(CJK_RE.test(warning), false, `en warning contains CJK: ${warning}`)
+  }
+  for (const warning of zhWarnings) {
+    assert.ok(/[\u3400-\u9FFF]/.test(warning), `zh warning should contain CJK: ${warning}`)
+  }
+
+  const catalog = [
+    { id: 'main-p', models: [{ id: 'm1', reasoning: { efforts: [{ id: 'low' }] } }] },
+  ]
+  const baseInput = {
+    settings: { model: 'missing-m', reasoningEffort: 'high', title: 'main-p/m1' },
+    initialRows: [],
+    userPatchRowIds: new Set<string>(),
+    catalogProviders: catalog,
+    primaryProvider: 'main-p',
+  }
+  const finalEn = resolveFinalAuxiliaryRows({ ...baseInput, locale: 'en' })
+  const finalZh = resolveFinalAuxiliaryRows({ ...baseInput, locale: 'zh' })
+  assert.ok(finalEn.warnings.some((w) => w.includes('missing-m')))
+  assert.ok(finalEn.warnings.some((w) => w.includes('reasoningEffort')))
+  for (const warning of finalEn.warnings) {
+    assert.equal(CJK_RE.test(warning), false, `final en warning contains CJK: ${warning}`)
+  }
+  for (const warning of finalZh.warnings) {
+    assert.ok(/[\u3400-\u9FFF]/.test(warning), `final zh warning should contain CJK: ${warning}`)
+  }
 })

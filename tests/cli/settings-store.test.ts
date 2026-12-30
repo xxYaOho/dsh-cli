@@ -6,8 +6,11 @@ import test from 'node:test'
 import {
   SettingsStoreError,
   loadUserSettings,
+  patchUserAuxiliary,
+  patchUserDefaults,
   removeUserProvider,
   resetUserDefaultKey,
+  resetUserAuxiliaryModel,
   saveUserDefaults,
   saveUserLanguage,
   saveUserSettings,
@@ -179,5 +182,115 @@ test('loadUserSettings distinguishes filesystem read errors from invalid JSON', 
       () => loadUserSettings(dir),
       (err: unknown) => err instanceof SettingsStoreError && err.code === 'CONFIG_READ_ERROR',
     )
+  })
+})
+
+test('loadUserSettings strictly rejects malformed auxiliary fields on disk', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ version: 1, auxiliary: { model: 42 } }),
+      { mode: 0o600 },
+    )
+    assert.throws(
+      () => loadUserSettings(dir),
+      (err: unknown) =>
+        err instanceof SettingsStoreError &&
+        err.code === 'INVALID_CONFIG' &&
+        err.filePath === settingsPath &&
+        /auxiliary\.model/.test(err.message),
+    )
+  })
+})
+
+test('patchUserDefaults, patchUserAuxiliary and resetUserAuxiliaryModel write atomically without dropping fields', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    const base = {
+      version: 1,
+      language: 'auto',
+      futureTopLevel: { keep: true },
+      defaults: { provider: 'gw', model: 'm1', futureDefault: 'keep-me' },
+      providers: { gw: { baseURL: 'https://gw.example.com/v1', models: ['m1'] } },
+      auxiliary: {
+        model: 'shared-model',
+        title: { provider: 'p', model: 't' },
+        unknownAux: { nested: 1 },
+      },
+    }
+    fs.writeFileSync(settingsPath, JSON.stringify(base), { mode: 0o600 })
+
+    const afterDefaults = patchUserDefaults(dir, { model: 'm2', permission: 'auto' })
+    assert.deepEqual(afterDefaults.defaults, {
+      provider: 'gw',
+      model: 'm2',
+      futureDefault: 'keep-me',
+      permission: 'auto',
+    })
+    const diskAfterDefaults = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(diskAfterDefaults.defaults, afterDefaults.defaults)
+    assert.deepEqual(diskAfterDefaults.futureTopLevel, { keep: true })
+    assert.deepEqual(diskAfterDefaults.providers, base.providers)
+    assert.deepEqual(diskAfterDefaults.auxiliary, base.auxiliary)
+    assert.equal(diskAfterDefaults.language, 'auto')
+
+    const afterReset = resetUserAuxiliaryModel(dir)
+    assert.deepEqual(afterReset.auxiliary, {
+      title: { provider: 'p', model: 't' },
+      unknownAux: { nested: 1 },
+    })
+    const diskAfterReset = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(diskAfterReset.auxiliary, afterReset.auxiliary)
+    assert.deepEqual(diskAfterReset.futureTopLevel, { keep: true })
+    assert.deepEqual(diskAfterReset.providers, base.providers)
+
+    const afterAux = patchUserAuxiliary(dir, {
+      model: '  new-shared  ',
+      reasoningEffort: ' high ',
+      timeline: { provider: ' p ', model: ' tm ' },
+    })
+    assert.deepEqual(afterAux.auxiliary, {
+      model: 'new-shared',
+      reasoningEffort: 'high',
+      timeline: { provider: 'p', model: 'tm' },
+      title: { provider: 'p', model: 't' },
+      unknownAux: { nested: 1 },
+    })
+    const diskAfterAux = JSON.parse(fs.readFileSync(settingsPath, 'utf8'))
+    assert.deepEqual(diskAfterAux.auxiliary, afterAux.auxiliary)
+    assert.deepEqual(diskAfterAux.defaults, afterDefaults.defaults)
+    assert.deepEqual(diskAfterAux.futureTopLevel, { keep: true })
+
+    const beforeInvalid = fs.readFileSync(settingsPath, 'utf8')
+    assert.throws(
+      () => patchUserAuxiliary(dir, { model: 'auxiliary' }),
+      (err: unknown) => err instanceof SettingsStoreError && err.code === 'INVALID_CONFIG',
+    )
+    assert.equal(fs.readFileSync(settingsPath, 'utf8'), beforeInvalid)
+  })
+
+  withTempDir((dir) => {
+    saveUserSettings(dir, { version: 1, auxiliary: { model: 'only-shared' } })
+    const afterReset = resetUserAuxiliaryModel(dir)
+    assert.equal(afterReset.auxiliary, undefined)
+    const onDisk = JSON.parse(fs.readFileSync(path.join(dir, 'settings.json'), 'utf8')) as Record<string, unknown>
+    assert.equal('auxiliary' in onDisk, false)
+  })
+})
+
+test('saveUserSettings cleans up its temp file when the atomic rename fails', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    fs.mkdirSync(settingsPath)
+    const originalNow = Date.now
+    Date.now = () => 1_700_000_000_000
+    try {
+      assert.throws(() => saveUserSettings(dir, { version: 1, defaults: { model: 'm1' } }))
+    } finally {
+      Date.now = originalNow
+    }
+    assert.deepEqual(fs.readdirSync(dir), ['settings.json'])
+    assert.equal(fs.statSync(settingsPath).isDirectory(), true)
   })
 })

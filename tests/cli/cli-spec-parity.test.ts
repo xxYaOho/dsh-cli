@@ -736,6 +736,7 @@ test('parity: shared yaml-utils scalar helpers keep comment and quote semantics'
 })
 
 test('parity: locale en product copy contains no CJK characters', async () => {
+  const aux = await import('../../dist/cli/auxiliary-config.js')
   withTempDir((tmp) => {
     const version = readCliVersion()
     const outputs: Array<[string, string]> = [
@@ -770,5 +771,39 @@ test('parity: locale en product copy contains no CJK characters', async () => {
       formatLanguageStatusText(resolveCliLanguage({ env: { LANG: 'zh_CN.UTF-8' }, configDir, dshHome })),
     ])
     for (const [label, text] of outputs) assertNoCjk(label, text)
+
+    // Auxiliary model diagnostics under explicit locale: 'en' stay CJK-free.
+    for (const raw of ['', 'auxiliary', 'auto', 'provider/', '//model', { provider: 'p' }]) {
+      const shared = aux.parseAuxiliaryTarget(raw, 'shared', 'en')
+      const task = aux.parseAuxiliaryTarget(raw, 'task', 'en')
+      if ('error' in shared) assertNoCjk('aux shared error', shared.error)
+      if ('error' in task) assertNoCjk('aux task error', task.error)
+    }
+    const resolved = aux.resolveAuxiliaryValues({
+      env: {
+        DSH_CLI_AUXILIARY_MODEL: '/',
+        DSH_CLI_AUXILIARY_TITLE_MODEL: 'auto',
+        DSH_CLI_AUXILIARY_TIMELINE_MODEL: '//bad',
+      },
+      locale: 'en',
+    })
+    for (const warning of [
+      ...resolved.shared.warnings,
+      ...resolved.tasks.title.warnings,
+      ...resolved.tasks.timeline.warnings,
+    ]) {
+      assertNoCjk('aux env warning', warning)
+    }
+    const resolvedFinal = aux.resolveFinalAuxiliaryRows({
+      settings: { model: 'missing-m', reasoningEffort: 'high', title: 'main-p/m1' },
+      initialRows: [],
+      userPatchRowIds: new Set(),
+      catalogProviders: [
+        { id: 'main-p', models: [{ id: 'm1', reasoning: { efforts: [{ id: 'low' }] } }] },
+      ],
+      primaryProvider: 'main-p',
+      locale: 'en',
+    })
+    for (const warning of resolvedFinal.warnings) assertNoCjk('aux final warning', warning)
   })
 })
