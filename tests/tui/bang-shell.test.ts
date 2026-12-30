@@ -274,7 +274,7 @@ test('bang shell: runs during a streaming turn, does not disturb queueing, and i
   }
 })
 
-test('bang shell: Ctrl+Enter on a ! command while running runs locally instead of steering', async () => {
+test('bang shell: Ctrl+Enter and Ctrl+S on a ! command while running run locally instead of steering', async () => {
   let releaseFirst!: () => void
   const gate = new Promise<void>((resolve) => {
     releaseFirst = resolve
@@ -293,6 +293,13 @@ test('bang shell: Ctrl+Enter on a ! command while running runs locally instead o
     h.mt.emitInput('\x1b[13;5u')
     await waitForTranscript(h.app, 'via-insert')
     await waitForTranscript(h.app, 'exit 0')
+    assert.equal(h.engine.sentTurns.length, 1)
+    assert.equal(h.app.isRunning, true)
+    assert.equal(h.app.editor.getText(), '')
+
+    h.app.editor.setText('! echo via-ctrl-s')
+    h.mt.emitInput('\x1b[115;5u')
+    await waitForTranscript(h.app, 'via-ctrl-s')
     assert.equal(h.engine.sentTurns.length, 1)
     assert.equal(h.app.isRunning, true)
     assert.equal(h.app.editor.getText(), '')

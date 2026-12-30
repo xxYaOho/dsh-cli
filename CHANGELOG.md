@@ -4,7 +4,7 @@
 
 ## [Unreleased]
 
-- 暂无未发布变更。
+- 新增 Ctrl+S 运行中插话，与 Ctrl+Enter 和 Ctrl+X Ctrl+S 并存。
 
 ## v0.1.8 (2026-12-30)
 
