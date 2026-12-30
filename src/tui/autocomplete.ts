@@ -18,6 +18,7 @@ import {
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { ImagePathRewriteResult } from './image-input.js'
 import { BUILTINS, getBuiltinDescriptions, isShellCommandDraft } from './input-parser.js'
+import { padVisibleRight } from './layout-utils.js'
 import { quotePreviewLine } from './quote-copy.js'
 import { quoteHeaderIndex } from './quote-draft.js'
 import {
@@ -378,13 +379,6 @@ function mapCursorOffsetThroughImageEdits(
   return mapped
 }
 
-function padVisibleRight(str: string, width: number): string {
-  if (width <= 0) return ''
-  const clipped = visibleWidth(str) > width ? truncateToWidth(str, width, '') : str
-  const pad = Math.max(0, width - visibleWidth(clipped))
-  return clipped + ' '.repeat(pad)
-}
-
 export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
@@ -392,7 +386,6 @@ export class DshEditor extends Editor {
   private shellFrameAppearance: AppAppearance
   private readonly rewriteImagePaths?: (text: string) => ImagePathRewriteResult
   private readonly getQuoteText?: (index: number) => string | undefined
-  private readonly locale: UiLocale
   onBeforeRender?: () => void
   /** Notified after up/down history navigation with the resulting text and browsing state. */
   onHistoryNavigate?: (text: string, browsing: boolean, wasBrowsing: boolean) => void
@@ -402,7 +395,6 @@ export class DshEditor extends Editor {
     this.rewriteImagePaths = options?.rewriteImagePaths
     this.getQuoteText = options?.getQuoteText
     this.shellFrameAppearance = options?.appearance ?? 'dark'
-    this.locale = options?.locale ?? detectTerminalLocale()
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
     this.maxTotalRows = 13
@@ -629,14 +621,6 @@ export class DshEditor extends Editor {
     if (limits.maxTotalRows !== undefined) {
       this.maxTotalRows = Math.max(0, Math.floor(limits.maxTotalRows))
     }
-  }
-
-  setMaxEditorRows(rows: number): void {
-    this.setRenderLimits({ maxEditorRows: rows })
-  }
-
-  setMaxAutocompleteRows(rows: number): void {
-    this.setRenderLimits({ maxAutocompleteRows: rows })
   }
 
   getRenderLimits(): DshEditorRenderLimits {

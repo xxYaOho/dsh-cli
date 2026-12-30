@@ -16,7 +16,9 @@ import {
   type Component,
   type Focusable,
 } from '@earendil-works/pi-tui'
+import { createCopyTranslator, type CopyTranslator } from '../cli/i18n.js'
 import type { UiLocale } from '../protocol/locale.js'
+import { padFullLine } from './layout-utils.js'
 import { paint, semantic } from './theme.js'
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 120_000
@@ -93,17 +95,8 @@ const COPY = {
 
 export type ShellCopyKey = keyof typeof COPY.en
 
-function interpolate(template: string, params?: Record<string, string | number>): string {
-  if (!params) return template
-  return template.replace(/\{([A-Za-z0-9_]+)\}/g, (match, key: string) => {
-    const value = params[key]
-    return value === undefined ? match : String(value)
-  })
-}
-
-export function getShellCopy(locale: UiLocale = 'en'): (key: ShellCopyKey, params?: Record<string, string | number>) => string {
-  const table = locale === 'zh' ? COPY.zh : COPY.en
-  return (key, params) => interpolate(table[key] ?? COPY.en[key] ?? key, params)
+export function getShellCopy(locale: UiLocale = 'en'): CopyTranslator<ShellCopyKey> {
+  return createCopyTranslator<ShellCopyKey>(COPY, locale)
 }
 
 export type ShellCommandStatus =
@@ -801,12 +794,6 @@ export function formatShellContextBlock(
   const omitted = Math.max(0, omittedBefore) + (records.length - selected.length)
   if (omitted > 0) blocks.unshift(`[${omitted} earlier local shell outputs omitted]`)
   return blocks.join('\n\n')
-}
-
-function padFullLine(line: string, width: number): string {
-  const clipped = truncateToWidth(line, width, '')
-  const gap = Math.max(0, width - visibleWidth(clipped))
-  return gap > 0 ? clipped + ' '.repeat(gap) : clipped
 }
 
 export interface ShellOutputViewerOptions {

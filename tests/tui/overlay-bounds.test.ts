@@ -55,6 +55,7 @@ test('QuestionCard custom input caps at 500 code points with visible notice and 
       onSubmit: (a) => answers.push(a),
       onCancel: () => {},
     },
+    { locale: 'zh' },
   )
   qCard.setMaxRows(8)
   qCard.handleInput(`${'x'.repeat(499)}🚀🚀`)
@@ -79,6 +80,7 @@ test('QuestionCard custom input caps at 500 code points with visible notice and 
       },
       onCancel: () => {},
     },
+    { locale: 'zh' },
   )
   normalCard.setMaxRows(8)
   normalCard.handleInput('正常回答')
