@@ -103,6 +103,8 @@ test('parseCliArgs parses dsc update flags, help text, and rejects unknown optio
   assert.match(formatHelpText('en'), /dsc update \[options\]/)
   assert.match(formatUpdateHelpText('zh'), /--upgrade-dsh/)
   assert.match(formatUpdateHelpText('en'), /--upgrade-dsh/)
+  assert.match(formatUpdateHelpText('zh'), /--proxy <url>\s+更新下载使用的代理地址/)
+  assert.match(formatUpdateHelpText('en'), /--proxy <url>\s+Proxy URL for update downloads/)
 
   assert.throws(
     () => parseCliArgs(['update', '--bogus']),
@@ -366,6 +368,9 @@ printf '%s\\n' "$*" >> "${npmLog}"
 exit 0
 `,
   )
+  // Keep the npm fallback branch deterministic even when the active Node
+  // installation ships a pnpm shim next to the node binary.
+  writeExecutable(path.join(mockBinDir, 'pnpm'), '#!/usr/bin/env bash\nexit 1\n')
 
   // Fixed timestamp so backup directory naming is deterministic in tests
   writeExecutable(
@@ -681,6 +686,7 @@ test('install.sh env overrides take precedence over package.json dshCompat durin
     path.join(mockBinDir, 'npm'),
     `#!/usr/bin/env bash\nprintf '%s\\n' "$*" >> "${npmLog}"\nexit 0\n`,
   )
+  writeExecutable(path.join(mockBinDir, 'pnpm'), '#!/usr/bin/env bash\nexit 1\n')
   writeExecutable(path.join(mockBinDir, 'date'), '#!/usr/bin/env bash\necho "20261224-120000"\n')
   const mockDshPath = path.join(mockBinDir, 'dsh')
   writeExecutable(
@@ -814,6 +820,7 @@ test('install.sh defaults to latest stable release tag and supports explicit --n
   fs.mkdirSync(mockBinDir, { recursive: true })
 
   writeExecutable(path.join(mockBinDir, 'npm'), '#!/usr/bin/env bash\nexit 0\n')
+  writeExecutable(path.join(mockBinDir, 'pnpm'), '#!/usr/bin/env bash\nexit 1\n')
   writeExecutable(
     path.join(mockBinDir, 'dsh'),
     `#!/usr/bin/env bash\nif [ "\${1:-}" = "--version" ]; then echo "${DSH_COMPAT.recommended}"; fi\n`,

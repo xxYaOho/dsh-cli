@@ -151,6 +151,7 @@ _dsc() {
         '--skip-dsh[Skip dsh presence and version checks]' \\
         '--nightly[Update to the latest main branch development build]' \\
         '--ref[Git branch or tag to update to]:ref:' \\
+        '--proxy[Proxy URL for update downloads]:url:' \\
         '--dir[Override install directory]:directory:_files -/' \\
         '--bin-dir[Override dsc symlink directory]:directory:_files -/' \\
         '--repo[Override Git repository URL]:url:' \\
@@ -249,7 +250,7 @@ _dsc_completions() {
   local efforts="off minimal low medium high xhigh max"
   local api_protocols="openai-completions openai-responses anthropic-messages google-generative-ai"
   local root_opts="--provider -m --model -e --effort --api-key-env --base-url --api --models --multimodal --no-multimodal --input --default-input --reasoning-efforts --no-reasoning --context-window --max-tokens --env-credentials --permission --auto -c --continue -r --resume --worktree --cwd --dsh-bin --dsh-home --language --startup-timeout-ms -v --version -h --help"
-  local update_opts="-y --yes --upgrade-dsh --skip-dsh --nightly --ref --dir --bin-dir --repo --script-url --force --language -h --help"
+  local update_opts="-y --yes --upgrade-dsh --skip-dsh --nightly --ref --proxy --dir --bin-dir --repo --script-url --force --language -h --help"
 
   if [[ "\${COMP_CWORD}" -eq 1 ]]; then
     if [[ "\${cur}" == -* ]]; then
@@ -366,6 +367,7 @@ complete -c dsc -n "__fish_seen_subcommand_from update" -l upgrade-dsh -d "Switc
 complete -c dsc -n "__fish_seen_subcommand_from update" -l skip-dsh -d "Skip dsh presence and version checks"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l nightly -d "Update to the latest main branch development build"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l ref -r -d "Git branch or tag to update to"
+complete -c dsc -n "__fish_seen_subcommand_from update" -l proxy -r -d "Proxy URL for update downloads"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l dir -r -a "(__fish_complete_directories)" -d "Override install directory"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l bin-dir -r -a "(__fish_complete_directories)" -d "Override dsc symlink directory"
 complete -c dsc -n "__fish_seen_subcommand_from update" -l repo -r -d "Override Git repository URL"

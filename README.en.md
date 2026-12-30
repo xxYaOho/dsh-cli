@@ -73,8 +73,10 @@ curl -fsSL https://raw.githubusercontent.com/xxYaOho/dsh-cli/main/install.sh | b
 | `--dir <path>`<br>`--bin-dir <dir>` | Install directory and `dsc` symlink directory |
 | `--ref <tag\|branch>` | Install a specific tag or branch |
 | `--nightly` | Install the latest `main` development build; cannot be combined with `--ref` |
+| `--proxy <url>` | Proxy URL for downloads; overrides proxy env and system proxy |
 
 > After installation, run `dsc update --nightly` for the latest development build.
+> Updates automatically detect `--proxy` / `DSC_PROXY` (legacy alias `DST_PROXY`), `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` (any case), and `NO_PROXY`, then the manually configured macOS HTTP/HTTPS system proxy (SOCKS and PAC are not read), falling back to a direct connection when the proxy fails.
 
 > **Directories & side effects**:
 > - Before switching global `dsh`, the installer backs up `~/.dsh/storages/workspace.json` (and `schedule.json` if present) under `.compat-backup/`. If you share `~/.dsh` with an older Desktop build, pass `--dsh-home <path>` to isolate data.

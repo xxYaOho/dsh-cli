@@ -8,11 +8,13 @@
 
 import { spawnSync, type SpawnSyncOptions, type SpawnSyncReturns } from 'node:child_process'
 import fs from 'node:fs'
+import * as http from 'node:http'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { UpdateCommandOptions } from '../protocol/types.js'
+import { resolveUpdateProxy } from './proxy.js'
 
 export const DEFAULT_INSTALL_REPO_RAW_BASE =
   'https://raw.githubusercontent.com/xxYaOho/dsh-cli'
@@ -48,6 +50,7 @@ export function buildInstallScriptArgs(options: UpdateCommandOptions): string[] 
   // --nightly is an alias for the main branch; install.sh receives the same ref as before.
   if (options.nightly) args.push('--ref', 'main')
   else if (options.ref) args.push('--ref', options.ref)
+  // Proxy credentials are passed to install.sh via the DSC_PROXY environment variable, never argv.
   if (options.dir) args.push('--dir', options.dir)
   if (options.binDir) args.push('--bin-dir', options.binDir)
   if (options.repo) args.push('--repo', options.repo)
@@ -66,6 +69,10 @@ export interface RunUpdateDependencies {
   env?: NodeJS.ProcessEnv
   homedir?: string
   locale?: UiLocale
+  platform?: NodeJS.Platform
+  scutilOutput?: string | null
+  proxyTimeoutMs?: number
+  directTimeoutMs?: number
   currentPackageRoot?: string
   stdout?: (text: string) => void
   stderr?: (text: string) => void
@@ -75,6 +82,31 @@ export interface RunUpdateDependencies {
     args: readonly string[],
     options: SpawnSyncOptions,
   ) => SpawnSyncReturns<Buffer | string>
+}
+
+function targetHostForLog(url: string): string {
+  try {
+    const parsed = new URL(url)
+    return parsed.host || 'update server'
+  } catch {
+    return 'update server'
+  }
+}
+
+function describeNetworkError(err: unknown): string {
+  if (err instanceof Error) {
+    if (err.name === 'TimeoutError' || err.name === 'AbortError') return 'timeout'
+    const cause = (err as Error & { cause?: unknown }).cause
+    if (cause && typeof cause === 'object' && 'code' in cause && typeof (cause as { code?: unknown }).code === 'string') {
+      return (cause as { code: string }).code
+    }
+    return err.message
+  }
+  return String(err)
+}
+
+function isProxyFailureStatus(status: number): boolean {
+  return status === 407 || status === 502 || status === 503 || status === 504
 }
 
 export async function runUpdateCommand(
@@ -119,35 +151,141 @@ export async function runUpdateCommand(
   }
 
   const scriptUrl = resolveInstallScriptUrl(options, env)
+  const targetLabel = targetHostForLog(scriptUrl)
+  const zh = locale === 'zh'
+  const proxyResolution = resolveUpdateProxy({
+    targetUrl: scriptUrl,
+    ...(options.proxy ? { explicitProxy: options.proxy } : {}),
+    env,
+    ...(deps.platform ? { platform: deps.platform } : {}),
+    ...(deps.scutilOutput !== undefined ? { scutilOutput: deps.scutilOutput } : {}),
+  })
+  for (const warning of proxyResolution.warnings) {
+    writeErr(
+      zh
+        ? `忽略无效的代理配置（来源：${warning.source}）\n`
+        : `Ignoring invalid proxy configuration from ${warning.source}\n`,
+    )
+  }
+  if (proxyResolution.bypassedByNoProxy) {
+    writeOut(
+      zh
+        ? `命中 NO_PROXY，直连 ${targetLabel}\n`
+        : `NO_PROXY matched; connecting directly to ${targetLabel}\n`,
+    )
+  }
+  if (proxyResolution.proxy) {
+    writeOut(
+      zh
+        ? `使用代理 ${proxyResolution.proxy.display}（来源：${proxyResolution.proxy.source}）\n`
+        : `Using proxy ${proxyResolution.proxy.display} (source: ${proxyResolution.proxy.source})\n`,
+    )
+  }
   writeOut(
-    locale === 'zh'
-      ? `正在获取最新安装脚本: ${scriptUrl}\n`
-      : `Fetching latest installer script: ${scriptUrl}\n`,
+    zh
+      ? `正在从 ${targetLabel} 获取最新安装脚本\n`
+      : `Fetching latest installer script from ${targetLabel}\n`,
   )
 
-  let scriptBody: string
-  try {
-    const response = await fetchFn(scriptUrl, {
+  const usingCustomFetch = deps.fetchImpl !== undefined
+  const proxyTimeoutMs = deps.proxyTimeoutMs ?? 15_000
+  const directTimeoutMs = deps.directTimeoutMs ?? 45_000
+  const fetchOnce = async (proxyUrl: string | null, timeoutMs: number): Promise<Response> => {
+    const init: RequestInit = {
       redirect: 'follow',
       headers: { 'user-agent': 'dsh-cli-updater' },
+      signal: AbortSignal.timeout(timeoutMs),
+    }
+    if (usingCustomFetch) return fetchFn(scriptUrl, init)
+    if (typeof http.setGlobalProxyFromEnv !== 'function') {
+      if (!proxyUrl) return fetchFn(scriptUrl, init)
+      throw new Error('proxy support is unavailable in this Node.js runtime')
+    }
+    if (!proxyUrl) {
+      // Force a genuinely direct connection even when NODE_USE_ENV_PROXY/--use-env-proxy is enabled.
+      const restore = http.setGlobalProxyFromEnv({})
+      try {
+        return await fetchFn(scriptUrl, init)
+      } finally {
+        restore()
+      }
+    }
+    const restore = http.setGlobalProxyFromEnv({
+      HTTP_PROXY: proxyUrl,
+      HTTPS_PROXY: proxyUrl,
+      http_proxy: proxyUrl,
+      https_proxy: proxyUrl,
+      NO_PROXY: proxyResolution.noProxy,
+      no_proxy: proxyResolution.noProxy,
     })
-    if (!response.ok) {
+    try {
+      return await fetchFn(scriptUrl, init)
+    } finally {
+      restore()
+    }
+  }
+
+  const writeHttpStatusFailure = (status: number): number => {
+    writeErr(
+      zh
+        ? `下载安装脚本失败（${targetLabel}，HTTP ${status}）\n`
+        : `Failed to download installer script from ${targetLabel} (HTTP ${status})\n`,
+    )
+    return 1
+  }
+
+  let scriptBody: string | undefined
+  if (proxyResolution.proxy) {
+    const activeProxy = proxyResolution.proxy
+    let proxyFailure: string | undefined
+    try {
+      const proxyResponse = await fetchOnce(activeProxy.url, proxyTimeoutMs)
+      if (isProxyFailureStatus(proxyResponse.status)) {
+        await proxyResponse.body?.cancel().catch(() => undefined)
+        proxyFailure = `HTTP ${proxyResponse.status}`
+      } else if (!proxyResponse.ok) {
+        await proxyResponse.body?.cancel().catch(() => undefined)
+        return writeHttpStatusFailure(proxyResponse.status)
+      } else {
+        try {
+          scriptBody = await proxyResponse.text()
+        } catch (err) {
+          await proxyResponse.body?.cancel().catch(() => undefined)
+          proxyFailure = describeNetworkError(err)
+        }
+      }
+    } catch (err) {
+      proxyFailure = describeNetworkError(err)
+    }
+    if (proxyFailure !== undefined) {
       writeErr(
-        locale === 'zh'
-          ? `下载安装脚本失败 (HTTP ${response.status}): ${scriptUrl}\n`
-          : `Failed to download installer script (HTTP ${response.status}): ${scriptUrl}\n`,
+        zh
+          ? `经代理 ${activeProxy.display} 连接失败（${proxyFailure}），回退直连\n`
+          : `Proxy connection via ${activeProxy.display} failed (${proxyFailure}); falling back to direct connection\n`,
+      )
+    }
+  }
+  if (scriptBody === undefined) {
+    try {
+      const directResponse = await fetchOnce(null, directTimeoutMs)
+      if (!directResponse.ok) {
+        await directResponse.body?.cancel().catch(() => undefined)
+        return writeHttpStatusFailure(directResponse.status)
+      }
+      try {
+        scriptBody = await directResponse.text()
+      } catch (err) {
+        await directResponse.body?.cancel().catch(() => undefined)
+        throw err
+      }
+    } catch (err) {
+      writeErr(
+        zh
+          ? `从 ${targetLabel} 获取安装脚本失败：${describeNetworkError(err)}\n`
+          : `Failed to fetch installer script from ${targetLabel}: ${describeNetworkError(err)}\n`,
       )
       return 1
     }
-    scriptBody = await response.text()
-  } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err)
-    writeErr(
-      locale === 'zh'
-        ? `无法连接更新服务器 (${scriptUrl}): ${reason}\n`
-        : `Failed to fetch installer script (${scriptUrl}): ${reason}\n`,
-    )
-    return 1
   }
 
   if (!scriptBody.startsWith('#!')) {
@@ -164,9 +302,11 @@ export async function runUpdateCommand(
   try {
     fs.writeFileSync(tmpScript, scriptBody, { mode: 0o700 })
     const scriptArgs = buildInstallScriptArgs(options)
+    const childEnv: NodeJS.ProcessEnv = { ...env }
+    if (options.proxy) childEnv.DSC_PROXY = options.proxy
     const result = spawnFn('bash', [tmpScript, ...scriptArgs], {
       stdio: 'inherit',
-      env,
+      env: childEnv,
     })
     if (result.error) {
       writeErr(

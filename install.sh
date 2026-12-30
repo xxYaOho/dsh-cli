@@ -9,6 +9,21 @@
 
 set -euo pipefail
 
+TEMP_FILES=()
+cleanup_temp_files() {
+  local f
+  if [ "${#TEMP_FILES[@]}" -gt 0 ]; then
+    for f in "${TEMP_FILES[@]}"; do
+      rm -f -- "$f" 2>/dev/null || true
+    done
+  fi
+  TEMP_FILES=()
+}
+trap cleanup_temp_files EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 # ---------------------------------------------------------------------------
 # Release & compatibility metadata
 # ---------------------------------------------------------------------------
@@ -41,6 +56,27 @@ SKIP_DSH=0
 UNINSTALL=0
 NIGHTLY=0
 REF_EXPLICIT=0
+PROXY_FLAG=""
+
+sanitize_repo_for_log() {
+  local url="$1"
+  case "$url" in
+    http://*|https://*)
+      local scheme="${url%%://*}"
+      local rest="${url#*://}"
+      rest="${rest%%/*}"
+      rest="${rest##*@}"
+      printf '%s://%s' "$scheme" "$rest"
+      ;;
+    *@*:*)
+      local rest="${url#*@}"
+      printf '%s' "${rest%%:*}"
+      ;;
+    *)
+      printf '%s' "$url"
+      ;;
+  esac
+}
 
 read_checkout_recommended_version() {
   local pkg="$DSC_INSTALL_DIR/package.json"
@@ -83,14 +119,19 @@ Options:
       --bin-dir <dir> Symlink directory for 'dsc' (default: $DSC_BIN_DIR)
       --nightly       Install the latest main branch development build
       --ref <ref>     Git tag or branch to install/update (default: latest release tag, fallback: main)
-      --repo <url>    Git repository URL (default: $DSC_REPO_URL)
+      --proxy <url>   Proxy URL for update downloads (http/https)
+      --repo <url>    Git repository URL (default: $(sanitize_repo_for_log "$DSC_REPO_URL"))
       --uninstall     Uninstall dsh-cli only (keeps dsh and ~/.dsh untouched)
   -h, --help          Show this help message
 
 Environment overrides:
-  DSC_REPO_URL, DSC_REF, DSC_INSTALL_DIR, DSC_BIN_DIR,
+  DSC_REPO_URL, DSC_REF, DSC_INSTALL_DIR, DSC_BIN_DIR, DSC_PROXY, DST_PROXY,
   DSH_BIN, DSH_PACKAGE, DSH_RECOMMENDED_VERSION,
   DSH_COMPAT_MIN, DSH_COMPAT_MAX_EXCLUSIVE
+Proxy environment:
+  HTTPS_PROXY, HTTP_PROXY, ALL_PROXY, NO_PROXY (any case recognized);
+  falls back to the manually configured macOS HTTP/HTTPS system proxy
+  (SOCKS/PAC are not read), then a direct connection
 EOF
 }
 
@@ -137,6 +178,11 @@ while [ $# -gt 0 ]; do
       REF_EXPLICIT=1
       shift 2
       ;;
+    --proxy)
+      [ $# -ge 2 ] || { printf 'error: --proxy requires a value\n' >&2; exit 1; }
+      PROXY_FLAG="$2"
+      shift 2
+      ;;
     --repo)
       [ $# -ge 2 ] || { printf 'error: --repo requires a value\n' >&2; exit 1; }
       DSC_REPO_URL="$2"
@@ -181,6 +227,559 @@ info()  { printf '%s==>%s %s\n' "$C_BLUE" "$C_RESET" "$*"; }
 ok()    { printf '%s✓%s %s\n' "$C_GREEN" "$C_RESET" "$*"; }
 warn()  { printf '%s!%s %s\n' "$C_YELLOW" "$C_RESET" "$*" >&2; }
 fail()  { printf '%s✗%s %s\n' "$C_RED" "$C_RESET" "$*" >&2; exit 1; }
+
+# ---------------------------------------------------------------------------
+# Proxy detection & fallback for network operations
+# Priority: explicit (--proxy / DSC_PROXY) > env > macOS system proxy > direct
+# Resolution and NO_PROXY matching delegate to a single embedded Node resolver
+# so install.sh and dsc update share the same matching and validation rules.
+# ---------------------------------------------------------------------------
+PROXY_URL=""
+PROXY_DISPLAY=""
+PROXY_SOURCE=""
+PROXY_EFFECTIVE_NO_PROXY=""
+DEPENDENCY_PROXY_RESOLVED=0
+PROXY_NETWORK_TIMEOUT_SECS=15
+
+resolve_network_proxy() {
+  local target_url="$1"
+  PROXY_URL=""
+  PROXY_DISPLAY=""
+  PROXY_SOURCE=""
+  PROXY_EFFECTIVE_NO_PROXY=""
+  case "$target_url" in
+    http://*|https://*) ;;
+    *) return 0 ;;
+  esac
+
+  local raw_out=""
+  raw_out="$(
+    DSC_INSTALL_PROXY_FLAG="${PROXY_FLAG:-}" \
+    DSC_INSTALL_TARGET_URL="$target_url" \
+    node - <<'NODE'
+// Keep this embedded resolver in sync with src/cli/proxy.ts.
+const { spawnSync } = require('node:child_process')
+
+function emit(key, value) {
+  const safe = String(value ?? '').replace(/[\r\n\t]/g, ' ')
+  process.stdout.write(`${key}\t${safe}\n`)
+}
+
+function normalizeProxyUrl(raw) {
+  const trimmed = (raw ?? '').trim()
+  if (!trimmed || /\s/.test(trimmed)) return null
+  let parsed
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return null
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null
+  if (!parsed.hostname || parsed.port === '0') return null
+  const auth = parsed.username ? `${parsed.username}${parsed.password ? `:${parsed.password}` : ''}@` : ''
+  return `${parsed.protocol}//${auth}${parsed.host}`
+}
+
+function formatProxyDisplay(raw) {
+  const normalized = normalizeProxyUrl(raw)
+  if (!normalized) return '[invalid proxy]'
+  const parsed = new URL(normalized)
+  return `${parsed.protocol}//${parsed.host}`
+}
+
+function stripBrackets(host) {
+  return host.startsWith('[') && host.endsWith(']') ? host.slice(1, -1) : host
+}
+
+function parseIpv4(value) {
+  const parts = value.split('.')
+  if (parts.length !== 4) return null
+  let result = 0
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null
+    const num = Number(part)
+    if (num < 0 || num > 255) return null
+    result = result * 256 + num
+  }
+  return result >>> 0
+}
+
+function ipv4CidrMatches(host, entry) {
+  const [base, bitsRaw] = entry.split('/')
+  if (!base || !bitsRaw || !/^\d+$/.test(bitsRaw)) return false
+  const bits = Number(bitsRaw)
+  if (bits < 0 || bits > 32) return false
+  const hostNum = parseIpv4(host)
+  const baseNum = parseIpv4(base)
+  if (hostNum === null || baseNum === null) return false
+  const mask = bits === 0 ? 0 : (0xffffffff << (32 - bits)) >>> 0
+  return (hostNum & mask) === (baseNum & mask)
+}
+
+function matchesNoProxy(targetUrl, noProxyValue) {
+  if (!noProxyValue.trim()) return false
+  let target
+  try {
+    target = new URL(targetUrl)
+  } catch {
+    return false
+  }
+  const host = stripBrackets(target.hostname.toLowerCase())
+  const port = target.port || (target.protocol === 'https:' ? '443' : target.protocol === 'http:' ? '80' : '')
+  for (const rawEntry of noProxyValue.split(',')) {
+    let entry = rawEntry.trim().toLowerCase()
+    if (!entry) continue
+    if (entry === '*') return true
+    entry = entry.replace(/^[a-z][a-z0-9+.-]*:\/\//, '')
+    if (entry.includes('/')) {
+      if (ipv4CidrMatches(host, entry)) return true
+      continue
+    }
+    let entryHost = entry
+    let entryPort = ''
+    if (entry.startsWith('[')) {
+      const match = /^\[([^\]]+)\](?::(\d+))?$/.exec(entry)
+      if (!match) continue
+      entryHost = match[1] || ''
+      entryPort = match[2] || ''
+    } else if ((entry.match(/:/g) || []).length > 1) {
+      entryHost = entry
+    } else {
+      const colon = entry.lastIndexOf(':')
+      if (colon > 0 && /^\d+$/.test(entry.slice(colon + 1))) {
+        entryHost = entry.slice(0, colon)
+        entryPort = entry.slice(colon + 1)
+      }
+    }
+    if (entryPort && port && entryPort !== port) continue
+    entryHost = entryHost.replace(/^\./, '')
+    let wildcardSubdomainOnly = false
+    if (entryHost.startsWith('*.')) {
+      entryHost = entryHost.slice(2)
+      wildcardSubdomainOnly = true
+    }
+    if (!entryHost) continue
+    if (wildcardSubdomainOnly) {
+      if (host.endsWith(`.${entryHost}`)) return true
+    } else if (host === entryHost || host.endsWith(`.${entryHost}`)) {
+      return true
+    }
+  }
+  return false
+}
+
+function readEnvValue(env, lowerName) {
+  const lower = lowerName.toLowerCase()
+  const ordered = [lower, lower.toUpperCase()]
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower && !ordered.includes(key)) ordered.push(key)
+  }
+  for (const key of ordered) {
+    const value = env[key]
+    if (typeof value === 'string' && value.trim()) {
+      return { key, value: value.trim() }
+    }
+  }
+  return undefined
+}
+
+function readNoProxyValue(env) {
+  const values = []
+  for (const [key, value] of Object.entries(env)) {
+    if (key.toLowerCase() === 'no_proxy' && typeof value === 'string' && value.trim()) {
+      values.push(value.trim())
+    }
+  }
+  return values.join(',')
+}
+
+function parseMacSystemProxy(output) {
+  if (!output || !output.trim()) return null
+  const fields = new Map()
+  const exceptions = []
+  let inExceptions = false
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim()
+    if (!line) continue
+    if (inExceptions) {
+      if (line === '}') {
+        inExceptions = false
+        continue
+      }
+      const item = /^\d+\s*:\s*(.+)$/.exec(line)
+      if (item && item[1]) exceptions.push(item[1].trim())
+      continue
+    }
+    const kv = /^([A-Za-z0-9]+)\s*:\s*(.*)$/.exec(line)
+    if (!kv) continue
+    if (kv[1] === 'ExceptionsList' && String(kv[2] || '').includes('<array>')) {
+      inExceptions = true
+      continue
+    }
+    fields.set(kv[1], String(kv[2] || '').trim())
+  }
+  const proxyUrl = (prefix) => {
+    if (fields.get(`${prefix}Enable`) !== '1') return undefined
+    const host = fields.get(`${prefix}Proxy`)
+    if (!host) return undefined
+    const port = fields.get(`${prefix}Port`) || ''
+    if (port && !/^\d+$/.test(port)) return undefined
+    const hostPart = host.includes(':') && !host.startsWith('[') ? `[${host}]` : host
+    return `http://${hostPart}${port ? `:${port}` : ''}`
+  }
+  const https = proxyUrl('HTTPS')
+  const http = proxyUrl('HTTP')
+  if (!https && !http && exceptions.length === 0) return null
+  return { https, http, exceptions }
+}
+
+function readMacSystemProxyOutput() {
+  try {
+    const result = spawnSync('scutil', ['--proxy'], { encoding: 'utf8', timeout: 1500 })
+    if (result.error || result.status !== 0 || typeof result.stdout !== 'string') return null
+    return result.stdout
+  } catch {
+    return null
+  }
+}
+
+function resolve() {
+  const env = process.env
+  const warnings = []
+  const envNoProxy = readNoProxyValue(env)
+  const targetUrl = env.DSC_INSTALL_TARGET_URL || ''
+  let target
+  try {
+    target = new URL(targetUrl)
+  } catch {
+    emit('STATUS', 'direct')
+    emit('NO_PROXY', envNoProxy)
+    return
+  }
+
+  let status = 'direct'
+  let proxyUrl = ''
+  let proxyDisplay = ''
+  let proxySource = ''
+  let noProxyOut = envNoProxy
+
+  const finish = () => {
+    for (const source of warnings) emit('WARN', source)
+    emit('STATUS', status)
+    if (proxyUrl) {
+      emit('URL', proxyUrl)
+      emit('DISPLAY', proxyDisplay)
+      emit('SOURCE', proxySource)
+    }
+    emit('NO_PROXY', noProxyOut)
+  }
+
+  const explicitFlag = (env.DSC_INSTALL_PROXY_FLAG || '').trim()
+  if (explicitFlag) {
+    const normalized = normalizeProxyUrl(explicitFlag)
+    if (!normalized) {
+      status = 'invalid-explicit'
+      finish()
+      return
+    }
+    status = 'proxy'
+    proxyUrl = normalized
+    proxyDisplay = formatProxyDisplay(normalized)
+    proxySource = '--proxy'
+    noProxyOut = ''
+    finish()
+    return
+  }
+
+  const selectExplicit = (raw, source) => {
+    const normalized = normalizeProxyUrl(raw)
+    if (!normalized) {
+      warnings.push(source)
+      return false
+    }
+    status = 'proxy'
+    proxyUrl = normalized
+    proxyDisplay = formatProxyDisplay(normalized)
+    proxySource = source
+    noProxyOut = ''
+    return true
+  }
+
+  for (const source of ['DSC_PROXY', 'DST_PROXY']) {
+    const raw = (env[source] || '').trim()
+    if (!raw) continue
+    if (selectExplicit(raw, source)) {
+      finish()
+      return
+    }
+  }
+
+  if (target.protocol === 'http:' || target.protocol === 'https:') {
+    if (envNoProxy && matchesNoProxy(targetUrl, envNoProxy)) {
+      status = 'bypass'
+      noProxyOut = envNoProxy
+      finish()
+      return
+    }
+    const names = target.protocol === 'http:'
+      ? ['http_proxy', 'all_proxy', 'https_proxy']
+      : ['https_proxy', 'all_proxy', 'http_proxy']
+    for (const name of names) {
+      const found = readEnvValue(env, name)
+      if (!found) continue
+      const normalized = normalizeProxyUrl(found.value)
+      if (!normalized) {
+        warnings.push(found.key)
+        continue
+      }
+      status = 'proxy'
+      proxyUrl = normalized
+      proxyDisplay = formatProxyDisplay(normalized)
+      proxySource = found.key
+      noProxyOut = envNoProxy
+      finish()
+      return
+    }
+  }
+
+  if (process.platform === 'darwin') {
+    const output = readMacSystemProxyOutput()
+    const system = output ? parseMacSystemProxy(output) : null
+    if (system) {
+      const systemExceptions = system.exceptions.join(',')
+      if (systemExceptions && matchesNoProxy(targetUrl, systemExceptions)) {
+        status = 'direct'
+        noProxyOut = envNoProxy
+        finish()
+        return
+      }
+      const raw = target.protocol === 'http:' ? system.http || system.https : system.https || system.http
+      if (raw) {
+        const normalized = normalizeProxyUrl(raw)
+        if (normalized) {
+          status = 'proxy'
+          proxyUrl = normalized
+          proxyDisplay = formatProxyDisplay(normalized)
+          proxySource = 'macOS system proxy'
+          noProxyOut = [envNoProxy, systemExceptions].filter(Boolean).join(',')
+          finish()
+          return
+        }
+        warnings.push('macOS system proxy')
+      }
+    }
+  }
+
+  finish()
+}
+
+resolve()
+NODE
+)" || fail "Failed to resolve proxy settings."
+
+  local invalid_explicit=0
+  local bypassed=0
+  local key value
+  while IFS=$'\t' read -r key value; do
+    case "$key" in
+      STATUS)
+        case "$value" in
+          invalid-explicit) invalid_explicit=1 ;;
+          bypass) bypassed=1 ;;
+        esac
+        ;;
+      URL) PROXY_URL="$value" ;;
+      DISPLAY) PROXY_DISPLAY="$value" ;;
+      SOURCE) PROXY_SOURCE="$value" ;;
+      NO_PROXY) PROXY_EFFECTIVE_NO_PROXY="$value" ;;
+      WARN) warn "Ignoring invalid proxy configuration from $value" ;;
+    esac
+  done <<< "$raw_out"
+
+  if [ "$invalid_explicit" -eq 1 ]; then
+    fail "Invalid --proxy URL; expected an http:// or https:// URL"
+  fi
+  if [ -n "$PROXY_URL" ]; then
+    info "Using proxy $PROXY_DISPLAY (source: $PROXY_SOURCE)"
+  elif [ "$bypassed" -eq 1 ]; then
+    info "NO_PROXY matched; connecting directly"
+  fi
+}
+
+ensure_dependency_proxy() {
+  if [ "$DEPENDENCY_PROXY_RESOLVED" -eq 1 ]; then
+    return 0
+  fi
+  DEPENDENCY_PROXY_RESOLVED=1
+  local registry_url="${npm_config_registry:-${NPM_CONFIG_REGISTRY:-https://registry.npmjs.org}}"
+  resolve_network_proxy "$registry_url"
+  return 0
+}
+
+git_error_is_network() {
+  printf '%s' "$1" | grep -Eiq 'Could not resolve (proxy|host)|Failed to connect to|Couldn.t connect to server|Connection (refused|timed out|reset)|Operation timed out|Operation too slow|Timeout was reached|Empty reply from server|Recv failure: Connection|Send failure: Connection|Proxy CONNECT aborted|Received HTTP code (407|502|503|504)|returned error: (407|502|503|504)|SSL connect error|TLS handshake|gnutls_handshake|HTTP/2 stream|Unable to establish SSL connection'
+}
+
+network_command_error_is_network() {
+  printf '%s' "$1" | grep -Eiq 'ECONNREFUSED|ECONNRESET|ETIMEDOUT|ESOCKETTIMEDOUT|ENOTFOUND|EAI_AGAIN|ENETUNREACH|EHOSTUNREACH|ECONNABORTED|EPIPE|ERR_SOCKET_TIMEOUT|UND_ERR_CONNECT_TIMEOUT|ERR_PNPM_INVALID_PROXY|ERR_PNPM_FETCH_(407|502|503|504)|ERR_PNPM_FETCH_TIMEOUT|ERR_PNPM_META_FETCH_FAIL|ERR_PNPM_RESOLVING_NPM_RESOLVER_NETWORK_ERROR|ERR_PNPM_[A-Z0-9_]*NETWORK|Proxy Authentication Required|407 Proxy|502 Bad Gateway|503 Service Unavailable|504 Gateway Timeout|socket hang up|Client network socket disconnected|tunneling socket could not be established|proxy connect|fetch failed|getaddrinfo|request to .* failed|network timeout|operation timed out|error sending request'
+}
+
+git_network_direct() {
+  (
+    unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+    export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.proxy GIT_CONFIG_VALUE_0=
+    exec git "$@"
+  )
+}
+
+git_network_via_proxy() {
+  (
+    export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
+    export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+    export all_proxy="$PROXY_URL" ALL_PROXY="$PROXY_URL"
+    export NO_PROXY="$PROXY_EFFECTIVE_NO_PROXY" no_proxy="$PROXY_EFFECTIVE_NO_PROXY"
+    export GIT_CONFIG_COUNT=3 \
+      GIT_CONFIG_KEY_0=http.proxy GIT_CONFIG_VALUE_0="$PROXY_URL" \
+      GIT_CONFIG_KEY_1=http.lowSpeedLimit GIT_CONFIG_VALUE_1=1 \
+      GIT_CONFIG_KEY_2=http.lowSpeedTime GIT_CONFIG_VALUE_2="$PROXY_NETWORK_TIMEOUT_SECS"
+    exec git "$@"
+  )
+}
+
+run_git_network() {
+  if [ -n "${PROXY_URL:-}" ]; then
+    local errfile=""
+    errfile="$(mktemp "${TMPDIR:-/tmp}/dsc-install-git-err.XXXXXX")" || fail "Failed to create a temporary git error log."
+    TEMP_FILES+=("$errfile")
+    local status=0
+    git_network_via_proxy "$@" 2>"$errfile" || status=$?
+    local git_err=""
+    git_err="$(cat "$errfile" 2>/dev/null || true)"
+    rm -f -- "$errfile"
+    if [ "$status" -eq 0 ]; then
+      if [ -n "$git_err" ]; then printf '%s\n' "$git_err" >&2; fi
+      return 0
+    fi
+    if git_error_is_network "$git_err"; then
+      warn "Proxy connection failed via $PROXY_DISPLAY; falling back to direct connection"
+    else
+      if [ -n "$git_err" ]; then printf '%s\n' "$git_err" >&2; fi
+      return "$status"
+    fi
+  fi
+  git_network_direct "$@"
+}
+
+run_with_proxy_watchdog() {
+  local timeout_ms=$((PROXY_NETWORK_TIMEOUT_SECS * 1000))
+  DSC_INSTALL_PROXY_TIMEOUT_MS="$timeout_ms" node - "$@" <<'NODE'
+const { spawn } = require('node:child_process')
+const timeoutMs = Number(process.env.DSC_INSTALL_PROXY_TIMEOUT_MS) || 15000
+const command = process.argv[2]
+const args = process.argv.slice(3)
+if (!command) {
+  console.error('run_with_proxy_watchdog: missing command')
+  process.exit(127)
+}
+const child = spawn(command, args, {
+  env: process.env,
+  stdio: 'inherit',
+  detached: true,
+})
+let timedOut = false
+let interruptedCode
+let killTimer
+const terminate = (signal) => {
+  if (child.pid === undefined) return
+  try {
+    process.kill(-child.pid, signal)
+    return
+  } catch {}
+  try {
+    child.kill(signal)
+  } catch {}
+}
+const clearTimers = () => {
+  clearTimeout(watchdog)
+  if (killTimer) clearTimeout(killTimer)
+}
+const watchdog = setTimeout(() => {
+  timedOut = true
+  terminate('SIGTERM')
+  killTimer = setTimeout(() => {
+    terminate('SIGKILL')
+    process.exit(124)
+  }, 500)
+}, timeoutMs)
+for (const signal of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(signal, () => {
+    if (interruptedCode !== undefined) return
+    interruptedCode = signal === 'SIGINT' ? 130 : signal === 'SIGHUP' ? 129 : 143
+    clearTimers()
+    terminate(signal)
+    killTimer = setTimeout(() => {
+      terminate('SIGKILL')
+      process.exit(interruptedCode)
+    }, 200)
+  })
+}
+child.on('error', (err) => {
+  clearTimers()
+  console.error(err.message)
+  process.exit(127)
+})
+child.on('close', (code) => {
+  clearTimers()
+  if (timedOut || interruptedCode !== undefined) {
+    terminate('SIGKILL')
+    process.exit(timedOut ? 124 : interruptedCode)
+  }
+  process.exit(code === null ? 1 : code)
+})
+NODE
+}
+
+run_network_command() {
+  local label="$1"
+  shift
+  if [ -n "${PROXY_URL:-}" ]; then
+    local log_file=""
+    log_file="$(mktemp "${TMPDIR:-/tmp}/dsc-install-net.XXXXXX")" || fail "Failed to create a temporary network log."
+    TEMP_FILES+=("$log_file")
+    local status=0
+    (
+      export http_proxy="$PROXY_URL" https_proxy="$PROXY_URL"
+      export HTTP_PROXY="$PROXY_URL" HTTPS_PROXY="$PROXY_URL"
+      export all_proxy="$PROXY_URL" ALL_PROXY="$PROXY_URL"
+      export NO_PROXY="$PROXY_EFFECTIVE_NO_PROXY" no_proxy="$PROXY_EFFECTIVE_NO_PROXY"
+      local timeout_ms=$((PROXY_NETWORK_TIMEOUT_SECS * 1000))
+      export npm_config_fetch_timeout="$timeout_ms" npm_config_fetch_retries=0
+      export NPM_CONFIG_FETCH_TIMEOUT="$timeout_ms" NPM_CONFIG_FETCH_RETRIES=0
+      export pnpm_config_fetch_timeout="$timeout_ms" pnpm_config_fetch_retries=0
+      export PNPM_CONFIG_FETCH_TIMEOUT="$timeout_ms" PNPM_CONFIG_FETCH_RETRIES=0
+      run_with_proxy_watchdog "$@"
+    ) >"$log_file" 2>&1 || status=$?
+    local log=""
+    log="$(cat "$log_file" 2>/dev/null || true)"
+    rm -f -- "$log_file"
+    if [ "$status" -eq 0 ]; then
+      if [ -n "$log" ]; then printf '%s\n' "$log"; fi
+      return 0
+    fi
+    if [ "$status" -eq 124 ]; then
+      warn "Proxy connection failed via $PROXY_DISPLAY during $label (timeout after ${PROXY_NETWORK_TIMEOUT_SECS}s); falling back to direct connection"
+    elif network_command_error_is_network "$log"; then
+      warn "Proxy connection failed via $PROXY_DISPLAY during $label; falling back to direct connection"
+    else
+      if [ -n "$log" ]; then printf '%s\n' "$log" >&2; fi
+      return "$status"
+    fi
+  fi
+  (
+    unset http_proxy HTTP_PROXY https_proxy HTTPS_PROXY all_proxy ALL_PROXY no_proxy NO_PROXY
+    exec "$@"
+  )
+}
 
 can_prompt_tty() {
   [ "${DSC_NON_INTERACTIVE:-${DST_NON_INTERACTIVE:-0}}" != "1" ] && [ -r /dev/tty ] && [ -w /dev/tty ]
@@ -469,7 +1068,8 @@ install_recommended_dsh() {
   fi
 
   info "Installing ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} globally via npm..."
-  if ! npm install -g "${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"; then
+  ensure_dependency_proxy
+  if ! run_network_command "installing dsh" npm install -g "${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION}"; then
     DSH_ACTION_FAILED=1
     warn "Failed to install/upgrade ${DSH_PACKAGE}@${DSH_RECOMMENDED_VERSION} via npm."
     warn "Continuing with dsh-cli installation/update so dsc stays up to date."
@@ -648,7 +1248,7 @@ resolve_target_ref() {
   fi
 
   local remote_tags=""
-  remote_tags="$(git ls-remote --tags --refs "$DSC_REPO_URL" 2>/dev/null || true)"
+  remote_tags="$(run_git_network ls-remote --tags --refs "$DSC_REPO_URL" || true)"
   local latest_tag=""
   if [ -n "$remote_tags" ]; then
     latest_tag="$(node -e '
@@ -681,13 +1281,16 @@ resolve_target_ref() {
 }
 
 sync_repository() {
+  resolve_network_proxy "$DSC_REPO_URL"
   resolve_target_ref
   local target_ref="$RESOLVED_REF"
 
   if [ ! -e "$DSC_INSTALL_DIR" ]; then
     info "Cloning dsh-cli ($target_ref) into $DSC_INSTALL_DIR..."
     mkdir -p "$(dirname "$DSC_INSTALL_DIR")"
-    git clone --branch "$target_ref" "$DSC_REPO_URL" "$DSC_INSTALL_DIR"
+    if ! run_git_network clone --branch "$target_ref" "$DSC_REPO_URL" "$DSC_INSTALL_DIR"; then
+      fail "Failed to clone dsh-cli from $(sanitize_repo_for_log "$DSC_REPO_URL") (ref: $target_ref)."
+    fi
     return 0
   fi
 
@@ -705,7 +1308,9 @@ sync_repository() {
   fi
 
   info "Updating dsh-cli in $DSC_INSTALL_DIR ($target_ref)..."
-  git -C "$DSC_INSTALL_DIR" fetch --tags origin
+  if ! run_git_network -C "$DSC_INSTALL_DIR" fetch --tags origin; then
+    fail "Failed to fetch dsh-cli updates from $(sanitize_repo_for_log "$DSC_REPO_URL")."
+  fi
 
   if git -C "$DSC_INSTALL_DIR" show-ref --verify --quiet "refs/tags/$target_ref"; then
     git -C "$DSC_INSTALL_DIR" checkout -q --detach "refs/tags/$target_ref"
@@ -721,7 +1326,7 @@ sync_repository() {
   elif git -C "$DSC_INSTALL_DIR" rev-parse --verify --quiet "$target_ref^{commit}" >/dev/null; then
     git -C "$DSC_INSTALL_DIR" checkout -q --detach "$target_ref"
   else
-    fail "Ref '$target_ref' was not found in $DSC_REPO_URL."
+    fail "Ref '$target_ref' was not found in $(sanitize_repo_for_log "$DSC_REPO_URL")."
   fi
 }
 
@@ -729,6 +1334,7 @@ sync_repository() {
 # Dependency install & TypeScript build (pnpm >= 10 preferred, npm fallback)
 # ---------------------------------------------------------------------------
 install_and_build() {
+  ensure_dependency_proxy
   local use_pnpm=0
   if command -v pnpm >/dev/null 2>&1; then
     local pnpm_major
@@ -740,14 +1346,20 @@ install_and_build() {
 
   if [ "$use_pnpm" -eq 1 ]; then
     info "Installing dependencies & building with pnpm..."
-    (cd "$DSC_INSTALL_DIR" && pnpm install --frozen-lockfile && pnpm run build)
+    if ! run_network_command "dependency install" bash -c 'cd "$1" && exec pnpm install --frozen-lockfile' _ "$DSC_INSTALL_DIR"; then
+      fail "Failed to install dependencies with pnpm."
+    fi
+    (cd "$DSC_INSTALL_DIR" && pnpm run build)
   else
     if ! command -v npm >/dev/null 2>&1; then
       fail "Neither pnpm (>= 10) nor npm was found on PATH."
     fi
     info "Installing dependencies & building with npm (no pnpm found)..."
     # --no-package-lock keeps the checkout clean for future fast-forward updates
-    (cd "$DSC_INSTALL_DIR" && npm install --no-package-lock --no-audit --no-fund && npm run build)
+    if ! run_network_command "dependency install" bash -c 'cd "$1" && exec npm install --no-package-lock --no-audit --no-fund' _ "$DSC_INSTALL_DIR"; then
+      fail "Failed to install dependencies with npm."
+    fi
+    (cd "$DSC_INSTALL_DIR" && npm run build)
   fi
 }
 

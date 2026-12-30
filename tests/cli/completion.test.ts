@@ -71,11 +71,12 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
   assert.ok(zsh.includes("'--language[Temporary language override]:mode:(auto chinese english)'"))
   assert.ok(zsh.includes("'language:Show or save the interface language'"))
   assert.ok(zsh.includes("'--nightly[Update to the latest main branch development build]'"))
+  assert.ok(zsh.includes("'--proxy[Proxy URL for update downloads]:url:'"))
   const bash = generateCompletionScript('bash')
   assert.ok(bash.includes('--multimodal --no-multimodal'))
   assert.ok(bash.includes('--input --default-input'))
   assert.ok(bash.includes('--language'))
-  assert.ok(bash.includes('--skip-dsh --nightly --ref'))
+  assert.ok(bash.includes('--skip-dsh --nightly --ref --proxy'))
   assert.ok(bash.includes('language_modes="auto chinese english"'))
   const fish = generateCompletionScript('fish')
   assert.ok(fish.includes('-l multimodal -d "Enable image input for the current model"'))
@@ -85,6 +86,7 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
   assert.ok(fish.includes('-a "language" -d "Show or save the interface language"'))
   assert.ok(fish.includes('-l language -r -a "auto chinese english"'))
   assert.ok(fish.includes('-l nightly -d "Update to the latest main branch development build"'))
+  assert.ok(fish.includes('-l proxy -r -d "Proxy URL for update downloads"'))
 
   const zshCheck = spawnSync('zsh', ['-n'], {
     input: generateCompletionScript('zsh'),

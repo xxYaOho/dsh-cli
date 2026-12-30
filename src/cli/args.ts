@@ -46,6 +46,7 @@ import {
 import { AUXILIARY_ENV_KEYS, planAuxiliaryRows } from './auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './auxiliary-patch-file.js'
 import { MULTIMODAL_ENV_VARS, modalitiesForMultimodal } from './multimodal.js'
+import { normalizeProxyUrl } from './proxy.js'
 
 export class CliArgError extends Error {
   readonly code: string
@@ -200,6 +201,7 @@ const UPDATE_OPTIONS: readonly LocalizedHelpRow[] = [
   { label: '--skip-dsh', en: 'Skip dsh presence and version checks', zh: '跳过 dsh 检查与版本校验' },
   { label: '--nightly', en: 'Update to the latest main branch development build (cannot be combined with --ref)', zh: '更新到 main 分支最新开发版（不能与 --ref 同时使用）' },
   { label: '--ref <branch|tag>', en: 'Git tag or branch to update to (default: latest release tag)', zh: '更新的 Git 标签或分支（默认：最新正式 tag）' },
+  { label: '--proxy <url>', en: 'Proxy URL for update downloads (http/https; overrides proxy env; falls back to direct on failure)', zh: '更新下载使用的代理地址（http/https，优先于代理环境变量，失败时回退直连）' },
   { label: '--dir <path>', en: 'Override install directory', zh: '指定安装目录' },
   { label: '--bin-dir <dir>', en: 'Override dsc symlink directory', zh: '指定 dsc 软链目录' },
   { label: '--repo <url>', en: 'Override Git repository URL', zh: '覆盖 Git 仓库地址' },
@@ -622,6 +624,17 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       } else if (arg === '--ref') {
         updateOpts.ref = takeValue(i, arg)
         updateRefGiven = true
+        i += 1
+      } else if (arg === '--proxy') {
+        const rawProxy = takeValue(i, arg)
+        const normalized = normalizeProxyUrl(rawProxy)
+        if (!normalized) {
+          throw new CliArgError(
+            'INVALID_ARG',
+            'Invalid proxy URL for --proxy; expected an http:// or https:// URL',
+          )
+        }
+        updateOpts.proxy = normalized
         i += 1
       } else if (arg === '--dir') {
         updateOpts.dir = takeValue(i, arg)
