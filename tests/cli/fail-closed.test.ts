@@ -13,6 +13,7 @@ import {
   isTrustedBackendStateDir,
   killProcessGroup,
   killProcessGroupSync,
+  looksLikeDscManagedDsh,
   readBackendRecords,
   readProcessInfo,
   reapOrphanedBackends,
@@ -27,6 +28,7 @@ import {
   findLockFileOpeners,
   formatSessionInUseMessage,
   inspectSessionLock,
+  looksLikeDesktopHarness,
   parseProcLocksFlockHolders,
   reclaimOrphanedSessionLock,
   resolveSessionLockPath,
@@ -1138,6 +1140,145 @@ process.stdout.write(JSON.stringify(result))
     assert.equal(missingResult.status, 'unknown')
     assert.equal(missingResult.inspectionFailed, true)
   } finally {
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('readProcessInfo does not truncate long command lines under narrow COLUMNS', { timeout: 30_000 }, async () => {
+  const root = makeTempDir('dsc-wide-args-')
+  const tracker = makeProcessTracker()
+  const prevColumns = process.env.COLUMNS
+  try {
+    const sleepScript = writeSleepScript(root)
+    const runDir = makeRunDir()
+    const patchPath = path.join(runDir, 'runtime.patch.json')
+    const padding = 'x'.repeat(120)
+    const pid = await spawnDetachedSleep(sleepScript, path.join(root, 'wide.pid'), [
+      padding,
+      '--profile',
+      'dsh-cli',
+      '--patch',
+      patchPath,
+    ])
+    tracker.track(pid, true)
+
+    process.env.COLUMNS = '80'
+    const info = readProcessInfo(pid)
+    assert.ok(info, 'readProcessInfo should succeed under narrow COLUMNS')
+    assert.equal(info.args.includes(patchPath), true, `expected full patch path in args, got: ${info.args}`)
+    assert.equal(looksLikeDscManagedDsh(info.args), true)
+    const record = makeDummyRecord({ dshPid: pid, dshPgid: pid, runDir })
+    assert.equal(recordMatchesProcess(record, info), true)
+  } finally {
+    if (prevColumns === undefined) delete process.env.COLUMNS
+    else process.env.COLUMNS = prevColumns
+    tracker.cleanup()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('active lock holder messages distinguish desktop app, dsh, and dsc', () => {
+  assert.equal(
+    looksLikeDesktopHarness(
+      '/Applications/DeepSeek Harness.app/Contents/MacOS/DeepSeek Harness --expose-internals /Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js',
+    ),
+    true,
+  )
+  assert.equal(looksLikeDesktopHarness('node /opt/homebrew/bin/dsh --profile dsh-cli'), false)
+
+  const zhDesktop = formatSessionInUseMessage('zh', 'sess-1', {
+    status: 'active',
+    holderPid: 78318,
+    holderKind: 'desktop',
+  })
+  assert.match(zhDesktop, /DeepSeek Harness 桌面端/)
+  assert.match(zhDesktop, /PID 78318/)
+  assert.doesNotMatch(zhDesktop, /另一个终端退出使用该会话的 dsc/)
+
+  const enDesktop = formatSessionInUseMessage('en', 'sess-1', {
+    status: 'active',
+    holderPid: 78318,
+    holderKind: 'desktop',
+  })
+  assert.match(enDesktop, /DeepSeek Harness desktop app/)
+  assert.match(enDesktop, /PID 78318/)
+
+  const zhDsh = formatSessionInUseMessage('zh', 'sess-1', {
+    status: 'active',
+    holderPid: 1234,
+    holderKind: 'dsh',
+  })
+  assert.match(zhDsh, /另一个 dsh 进程使用（PID 1234）/)
+
+  const zhDsc = formatSessionInUseMessage('zh', 'sess-1', {
+    status: 'active',
+    holderPid: 4321,
+    holderKind: 'dsc',
+  })
+  assert.match(zhDsc, /另一个进程使用（PID 4321）/)
+  assert.match(zhDsc, /另一个终端退出使用该会话的 dsc/)
+})
+
+test('desktop harness holder is classified accurately, spared, and reported as desktop app', { timeout: 60_000 }, async (t) => {
+  if (!HAS_PYTHON) {
+    t.skip('python3 with fcntl is required for real flock tests')
+    return
+  }
+  const root = makeTempDir('dsc-desktop-holder-')
+  const fixture = makeLockFixture(root)
+  const tracker = makeProcessTracker()
+  const prevColumns = process.env.COLUMNS
+  try {
+    const pidFile = path.join(root, 'desktop.pid')
+    const script = writeFlockScript(root)
+    const desktopArgs = [
+      '--expose-internals',
+      '/Applications/DeepSeek Harness.app/Contents/Resources/app.asar/dsh/node_modules/@deepseek-ai/dsh-desktop-host/lib/index.js',
+      '/Users/example/.dsh/profiles/desktop',
+    ]
+    const child = spawn('python3', [script, fixture.lockPath, pidFile, ...desktopArgs], {
+      detached: true,
+      stdio: 'ignore',
+    })
+    child.unref()
+    const holderPid = await waitPidFile(pidFile)
+    tracker.track(holderPid, true)
+
+    process.env.COLUMNS = '80'
+    const inspected = inspectSessionLock({
+      dshHome: fixture.dshHome,
+      sessionId: fixture.sessionId,
+      cwd: fixture.cwd,
+      stateDir: fixture.stateDir,
+    })
+    assert.equal(inspected.status, 'active')
+    assert.equal(inspected.holderPid, holderPid)
+    assert.equal(inspected.holderKind, 'desktop')
+
+    await assert.rejects(
+      () =>
+        resumeSessionWithReclaim(
+          {
+            async resumeSession() {
+              throw new ProtocolError('SESSION_ALREADY_OWNED', 'already owned')
+            },
+          },
+          { sessionId: fixture.sessionId },
+          { dshHome: fixture.dshHome, cwd: fixture.cwd, stateDir: fixture.stateDir, locale: 'zh' },
+        ),
+      (err: unknown) => {
+        assert.ok(err instanceof ProtocolError)
+        assert.match(err.message, /DeepSeek Harness 桌面端/)
+        assert.match(err.message, new RegExp(`PID ${holderPid}`))
+        return true
+      },
+    )
+    assert.equal(isProcessAlive(holderPid), true, 'desktop holder must never be killed')
+    assert.equal(isFlockFree(fixture.lockPath), false)
+  } finally {
+    if (prevColumns === undefined) delete process.env.COLUMNS
+    else process.env.COLUMNS = prevColumns
+    tracker.cleanup()
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

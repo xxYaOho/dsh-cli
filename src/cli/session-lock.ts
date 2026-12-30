@@ -33,6 +33,8 @@ export const SESSION_LOCK_FILENAME = 'session.lock'
 
 export type LockInspectionSource = 'flock' | 'open-files'
 
+export type ActiveLockHolderKind = 'dsc' | 'desktop' | 'dsh'
+
 export interface SessionLockReclaimOptions {
   dshHome: string
   sessionId: string
@@ -45,6 +47,7 @@ export interface SessionLockReclaimResult {
   status: 'free' | 'reclaimed' | 'active' | 'unknown'
   lockPath?: string
   holderPid?: number
+  holderKind?: ActiveLockHolderKind
   killedPids?: number[]
   source?: LockInspectionSource
   inspectionFailed?: boolean
@@ -54,6 +57,7 @@ export interface SessionLockInspectionResult {
   status: 'free' | 'active' | 'orphan' | 'unknown'
   lockPath?: string
   holderPid?: number
+  holderKind?: ActiveLockHolderKind
   source?: LockInspectionSource
   inspectionFailed?: boolean
   orphanPids?: number[]
@@ -297,12 +301,27 @@ export function findLockHolderPids(lockPath: string): number[] | null {
 type HolderClass =
   | { kind: 'gone' }
   | { kind: 'unknown' }
-  | { kind: 'active-dsh'; pid: number }
+  | { kind: 'active-dsh'; pid: number; holderKind: ActiveLockHolderKind }
   | { kind: 'unrelated' }
   | { kind: 'orphan'; pid: number; pgid: number; stored: StoredBackendRecord | null }
 
+export function looksLikeDesktopHarness(args: string): boolean {
+  return (
+    args.includes('@deepseek-ai/dsh-desktop-host') ||
+    args.includes('DeepSeek Harness.app') ||
+    /(?:^|[\s/])dsh-desktop-host(?:[\s/]|$)/.test(args)
+  )
+}
+
+function classifyActiveHolderKind(args: string): ActiveLockHolderKind {
+  if (looksLikeDesktopHarness(args)) return 'desktop'
+  if (looksLikeDscManagedDsh(args)) return 'dsc'
+  return 'dsh'
+}
+
 function looksLikeAnyDsh(args: string): boolean {
   if (looksLikeDscManagedDsh(args)) return true
+  if (looksLikeDesktopHarness(args)) return true
   if (/(?:^|[\s/])dsh(?:\s|$)/.test(args)) return true
   return args.includes('@deepseek-ai/dsh')
 }
@@ -318,10 +337,12 @@ function classifyHolder(pid: number, stateDir?: string): HolderClass {
   const stored = findBackendRecordByPid(pid, stateDir)
   if (stored) {
     if (!recordMatchesProcess(stored.record, info)) {
-      return looksLikeAnyDsh(info.args) ? { kind: 'active-dsh', pid } : { kind: 'unknown' }
+      return looksLikeAnyDsh(info.args)
+        ? { kind: 'active-dsh', pid, holderKind: classifyActiveHolderKind(info.args) }
+        : { kind: 'unknown' }
     }
     if (isProcessIdentityAlive(stored.record.dscPid, stored.record.dscStartTime)) {
-      return { kind: 'active-dsh', pid }
+      return { kind: 'active-dsh', pid, holderKind: 'dsc' }
     }
     return { kind: 'orphan', pid, pgid: stored.record.dshPgid, stored }
   }
@@ -330,7 +351,7 @@ function classifyHolder(pid: number, stateDir?: string): HolderClass {
     return { kind: 'orphan', pid, pgid: pid, stored: null }
   }
   if (looksLikeAnyDsh(info.args)) {
-    return { kind: 'active-dsh', pid }
+    return { kind: 'active-dsh', pid, holderKind: classifyActiveHolderKind(info.args) }
   }
   return { kind: 'unrelated' }
 }
@@ -341,6 +362,7 @@ interface InternalLockState {
   source?: LockInspectionSource
   inspectionFailed: boolean
   holderPid?: number
+  holderKind?: ActiveLockHolderKind
   orphans: Array<{ pid: number; pgid: number; stored: StoredBackendRecord | null }>
 }
 
@@ -355,7 +377,7 @@ function inspectInternal(lockPath: string, stateDir?: string): InternalLockState
   }
 
   const orphans: InternalLockState['orphans'] = []
-  const activePids: number[] = []
+  const activeHolders: Array<{ pid: number; holderKind: ActiveLockHolderKind }> = []
   let unresolved = false
   for (const pid of pids) {
     const classified = classifyHolder(pid, stateDir)
@@ -363,20 +385,22 @@ function inspectInternal(lockPath: string, stateDir?: string): InternalLockState
     if (classified.kind === 'orphan') {
       orphans.push({ pid: classified.pid, pgid: classified.pgid, stored: classified.stored })
     } else if (classified.kind === 'active-dsh') {
-      activePids.push(classified.pid)
+      activeHolders.push({ pid: classified.pid, holderKind: classified.holderKind })
     } else {
       unresolved = true
     }
   }
 
   if (source === 'flock') {
-    if (activePids.length > 0) {
+    if (activeHolders.length > 0) {
+      const primary = activeHolders[0]!
       return {
         status: 'active',
         lockPath,
         source,
         inspectionFailed: false,
-        holderPid: activePids[0],
+        holderPid: primary.pid,
+        holderKind: primary.holderKind,
         orphans: [],
       }
     }
@@ -408,13 +432,15 @@ function inspectInternal(lockPath: string, stateDir?: string): InternalLockState
       orphans,
     }
   }
-  if (activePids.length > 0) {
+  if (activeHolders.length > 0) {
+    const primary = activeHolders[0]!
     return {
       status: 'active',
       lockPath,
       source,
       inspectionFailed: false,
-      holderPid: activePids[0],
+      holderPid: primary.pid,
+      holderKind: primary.holderKind,
       orphans: [],
     }
   }
@@ -433,6 +459,7 @@ export function inspectSessionLock(options: Omit<SessionLockReclaimOptions, 'sig
     status: state.status,
     ...(state.lockPath !== undefined ? { lockPath: state.lockPath } : {}),
     ...(state.holderPid !== undefined ? { holderPid: state.holderPid } : {}),
+    ...(state.holderKind !== undefined ? { holderKind: state.holderKind } : {}),
     ...(state.source !== undefined ? { source: state.source } : {}),
     inspectionFailed: state.inspectionFailed,
     ...(state.status === 'orphan' ? { orphanPids: state.orphans.map((entry) => entry.pid) } : {}),
@@ -465,6 +492,7 @@ export async function reclaimOrphanedSessionLock(
       lockPath,
       inspectionFailed: false,
       ...(state.holderPid !== undefined ? { holderPid: state.holderPid } : {}),
+      ...(state.holderKind !== undefined ? { holderKind: state.holderKind } : {}),
       ...(state.source !== undefined ? { source: state.source } : {}),
     }
   }
@@ -523,6 +551,7 @@ export async function reclaimOrphanedSessionLock(
       lockPath,
       inspectionFailed: false,
       ...(after.holderPid !== undefined ? { holderPid: after.holderPid } : {}),
+      ...(after.holderKind !== undefined ? { holderKind: after.holderKind } : {}),
       ...(after.source !== undefined ? { source: after.source } : {}),
     }
   }
@@ -546,11 +575,24 @@ export async function reclaimOrphanedSessionLock(
 export function formatSessionInUseMessage(
   locale: 'zh' | 'en',
   sessionId: string,
-  result: Pick<SessionLockReclaimResult, 'status' | 'holderPid' | 'lockPath' | 'inspectionFailed'>,
+  result: Pick<SessionLockReclaimResult, 'status' | 'holderPid' | 'holderKind' | 'lockPath' | 'inspectionFailed'>,
 ): string {
   const pid = result.holderPid
+  const holderKind = result.holderKind
   if (locale === 'zh') {
     if (result.status === 'active') {
+      if (holderKind === 'desktop') {
+        if (pid !== undefined) {
+          return `会话 ${sessionId} 正在被 DeepSeek Harness 桌面端使用（PID ${pid}）。请先在桌面端关闭该会话或退出 DeepSeek Harness，或改用新会话（去掉 -c/-r 启动 dsc）。`
+        }
+        return `会话 ${sessionId} 正在被 DeepSeek Harness 桌面端使用。请先在桌面端关闭该会话或退出 DeepSeek Harness，或改用新会话（去掉 -c/-r 启动 dsc）。`
+      }
+      if (holderKind === 'dsh') {
+        if (pid !== undefined) {
+          return `会话 ${sessionId} 正在被另一个 dsh 进程使用（PID ${pid}）。请先退出使用该会话的 dsh 进程，或改用新会话（去掉 -c/-r 启动 dsc）。`
+        }
+        return `会话 ${sessionId} 正被另一个 dsh/dsc 进程使用。请先退出使用该会话的其他终端，或改用新会话（去掉 -c/-r 启动 dsc）。`
+      }
       if (pid !== undefined) {
         return `会话 ${sessionId} 正在被另一个进程使用（PID ${pid}）。请先在另一个终端退出使用该会话的 dsc，或改用新会话（去掉 -c/-r 启动 dsc）。`
       }
@@ -568,6 +610,18 @@ export function formatSessionInUseMessage(
     return `会话 ${sessionId} 仍被占用，但未检测到明确的锁持有者。请退出使用该会话的其他 dsc 后重试。`
   }
   if (result.status === 'active') {
+    if (holderKind === 'desktop') {
+      if (pid !== undefined) {
+        return `Session ${sessionId} is in use by the DeepSeek Harness desktop app (PID ${pid}). Close the session or quit DeepSeek Harness first, or start a new session without -c/-r.`
+      }
+      return `Session ${sessionId} is in use by the DeepSeek Harness desktop app. Close the session or quit DeepSeek Harness first, or start a new session without -c/-r.`
+    }
+    if (holderKind === 'dsh') {
+      if (pid !== undefined) {
+        return `Session ${sessionId} is in use by another dsh process (PID ${pid}). Exit the other dsh process using it first, or start a new session without -c/-r.`
+      }
+      return `Session ${sessionId} is in use by another dsh/dsc process. Exit the other terminal using it first, or start a new session without -c/-r.`
+    }
     if (pid !== undefined) {
       return `Session ${sessionId} is in use by another process (PID ${pid}). Exit the other dsc using it first, or start a new session without -c/-r.`
     }
@@ -610,7 +664,7 @@ export async function resumeSessionWithReclaim(
       }
       lastError = error
       if (attempt > 0) {
-        let detail: Pick<SessionLockReclaimResult, 'status' | 'holderPid' | 'lockPath' | 'inspectionFailed'>
+        let detail: Pick<SessionLockReclaimResult, 'status' | 'holderPid' | 'holderKind' | 'lockPath' | 'inspectionFailed'>
         if (options.dshHome) {
           const inspected = inspectSessionLock({
             dshHome: options.dshHome,
@@ -622,6 +676,7 @@ export async function resumeSessionWithReclaim(
             detail = {
               status: 'active',
               ...(inspected.holderPid !== undefined ? { holderPid: inspected.holderPid } : {}),
+              ...(inspected.holderKind !== undefined ? { holderKind: inspected.holderKind } : {}),
               ...(inspected.lockPath !== undefined ? { lockPath: inspected.lockPath } : {}),
               inspectionFailed: false,
             }

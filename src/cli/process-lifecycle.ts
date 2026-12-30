@@ -251,7 +251,7 @@ export function readProcessInfo(pid: number): ProcessInfo | null {
   try {
     const out = execFileSync(
       'ps',
-      ['-p', String(pid), '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat=', '-o', 'lstart=', '-o', 'args='],
+      ['-ww', '-p', String(pid), '-o', 'ppid=', '-o', 'pgid=', '-o', 'stat=', '-o', 'lstart=', '-o', 'args='],
       {
         encoding: 'utf8',
         env: { ...process.env, LC_ALL: 'C' },
