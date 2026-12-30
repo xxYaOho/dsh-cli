@@ -1,9 +1,6 @@
 import type {
   AccountSignInPhase,
-  AskUserQuestionAnswer,
   AskUserQuestionItem,
-  ApprovalOutcome,
-  FileDiff,
   ImageMediaType,
 } from '../protocol/types.js'
 
@@ -437,10 +434,6 @@ export interface DshLoaderEntry {
   }
 }
 
-export interface DshLoaderLike {
-  entries(): Iterable<DshLoaderEntry>
-}
-
 export interface DshLoader {
   await(): Promise<void>
   entries?(): Iterable<DshLoaderEntry>
@@ -557,7 +550,3 @@ export function getOptionalService<T>(ctx: DshContext, key: string): T | undefin
     return undefined
   }
 }
-
-export type DshApprovalAnswer = ApprovalOutcome
-export type DshQuestionAnswer = AskUserQuestionAnswer
-export type DshFileDiff = FileDiff

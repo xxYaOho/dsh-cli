@@ -1,9 +1,5 @@
 import { randomUUID } from 'node:crypto'
 import { ProtocolError } from '../protocol/types.js'
-import { parsePromptMapBlocks } from '../protocol/prompt-maps.js'
-import { stripShellContextBlocks } from '../protocol/shell-context.js'
-import { admitTurnImages } from './image-attachments.js'
-import { getOptionalService } from './dsh-types.js'
 import type { ModelSelectionOverride } from '../protocol/shared-types.js'
 import type {
   AgentInterruptParams,
@@ -11,9 +7,6 @@ import type {
   AgentSendParams,
   AgentSendResult,
   BridgeEvent,
-  FileDiff,
-  HistoryToolEntry,
-  HistoryTurn,
   SessionCompactParams,
   SessionCompactResult,
   SessionCreateParams,
@@ -22,8 +15,6 @@ import type {
   SessionListResult,
   SessionResumeParams,
   SessionResumeResult,
-  HistoryStep,
-  ImageReference,
   SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
@@ -31,6 +22,9 @@ import type {
   TurnSendParams,
   TurnSendResult,
 } from '../protocol/types.js'
+import { admitTurnImages } from './image-attachments.js'
+import { mapBridgeError, record, type BuildStatusOptions } from './bridge-utils.js'
+import { getOptionalService } from './dsh-types.js'
 import type {
   DshAgent,
   DshAgentHandle,
@@ -49,7 +43,25 @@ import type {
   DshSubagents,
   DshUserMessage,
 } from './dsh-types.js'
+import {
+  argumentsTextOf,
+  declaredDelegationName,
+  errorMessageFromTool,
+  isDelegationToolName,
+  mapTurnEndReason,
+  messageText,
+  narrowDiffs,
+  nonEmptyIdOf,
+  parseEventData,
+  textOf,
+  turnIdOf,
+} from './dsh-event-normalizer.js'
+import { foldHistory } from './history-fold.js'
+import { createSubagentTracker } from './subagent-tracker.js'
 import { SessionMetricsTracker } from './session-metrics.js'
+
+export { foldHistory } from './history-fold.js'
+export { mapTurnEndReason } from './dsh-event-normalizer.js'
 
 export interface ActiveSession {
   readonly sessionId: string
@@ -60,7 +72,7 @@ export interface ActiveSession {
 
 export interface SessionAdapterDeps {
   emit(event: BridgeEvent): void
-  buildStatus(agent: DshAgent, session: DshSession): Promise<StatusSnapshot>
+  buildStatus(agent: DshAgent, session: DshSession, options?: BuildStatusOptions): Promise<StatusSnapshot>
   listSkillsFor?(agent: DshAgent, cwd?: string): Promise<SkillCatalogEntry[]>
   clearPending?(sessionId?: string): void
   rememberSelection?(sessionId: string, selection: DshModelSelection): void
@@ -82,20 +94,6 @@ export interface SessionAdapter {
   dispose(): Promise<void>
 }
 
-interface RecordLike {
-  readonly [key: string]: unknown
-}
-
-function record(value: unknown): RecordLike | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as RecordLike
-    : undefined
-}
-
-function textOf(value: unknown): string | undefined {
-  return typeof value === 'string' ? value : undefined
-}
-
 async function assertModelAcceptsImages(ctx: DshContext, active: ActiveSession): Promise<void> {
   const selection = active.agent.model.current() ?? ctx.agentDefaultModel.currentSelection()
   if (selection === undefined) return
@@ -113,58 +111,6 @@ async function assertModelAcceptsImages(ctx: DshContext, active: ActiveSession):
   )
 }
 
-function argumentsTextOf(value: unknown): string | undefined {
-  if (typeof value === 'string') return value
-  if (value === undefined) return undefined
-  try {
-    return JSON.stringify(value)
-  } catch {
-    return undefined
-  }
-}
-
-function messageText(message: DshMessage | undefined): string {
-  if (message?.content === undefined || !Array.isArray(message.content)) return ''
-  return message.content
-    .filter((block) => block.type === 'text' && typeof block.text === 'string')
-    .map((block) => block.text)
-    .join('')
-}
-
-function reasoningText(message: DshMessage | undefined): string {
-  if (message?.content === undefined || !Array.isArray(message.content)) return ''
-  return message.content
-    .filter((block) => block.type === 'reasoning' && typeof block.text === 'string')
-    .map((block) => block.text)
-    .join('')
-}
-
-function narrowDiffs(meta: unknown): FileDiff[] | undefined {
-  const container = record(meta)
-  if (container === undefined || !Array.isArray(container.diffs)) return undefined
-  const diffs: FileDiff[] = []
-  for (const candidate of container.diffs) {
-    const item = record(candidate)
-    if (
-      item === undefined
-      || typeof item.path !== 'string'
-      || (typeof item.oldText !== 'string' && item.oldText !== null)
-      || typeof item.newText !== 'string'
-    ) {
-      return undefined
-    }
-    diffs.push({ path: item.path, oldText: item.oldText, newText: item.newText })
-  }
-  return diffs.length > 0 ? diffs : undefined
-}
-
-function errorMessageFromTool(data: RecordLike, message: DshMessage | undefined): string | undefined {
-  if (message?.isError !== true) return undefined
-  const error = record(data.error)
-  const reason = textOf(error?.reason) ?? textOf(error?.code) ?? textOf(error?.name)
-  return reason ?? (messageText(message) || 'Tool execution failed')
-}
-
 function mapAgentError(error: unknown): never {
   const candidate = record(error)
   if (candidate?.name === 'SessionAlreadyOwnedError') {
@@ -176,29 +122,6 @@ function mapAgentError(error: unknown): never {
     throw new ProtocolError(code, textOf(candidate?.message) ?? String(error), { cause: error })
   }
   throw new ProtocolError('DSH_ERROR', error instanceof Error ? error.message : String(error), { cause: error })
-}
-
-export function mapTurnEndReason(
-  reasonInput: unknown,
-): { reason: 'completed' | 'cancelled' | 'error'; error?: string } {
-  const reason = record(reasonInput)
-  const kind = textOf(reason?.kind)
-  if (kind === 'aborted') return { reason: 'cancelled' }
-  if (kind === 'error') {
-    const detail = record(reason?.error)
-    return { reason: 'error', error: textOf(detail?.message) ?? 'Turn failed' }
-  }
-  if (kind === 'max-tokens') {
-    return {
-      reason: 'error',
-      error:
-        'Output reached the maxTokens limit and was truncated; incomplete tool calls were discarded. Increase --max-tokens or split large writes into smaller chunks.',
-    }
-  }
-  if (kind !== 'completed') {
-    return { reason: 'error', error: `Turn ended: ${kind ?? 'unknown'}` }
-  }
-  return { reason: 'completed' }
 }
 
 function hasSelection(value: ModelSelectionOverride | DshModelSelection | undefined): boolean {
@@ -223,239 +146,8 @@ function mergeSelection(
     : { provider, model, reasoningEffort }
 }
 
-function parseEventData(event: DshSessionEvent): RecordLike | undefined {
-  return record(event.data) ?? record(event.payload)
-}
-
-function turnIdOf(value: unknown): string | undefined {
-  return typeof value === 'number' || typeof value === 'string' ? String(value) : undefined
-}
-
-function nonEmptyIdOf(value: unknown): string | undefined {
-  return typeof value === 'string' && value.length > 0 ? value : undefined
-}
-
-function isDelegationToolName(name: string): boolean {
-  return name === 'subagent' || name === 'subagent_fork'
-}
-
-function declaredDelegationName(argumentsJson: string | undefined): string | undefined {
-  if (argumentsJson === undefined || argumentsJson === '') return undefined
-  try {
-    const parsed: unknown = JSON.parse(argumentsJson)
-    if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
-      const name = (parsed as RecordLike).name
-      return typeof name === 'string' && name !== '' ? name : undefined
-    }
-  } catch {
-    // Delegation arguments are streamed JSON; an unparseable prefix has no name yet.
-  }
-  return undefined
-}
-
-const SETTLED_CLOSING_MARKER = 'Its closing message:'
 /** Bridge-side cap for `agent.send`; the socket client waits longer so this error arrives first. */
 const SUBAGENT_SEND_TIMEOUT_MS = 10_000
-/** Bound on remembered settlement message ids per subagent. */
-const MAX_TRACKED_SETTLE_IDS = 32
-
-function closingTextFromNotice(text: string): string | undefined {
-  const index = text.indexOf(SETTLED_CLOSING_MARKER)
-  if (index === -1) return undefined
-  const closing = text.slice(index + SETTLED_CLOSING_MARKER.length).trim()
-  return closing === '' ? undefined : closing
-}
-
-interface SubagentDescendantRecord {
-  parentSessionId: string
-  agentSessionId: string
-  name: string
-  label?: string
-  depth: number
-  mode: 'one-shot' | 'continuable' | 'external' | 'unknown'
-  parentCallId?: string
-  seenSettleIds?: string[]
-  lastNoIdSettleKey?: string
-}
-
-export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: number): SessionResumeResult['history'] {
-  const turns = new Map<string, HistoryTurn>()
-  const toolCalls = new Map<string, { turnId: string; tool: HistoryToolEntry }>()
-  let openTurn: string | undefined
-  const pendingNotices: string[] = []
-
-  const ensureTurn = (turnId: string): HistoryTurn => {
-    const existing = turns.get(turnId)
-    if (existing !== undefined) return existing
-    const created: HistoryTurn = { turnId, userText: '', assistantText: '', tools: [], steps: [] }
-    turns.set(turnId, created)
-    return created
-  }
-
-  const appendTurnNotice = (turn: HistoryTurn, notice: string): void => {
-    const notices = turn.notices ?? (turn.notices = [])
-    notices.push(notice)
-  }
-
-  const appendTextStep = (turn: HistoryTurn, kind: 'thinking' | 'assistant', text: string): void => {
-    if (text === '') return
-    const steps = turn.steps ?? (turn.steps = [])
-    const last = steps[steps.length - 1]
-    // Each assistant/message is one model step; keep adjacent steps separate so
-    // a steer continuation restores as the same multiple Markdown blocks as live view.
-    if (kind === 'thinking' && last?.kind === kind) {
-      last.text += text
-      return
-    }
-    steps.push({ kind, text })
-  }
-
-  for (const event of events) {
-    const data = parseEventData(event)
-    if (event.type === 'turn/start') {
-      const turnId = turnIdOf(data?.turn)
-      if (turnId !== undefined) {
-        ensureTurn(turnId)
-        openTurn = turnId
-        if (pendingNotices.length > 0) {
-          const turn = ensureTurn(turnId)
-          for (const notice of pendingNotices.splice(0)) appendTurnNotice(turn, notice)
-        }
-      }
-      continue
-    }
-    if (event.type === 'turn/end') {
-      const turnId = turnIdOf(data?.turn)
-      if (turnId !== undefined) ensureTurn(turnId)
-      if (openTurn === turnId) openTurn = undefined
-      continue
-    }
-    if (event.type === 'user/message') {
-      const message = (data ?? record(event) ?? event) as DshMessage
-      if (message.source?.kind === 'subagent-settled') {
-        const notice = messageText(message)
-        if (notice !== '') {
-          if (openTurn !== undefined) appendTurnNotice(ensureTurn(openTurn), notice)
-          else pendingNotices.push(notice)
-        }
-        continue
-      }
-      if (message.source?.kind !== 'user' || openTurn === undefined) continue
-      const turn = ensureTurn(openTurn)
-      // Each user message (initial prompt or steer) may start with its own
-      // tagged local-shell context; strip it before concatenating into the turn.
-      const parsed = parsePromptMapBlocks(stripShellContextBlocks(messageText(message)))
-      if (parsed.text !== '') {
-        turn.userText = turn.userText === '' ? parsed.text : `${turn.userText}\n\n${parsed.text}`
-      }
-      if (parsed.images.length > 0) {
-        const images = turn.images ?? (turn.images = [])
-        for (const entry of parsed.images) {
-          if (!images.some((image) => image.index === entry.index)) {
-            images.push({ index: entry.index, path: entry.path })
-          }
-        }
-      }
-      if (parsed.quotes.length > 0) {
-        const quotes = turn.quotes ?? (turn.quotes = [])
-        for (const entry of parsed.quotes) {
-          if (!quotes.some((quote) => quote.index === entry.index)) {
-            quotes.push({
-              index: entry.index,
-              text: entry.text,
-              source: entry.source,
-              ...(entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}),
-            })
-          }
-        }
-      }
-      continue
-    }
-    if (event.type === 'assistant/message') {
-      const turnId = turnIdOf(data?.turn)
-      if (turnId === undefined) continue
-      const turn = ensureTurn(turnId)
-      const message = record(data?.message) as DshMessage | undefined
-      const reasoning = reasoningText(message)
-      if (reasoning !== '') {
-        turn.thinkingText = (turn.thinkingText ?? '') + reasoning
-        appendTextStep(turn, 'thinking', reasoning)
-      }
-      const assistant = messageText(message)
-      turn.assistantText += assistant
-      appendTextStep(turn, 'assistant', assistant)
-      continue
-    }
-    if (event.type === 'tool/call') {
-      const turnId = turnIdOf(data?.turn)
-      const callId = textOf(data?.callId)
-      const name = textOf(data?.name)
-      if (turnId !== undefined && callId !== undefined && name !== undefined) {
-        const turn = ensureTurn(turnId)
-        const argumentsJson = argumentsTextOf(data?.arguments)
-        const tool: HistoryToolEntry = {
-          callId,
-          name,
-          ...(argumentsJson === undefined ? {} : { argumentsJson }),
-          finished: false,
-          ok: false,
-          summary: '',
-        }
-        turn.steps ??= []
-        turn.steps.push({ kind: 'tool', tool })
-        toolCalls.set(callId, { turnId, tool })
-      }
-      continue
-    }
-    if (event.type === 'tool/result') {
-      const turnId = turnIdOf(data?.turn)
-      const message = record(data?.message) as DshMessage | undefined
-      const callId = message?.toolCallId ?? ''
-      if (turnId === undefined) continue
-      const turn = ensureTurn(turnId)
-      const known = toolCalls.get(callId)
-      const ok = message?.isError !== true
-      const summary = messageText(message)
-      const tool: HistoryToolEntry = known?.tool ?? { callId, name: 'unknown', ok, summary }
-      tool.finished = true
-      tool.ok = ok
-      tool.summary = summary
-      const diffs = narrowDiffs(data?.meta)
-      if (diffs !== undefined) tool.diffs = diffs
-      const error = errorMessageFromTool(data ?? {}, message)
-      if (error !== undefined) tool.error = error
-      if (known === undefined) {
-        turn.steps ??= []
-        turn.steps.push({ kind: 'tool', tool })
-      }
-      turn.tools.push(tool)
-    }
-  }
-
-  const totalTurns = turns.size
-  const limit = maxRecentTurns <= 0 ? 0 : Math.floor(maxRecentTurns)
-  const ordered = [...turns.values()].sort((a, b) => Number(a.turnId) - Number(b.turnId))
-  if (pendingNotices.length > 0 && ordered.length > 0) {
-    const last = ordered[ordered.length - 1]
-    if (last !== undefined) for (const notice of pendingNotices.splice(0)) appendTurnNotice(last, notice)
-  }
-  const recent = limit === 0 ? [] : ordered.slice(-limit)
-  const catalog = new Map<number, string>()
-  for (const turn of ordered) {
-    for (const image of turn.images ?? []) {
-      if (!catalog.has(image.index)) catalog.set(image.index, image.path)
-    }
-  }
-  const images: ImageReference[] = [...catalog.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([index, imagePath]) => ({ index, path: imagePath }))
-  return {
-    totalTurns,
-    omittedTurns: Math.max(0, totalTurns - recent.length),
-    turns: recent,
-    ...(images.length > 0 ? { images } : {}),
-  }
-}
 
 function requireSubagentControl(ctx: DshContext): DshSubagents {
   const subagents = getOptionalService<DshSubagents>(ctx, 'subagents')
@@ -491,10 +183,12 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   let streamAttemptEmittedDelta = false
   let cancelEpoch = 0
   const trackedSteers = new Map<string, 'queued' | 'received'>()
-  const subagentDescendants = new Map<string, SubagentDescendantRecord>()
-  const openDelegationCalls = new Map<string, Map<string, { name?: string; seq: number }>>()
-  const descendantToolNames = new Map<string, Map<string, string>>()
-  let delegationCallSeq = 0
+
+  const subagents = createSubagentTracker({
+    emit: deps.emit,
+    activeSessionId: () => activeSession?.sessionId,
+    liveTurn: () => liveTurn,
+  })
 
   const resetStreamAttemptTracking = (): void => {
     streamAttemptId = undefined
@@ -502,275 +196,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   }
 
   const clearSubagentTracking = (): void => {
-    subagentDescendants.clear()
-    openDelegationCalls.clear()
-    descendantToolNames.clear()
-    delegationCallSeq = 0
-  }
-
-  /** Verify one target is a registered descendant of the active session's subagent tree. */
-  const requireTreeDescendant = (active: ActiveSession, agentSessionId: string): SubagentDescendantRecord => {
-    let cursor = subagentDescendants.get(agentSessionId)
-    while (cursor !== undefined) {
-      if (cursor.parentSessionId === active.sessionId) return cursor
-      cursor = subagentDescendants.get(cursor.parentSessionId)
-    }
-    throw new ProtocolError(
-      'SUBAGENT_NOT_FOUND',
-      `Subagent session ${agentSessionId} is not registered with session ${active.sessionId}`,
-    )
-  }
-
-  const trackOpenDelegation = (sessionId: string, callId: string, declaredName: string | undefined): void => {
-    if (callId === '') return
-    let open = openDelegationCalls.get(sessionId)
-    if (open === undefined) {
-      open = new Map()
-      openDelegationCalls.set(sessionId, open)
-    }
-    delegationCallSeq += 1
-    open.set(callId, { ...(declaredName === undefined ? {} : { name: declaredName }), seq: delegationCallSeq })
-  }
-
-  const untrackOpenDelegation = (sessionId: string, callId: string): void => {
-    openDelegationCalls.get(sessionId)?.delete(callId)
-  }
-
-  /** Bind one catalog child to the parent's still-open delegation tool call. */
-  const bindDelegationCall = (parentSessionId: string, entry: SubagentDescendantRecord): void => {
-    const open = openDelegationCalls.get(parentSessionId)
-    if (open === undefined || open.size === 0) return
-    let matched: string | undefined
-    if (entry.name !== undefined) {
-      for (const [callId, info] of open) {
-        if (info.name !== undefined && info.name === entry.name) {
-          matched = callId
-          break
-        }
-      }
-    }
-    if (matched === undefined) {
-      let oldestSeq = Number.POSITIVE_INFINITY
-      for (const [callId, info] of open) {
-        if (info.seq < oldestSeq) {
-          oldestSeq = info.seq
-          matched = callId
-        }
-      }
-    }
-    if (matched === undefined) return
-    open.delete(matched)
-    entry.parentCallId = matched
-  }
-
-  const registerDescendantFromCatalog = (
-    parentSessionId: string,
-    data: RecordLike | undefined,
-    emitStarted = true,
-  ): void => {
-    const childId = textOf(data?.childId)
-    if (childId === undefined || childId === '') return
-    const existing = subagentDescendants.get(childId)
-    if (existing !== undefined) {
-      if (existing.parentCallId === undefined) bindDelegationCall(parentSessionId, existing)
-      return
-    }
-    const modeValue = textOf(data?.mode)
-    const mode: SubagentDescendantRecord['mode'] =
-      modeValue === 'one-shot' || modeValue === 'continuable' || modeValue === 'external'
-        ? modeValue
-        : 'unknown'
-    const parent = subagentDescendants.get(parentSessionId)
-    const parentDepth = parentSessionId === activeSession?.sessionId ? 0 : parent?.depth
-    const depth = parentDepth === undefined ? 1 : parentDepth + 1
-    const name = textOf(data?.name) ?? textOf(data?.label) ?? 'subagent'
-    const label = textOf(data?.label)
-    const entry: SubagentDescendantRecord = {
-      parentSessionId,
-      agentSessionId: childId,
-      name,
-      ...(label === undefined ? {} : { label }),
-      depth,
-      mode,
-    }
-    subagentDescendants.set(childId, entry)
-    bindDelegationCall(parentSessionId, entry)
-    if (!emitStarted) return
-    deps.emit({
-      kind: 'subagent.started',
-      agentSessionId: childId,
-      parentSessionId,
-      ...(entry.parentCallId === undefined ? {} : { parentCallId: entry.parentCallId }),
-      name,
-      ...(label === undefined ? {} : { label }),
-      depth,
-      mode,
-    })
-  }
-
-  const emitSettlementNotice = (message: DshMessage): void => {
-    const source = record(message.source)
-    if (source === undefined || source.kind !== 'subagent-settled') return
-    const senderSessionId = textOf(source.senderSessionId)
-    const summary = textOf(source.summary)
-    const stopReason = textOf(source.stopReason)
-    const closingText = closingTextFromNotice(messageText(message))
-    const entry = senderSessionId === undefined ? undefined : subagentDescendants.get(senderSessionId)
-    if (entry !== undefined) {
-      let duplicate = false
-      const messageId = message.id !== undefined && message.id !== '' ? message.id : undefined
-      if (messageId !== undefined) {
-        const seen = entry.seenSettleIds ?? (entry.seenSettleIds = [])
-        duplicate = seen.includes(messageId)
-        if (!duplicate) {
-          seen.push(messageId)
-          if (seen.length > MAX_TRACKED_SETTLE_IDS) seen.shift()
-        }
-        entry.lastNoIdSettleKey = undefined
-      } else {
-        // Without a message id, merge only an adjacent repeat and let child
-        // turn boundaries break the window so identical later rounds still emit.
-        const key = `${summary ?? ''}\u0000${stopReason ?? ''}\u0000${closingText ?? ''}`
-        duplicate = entry.lastNoIdSettleKey === key
-        entry.lastNoIdSettleKey = key
-      }
-      if (!duplicate) {
-        deps.emit({
-          kind: 'subagent.finished',
-          agentSessionId: entry.agentSessionId,
-          parentSessionId: activeSession?.sessionId ?? entry.parentSessionId,
-          name: entry.name,
-          ...(entry.label === undefined ? {} : { label: entry.label }),
-          ...(summary === undefined ? {} : { summary }),
-          ...(closingText === undefined ? {} : { closingText }),
-          ...(stopReason === undefined ? {} : { stopReason }),
-        })
-      }
-    }
-    deps.emit({
-      kind: 'turn.notice',
-      turnId: liveTurn ?? '',
-      text: messageText(message),
-      ...(summary === undefined ? {} : { summary }),
-      ...(stopReason === undefined ? {} : { stopReason }),
-      ...(senderSessionId === undefined ? {} : { agentSessionId: senderSessionId }),
-      ...(entry?.name === undefined ? {} : { name: entry.name }),
-    })
-  }
-
-  const handleDescendantSessionEvent = (session: DshSession, event: DshSessionEvent): void => {
-    const sessionId = session.id
-    const descendant = subagentDescendants.get(sessionId)
-    if (descendant === undefined) {
-      // Ignore sessions outside this bridge's active subagent tree so unrelated
-      // live sessions cannot inject subagent events into the active UI.
-      return
-    }
-    const data = parseEventData(event)
-    if (event.type === 'subagent/catalog') {
-      registerDescendantFromCatalog(sessionId, data)
-      return
-    }
-    if (event.type === 'turn/start') {
-      descendant.lastNoIdSettleKey = undefined
-      deps.emit({
-        kind: 'subagent.turn.started',
-        agentSessionId: sessionId,
-        turnId: turnIdOf(data?.turn) ?? '',
-      })
-      return
-    }
-    if (event.type === 'turn/end') {
-      descendant.lastNoIdSettleKey = undefined
-      const mapped = mapTurnEndReason(data?.reason)
-      deps.emit({
-        kind: 'subagent.turn.finished',
-        agentSessionId: sessionId,
-        turnId: turnIdOf(data?.turn) ?? '',
-        reason: mapped.reason,
-        ...(mapped.error === undefined ? {} : { error: mapped.error }),
-      })
-      return
-    }
-    if (event.type === 'tool/call') {
-      const turnId = turnIdOf(data?.turn)
-      const callId = textOf(data?.callId) ?? ''
-      const name = textOf(data?.name) ?? 'unknown'
-      const argumentsJson = argumentsTextOf(data?.arguments) ?? '{}'
-      let toolNames = descendantToolNames.get(sessionId)
-      if (toolNames === undefined) {
-        toolNames = new Map()
-        descendantToolNames.set(sessionId, toolNames)
-      }
-      toolNames.set(callId, name)
-      if (isDelegationToolName(name)) trackOpenDelegation(sessionId, callId, declaredDelegationName(argumentsJson))
-      deps.emit({
-        kind: 'subagent.tool.started',
-        agentSessionId: sessionId,
-        ...(turnId === undefined ? {} : { turnId }),
-        callId,
-        name,
-        argumentsJson,
-      })
-      return
-    }
-    if (event.type === 'tool/result') {
-      const turnId = turnIdOf(data?.turn)
-      const message = record(data?.message) as DshMessage | undefined
-      const callId = message?.toolCallId ?? ''
-      const name = descendantToolNames.get(sessionId)?.get(callId) ?? 'unknown'
-      descendantToolNames.get(sessionId)?.delete(callId)
-      if (isDelegationToolName(name)) untrackOpenDelegation(sessionId, callId)
-      const finished: BridgeEvent = {
-        kind: 'subagent.tool.finished',
-        agentSessionId: sessionId,
-        ...(turnId === undefined ? {} : { turnId }),
-        callId,
-        name,
-        ok: message?.isError !== true,
-        summary: messageText(message),
-      }
-      const diffs = narrowDiffs(data?.meta)
-      if (diffs !== undefined) finished.diffs = diffs
-      const error = errorMessageFromTool(data ?? {}, message)
-      if (error !== undefined) finished.error = error
-      deps.emit(finished)
-      return
-    }
-    if (event.type === 'assistant/message') {
-      const message = record(data?.message) as DshMessage | undefined
-      const turnId = turnIdOf(data?.turn)
-      const reasoning = reasoningText(message)
-      if (reasoning !== '') {
-        deps.emit({
-          kind: 'subagent.text',
-          agentSessionId: sessionId,
-          ...(turnId === undefined ? {} : { turnId }),
-          channel: 'thinking',
-          text: reasoning,
-        })
-      }
-      const text = messageText(message)
-      if (text !== '') {
-        deps.emit({
-          kind: 'subagent.text',
-          agentSessionId: sessionId,
-          ...(turnId === undefined ? {} : { turnId }),
-          channel: 'assistant',
-          text,
-        })
-      }
-    }
-  }
-
-  const rebuildSubagentRegistry = (events: readonly DshSessionEvent[]): void => {
-    clearSubagentTracking()
-    const rootId = activeSession?.sessionId
-    if (rootId === undefined) return
-    for (const event of events) {
-      if (event.type !== 'subagent/catalog') continue
-      registerDescendantFromCatalog(rootId, parseEventData(event), false)
-    }
+    subagents.clear()
   }
 
   const requireActive = (sessionId: string): ActiveSession => {
@@ -860,13 +286,13 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
   disposers.push(ctx.on('session/event', (session: DshSession, event: DshSessionEvent) => {
     if (activeSession === undefined) return
     if (session.id !== activeSession.sessionId) {
-      handleDescendantSessionEvent(session, event)
+      subagents.handleDescendantSessionEvent(session.id, event)
       return
     }
     const turnMetrics = metrics.onEvent(event)
     const data = parseEventData(event)
     if (event.type === 'subagent/catalog') {
-      registerDescendantFromCatalog(activeSession.sessionId, data)
+      subagents.registerDescendantFromCatalog(activeSession.sessionId, data)
       return
     }
     if (event.type === 'user/message') {
@@ -875,7 +301,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (messageId !== undefined && trackedSteers.delete(messageId)) {
         deps.emit({ kind: 'steer.claimed', messageId })
       }
-      emitSettlementNotice(message)
+      subagents.handleSettlementNotice(message)
       return
     }
     if (event.type === 'turn/start') {
@@ -898,7 +324,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       const name = textOf(data?.name) ?? 'unknown'
       const argumentsJson = argumentsTextOf(data?.arguments) ?? '{}'
       if (isDelegationToolName(name)) {
-        trackOpenDelegation(activeSession.sessionId, callId, declaredDelegationName(argumentsJson))
+        subagents.trackOpenDelegation(activeSession.sessionId, callId, declaredDelegationName(argumentsJson))
       }
       liveToolCalls.set(callId, name)
       deps.emit({
@@ -916,7 +342,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       const callId = message?.toolCallId ?? ''
       const name = liveToolCalls.get(callId) ?? 'unknown'
       liveToolCalls.delete(callId)
-      if (isDelegationToolName(name)) untrackOpenDelegation(activeSession.sessionId, callId)
+      if (isDelegationToolName(name)) subagents.untrackOpenDelegation(activeSession.sessionId, callId)
       const finished: BridgeEvent = {
         kind: 'tool.finished',
         turnId,
@@ -1047,7 +473,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
           mapAgentError(error)
         }
       }
-      const status = await deps.buildStatus(installed.agent, installed.session)
+      const status = await deps.buildStatus(installed.agent, installed.session, { fresh: true })
       const skills = deps.listSkillsFor ? await deps.listSkillsFor(installed.agent, status.cwd) : undefined
       return {
         sessionId,
@@ -1135,10 +561,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
         if (resumedNewly) {
           metrics.reset()
           for (const event of loaded.events) metrics.onEvent(event)
-          rebuildSubagentRegistry(loaded.events)
+          subagents.rebuild(loaded.events, activeSession?.sessionId)
         }
         const history = foldHistory(loaded.events, params.maxRecentTurns ?? 20)
-        const status = await deps.buildStatus(installed.agent, installed.session)
+        const status = await deps.buildStatus(installed.agent, installed.session, { fresh: true })
         const skills = deps.listSkillsFor ? await deps.listSkillsFor(installed.agent, status.cwd) : undefined
         return {
           sessionId: params.sessionId,
@@ -1182,42 +608,46 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     },
 
     async send(params) {
-      if (params.messageId !== undefined && (typeof params.messageId !== 'string' || params.messageId.length === 0)) {
-        throw new ProtocolError('INVALID_PARAMS', 'messageId must be a non-empty string')
-      }
-      const active = requireActive(params.sessionId)
-      const cancelEpochAtStart = cancelEpoch
-      if (params.images !== undefined && params.images.length > 0) {
-        await assertModelAcceptsImages(ctx, active)
-      }
-      const attachments = getOptionalService<DshAttachmentStore>(ctx, 'attachments')
-      const imageRefs = await admitTurnImages(attachments, params.images)
-      if (activeSession !== active) {
-        throw new ProtocolError('SESSION_NOT_ACTIVE', `Session ${params.sessionId} is not the active Bridge session`)
-      }
-      if (params.mode === 'steer' && cancelEpoch !== cancelEpochAtStart) {
-        throw new ProtocolError('TURN_CANCELLED', 'Turn was cancelled before the steer was admitted')
-      }
-      const content: DshContentBlock[] = [{ type: 'text', text: params.text }]
-      for (const ref of imageRefs) content.push({ type: 'image', attachment: ref })
-      const message: DshUserMessage = {
-        id: params.messageId ?? randomUUID(),
-        role: 'user',
-        content,
-        source: { kind: 'user' },
-      }
-      if (params.mode === 'steer') {
-        trackedSteers.set(message.id, 'queued')
-        try {
-          active.agent.steer(message)
-        } catch (error) {
-          trackedSteers.delete(message.id)
-          throw error
+      try {
+        if (params.messageId !== undefined && (typeof params.messageId !== 'string' || params.messageId.length === 0)) {
+          throw new ProtocolError('INVALID_PARAMS', 'messageId must be a non-empty string')
         }
-      } else {
-        active.agent.followup(message)
+        const active = requireActive(params.sessionId)
+        const cancelEpochAtStart = cancelEpoch
+        if (params.images !== undefined && params.images.length > 0) {
+          await assertModelAcceptsImages(ctx, active)
+        }
+        const attachments = getOptionalService<DshAttachmentStore>(ctx, 'attachments')
+        const imageRefs = await admitTurnImages(attachments, params.images)
+        if (activeSession !== active) {
+          throw new ProtocolError('SESSION_NOT_ACTIVE', `Session ${params.sessionId} is not the active Bridge session`)
+        }
+        if (params.mode === 'steer' && cancelEpoch !== cancelEpochAtStart) {
+          throw new ProtocolError('TURN_CANCELLED', 'Turn was cancelled before the steer was admitted')
+        }
+        const content: DshContentBlock[] = [{ type: 'text', text: params.text }]
+        for (const ref of imageRefs) content.push({ type: 'image', attachment: ref })
+        const message: DshUserMessage = {
+          id: params.messageId ?? randomUUID(),
+          role: 'user',
+          content,
+          source: { kind: 'user' },
+        }
+        if (params.mode === 'steer') {
+          trackedSteers.set(message.id, 'queued')
+          try {
+            active.agent.steer(message)
+          } catch (error) {
+            trackedSteers.delete(message.id)
+            throw error
+          }
+        } else {
+          active.agent.followup(message)
+        }
+        return { accepted: true, messageId: message.id }
+      } catch (error) {
+        throw mapBridgeError(error, 'TURN_SEND_FAILED')
       }
-      return { accepted: true, messageId: message.id }
     },
 
     async cancel(params) {
@@ -1231,7 +661,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
     async agentSend(params) {
       const active = requireActive(params.sessionId)
-      const entry = requireTreeDescendant(active, params.agentSessionId)
+      const entry = subagents.requireTreeDescendant(active.sessionId, params.agentSessionId)
       if (entry.mode !== 'continuable') {
         throw new ProtocolError(
           'SUBAGENT_NOT_CONTINUABLE',
@@ -1244,7 +674,7 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
       if (params.delivery !== 'queue' && params.delivery !== 'steer') {
         throw new ProtocolError('INVALID_PARAMS', 'Subagent delivery must be queue or steer')
       }
-      const subagents = requireSubagentControl(ctx)
+      const subagentsService = requireSubagentControl(ctx)
       const controller = new AbortController()
       let timer: ReturnType<typeof setTimeout> | undefined
       const timeout = new Promise<never>((_, reject) => {
@@ -1259,10 +689,11 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
           )
           controller.abort()
         }, SUBAGENT_SEND_TIMEOUT_MS)
+        timer.unref?.()
       })
       try {
         const receipt = await Promise.race([
-          subagents.prompt({
+          subagentsService.prompt({
             requestId: randomUUID(),
             childSessionId: params.agentSessionId,
             delivery: params.delivery,
@@ -1280,10 +711,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
 
     async agentInterrupt(params) {
       const active = requireActive(params.sessionId)
-      requireTreeDescendant(active, params.agentSessionId)
-      const subagents = requireSubagentControl(ctx)
+      subagents.requireTreeDescendant(active.sessionId, params.agentSessionId)
+      const subagentsService = requireSubagentControl(ctx)
       try {
-        subagents.interruptByUser(params.agentSessionId)
+        subagentsService.interruptByUser(params.agentSessionId)
         return { accepted: true }
       } catch (error) {
         throw mapSubagentControlError(error)

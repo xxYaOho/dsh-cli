@@ -6,6 +6,7 @@
 
 import type { TurnMetrics } from '../protocol/types.js'
 import type { DshSessionEvent } from './dsh-types.js'
+import { record, type RecordLike } from './bridge-utils.js'
 
 interface UsageBuckets {
   uncachedInputTokens: number
@@ -27,13 +28,7 @@ interface OpenStep {
   firstTokenTime: number | undefined
 }
 
-type UnknownRecord = Record<string, unknown>
-
-function record(value: unknown): UnknownRecord | undefined {
-  return typeof value === 'object' && value !== null && !Array.isArray(value)
-    ? value as UnknownRecord
-    : undefined
-}
+type UnknownRecord = RecordLike
 
 function finiteNonNegative(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? value : undefined
