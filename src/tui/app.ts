@@ -51,7 +51,13 @@ import {
   writeSystemClipboard,
 } from './clipboard.js'
 import { stripShellContextBlocks } from '../protocol/shell-context.js'
-import { isQuoteTriggerKey, isShellCommandDraft, parseUserInput, type BuiltinName } from './input-parser.js'
+import {
+  isQuoteTriggerKey,
+  isShellCommandDraft,
+  normalizeCapsLockedCtrl,
+  parseUserInput,
+  type BuiltinName,
+} from './input-parser.js'
 import {
   MAX_PENDING_SHELL_CONTEXT,
   MAX_SHELL_RECORDS,
@@ -440,7 +446,12 @@ export class DshTuiApp {
     this.unsubscribeDisconnect = engine.onDisconnect((info) => {
       this.handleDisconnect(info)
     })
-    this.unsubscribeInput = this.tui.addInputListener((data) => this.handleKeyPriority(data))
+    this.unsubscribeInput = this.tui.addInputListener((data) => {
+      const normalized = normalizeCapsLockedCtrl(data)
+      const result = this.handleKeyPriority(normalized)
+      if (result?.consume) return result
+      return normalized === data ? undefined : { data: normalized }
+    })
 
     this.tui.setFocus(this.editor)
     this.applyBudget()

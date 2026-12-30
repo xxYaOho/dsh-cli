@@ -146,3 +146,30 @@ export function isQuoteTriggerKey(data: string): boolean {
   if (!Number.isFinite(modifier) || modifier < 0) return false
   return (modifier & 4) !== 0 || (modifier & 8) !== 0
 }
+
+const KITTY_CSI_U_RE = /^\x1b\[(\d+);(\d+)((?::\d+)*)u$/
+const KITTY_MODIFIER_SHIFT = 1
+const KITTY_MODIFIER_CTRL = 4
+const KITTY_MODIFIER_CAPS_LOCK = 64
+
+/**
+ * Some terminals report Ctrl+letter with Caps Lock as an uppercase codepoint
+ * plus the Caps Lock modifier bit (e.g. CSI 83;69u for Ctrl+S). pi-tui only
+ * lowercases shifted letters, so normalize this form before matching keys.
+ */
+export function normalizeCapsLockedCtrl(data: string): string {
+  const match = KITTY_CSI_U_RE.exec(data)
+  if (!match) return data
+  const codepoint = Number(match[1])
+  const modifierPlusOne = Number(match[2])
+  const tail = match[3] ?? ''
+  if (!Number.isFinite(codepoint) || !Number.isFinite(modifierPlusOne)) return data
+  const modifier = modifierPlusOne - 1
+  if ((modifier & KITTY_MODIFIER_CAPS_LOCK) === 0) return data
+  if ((modifier & KITTY_MODIFIER_CTRL) === 0) return data
+  if ((modifier & KITTY_MODIFIER_SHIFT) !== 0) return data
+  if (codepoint < 65 || codepoint > 90) return data
+  const loweredCodepoint = codepoint + 32
+  const strippedModifierPlusOne = (modifier & ~KITTY_MODIFIER_CAPS_LOCK) + 1
+  return `\x1b[${loweredCodepoint};${strippedModifierPlusOne}${tail}u`
+}
