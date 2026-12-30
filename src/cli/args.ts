@@ -488,14 +488,6 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   let cliDshHome: string | undefined
   let cliStartupTimeoutMs: number | undefined
 
-  const takeValue = (idx: number, flag: string): string => {
-    const val = argv[idx + 1]
-    if (val === undefined || val.startsWith('-')) {
-      throw new CliArgError('MISSING_VALUE', `Option ${flag} requires a value`)
-    }
-    return val
-  }
-
   const parseLanguageOption = (raw: string): LanguagePreference => {
     const parsed = parseLanguagePreference(raw)
     if (!parsed) {
@@ -507,20 +499,38 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     return parsed
   }
 
+  let parseArgv = argv
+  while (parseArgv[0] === '--language') {
+    const val = parseArgv[1]
+    if (val === undefined || val.startsWith('-')) {
+      throw new CliArgError('MISSING_VALUE', 'Option --language requires a value')
+    }
+    cliLanguage = parseLanguageOption(val)
+    parseArgv = parseArgv.slice(2)
+  }
+
+  const takeSubValue = (idx: number, flag: string): string => {
+    const val = parseArgv[idx + 1]
+    if (val === undefined || val.startsWith('-')) {
+      throw new CliArgError('MISSING_VALUE', `Option ${flag} requires a value`)
+    }
+    return val
+  }
+
   let startIdx = 0
-  const firstArg = argv[0]
+  const firstArg = parseArgv[0]
   if (firstArg === 'about') {
     let aboutHelp = false
     let aboutDshBin: string | undefined
-    for (let i = 1; i < argv.length; i += 1) {
-      const arg = argv[i]!
+    for (let i = 1; i < parseArgv.length; i += 1) {
+      const arg = parseArgv[i]!
       if (arg === '-h' || arg === '--help') {
         aboutHelp = true
       } else if (arg === '--dsh-bin') {
-        aboutDshBin = takeValue(i, arg)
+        aboutDshBin = takeSubValue(i, arg)
         i += 1
       } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
         i += 1
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for about: ${arg}`)
@@ -556,12 +566,12 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (firstArg === 'completion') {
     let completionHelp = false
     let shell: 'zsh' | 'bash' | 'fish' | undefined
-    for (let i = 1; i < argv.length; i += 1) {
-      const arg = argv[i]!
+    for (let i = 1; i < parseArgv.length; i += 1) {
+      const arg = parseArgv[i]!
       if (arg === '-h' || arg === '--help') {
         completionHelp = true
       } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
         i += 1
       } else if (!arg.startsWith('-') && shell === undefined) {
         const norm = arg.trim().toLowerCase()
@@ -607,8 +617,8 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const updateOpts: UpdateCommandOptions = {}
     let updateHelp = false
     let updateRefGiven = false
-    for (let i = 1; i < argv.length; i += 1) {
-      const arg = argv[i]!
+    for (let i = 1; i < parseArgv.length; i += 1) {
+      const arg = parseArgv[i]!
       if (arg === '-h' || arg === '--help') {
         updateHelp = true
       } else if (arg === '-y' || arg === '--yes') {
@@ -622,11 +632,11 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       } else if (arg === '--nightly') {
         updateOpts.nightly = true
       } else if (arg === '--ref') {
-        updateOpts.ref = takeValue(i, arg)
+        updateOpts.ref = takeSubValue(i, arg)
         updateRefGiven = true
         i += 1
       } else if (arg === '--proxy') {
-        const rawProxy = takeValue(i, arg)
+        const rawProxy = takeSubValue(i, arg)
         const normalized = normalizeProxyUrl(rawProxy)
         if (!normalized) {
           throw new CliArgError(
@@ -637,19 +647,19 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         updateOpts.proxy = normalized
         i += 1
       } else if (arg === '--dir') {
-        updateOpts.dir = takeValue(i, arg)
+        updateOpts.dir = takeSubValue(i, arg)
         i += 1
       } else if (arg === '--bin-dir') {
-        updateOpts.binDir = takeValue(i, arg)
+        updateOpts.binDir = takeSubValue(i, arg)
         i += 1
       } else if (arg === '--repo') {
-        updateOpts.repo = takeValue(i, arg)
+        updateOpts.repo = takeSubValue(i, arg)
         i += 1
       } else if (arg === '--script-url') {
-        updateOpts.scriptUrl = takeValue(i, arg)
+        updateOpts.scriptUrl = takeSubValue(i, arg)
         i += 1
       } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
         i += 1
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
@@ -691,12 +701,12 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (firstArg === 'language') {
     let languageHelp = false
     let preference: LanguagePreference | undefined
-    for (let i = 1; i < argv.length; i += 1) {
-      const arg = argv[i]!
+    for (let i = 1; i < parseArgv.length; i += 1) {
+      const arg = parseArgv[i]!
       if (arg === '-h' || arg === '--help') {
         languageHelp = true
       } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeValue(i, arg))
+        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
         i += 1
       } else if (!arg.startsWith('-') && preference === undefined) {
         preference = parseLanguageOption(arg)
@@ -731,53 +741,160 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       showVersion: false,
     }
   }
-  if (firstArg === 'login' || firstArg === 'logout') {
-    authCommand = firstArg
-    startIdx = 1
-  } else if (firstArg === 'setting' || firstArg === 'settings') {
-    startIdx = 1
-    let section: SettingSection = 'home'
-    const secondArg = argv[1]
-    if (secondArg !== undefined && !secondArg.startsWith('-')) {
-      const normalized = SETTING_SECTION_ALIASES[secondArg.toLowerCase()]
-      if (!normalized) {
-        throw new CliArgError(
-          'UNKNOWN_SETTING_SECTION',
-          `Unknown setting section "${secondArg}"; expected one of: provider, default, mcp, path`,
-        )
+  if (firstArg === 'login' || firstArg === 'logout' || firstArg === 'setting' || firstArg === 'settings') {
+    if (firstArg === 'login' || firstArg === 'logout') {
+      authCommand = firstArg
+      startIdx = 1
+    } else {
+      startIdx = 1
+      let section: SettingSection = 'home'
+      const secondArg = parseArgv[1]
+      if (secondArg !== undefined && !secondArg.startsWith('-')) {
+        const normalized = SETTING_SECTION_ALIASES[secondArg.toLowerCase()]
+        if (!normalized) {
+          throw new CliArgError(
+            'UNKNOWN_SETTING_SECTION',
+            `Unknown setting section "${secondArg}"; expected one of: provider, default, mcp, path`,
+          )
+        }
+        section = normalized
+        startIdx = 2
       }
-      section = normalized
-      startIdx = 2
+      settingCommand = { section }
     }
-    settingCommand = { section }
+
+    for (let i = startIdx; i < parseArgv.length; i += 1) {
+      const arg = parseArgv[i]!
+      if (arg === '-h' || arg === '--help') {
+        showHelp = true
+      } else if (arg === '-v' || arg === '--version') {
+        showVersion = true
+      } else if (arg === '--cwd') {
+        cliCwd = takeSubValue(i, arg)
+        i += 1
+      } else if (arg === '--dsh-bin') {
+        cliDshBin = takeSubValue(i, arg)
+        i += 1
+      } else if (arg === '--language') {
+        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
+        i += 1
+      } else if (arg === '--startup-timeout-ms') {
+        cliStartupTimeoutMs = parsePositiveInt(takeSubValue(i, arg), arg)
+        i += 1
+      } else {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
+      }
+    }
+
+    const resolvedCwd = path.resolve(baseCwd, cliCwd ?? '.')
+    const dshHome = resolveDshHome(env, home)
+    const agentsHome = resolveAgentsHome(env, home)
+    const { configDir, explicitOverride: explicitConfigDir } = resolveCliConfigDir(dshHome, env, home)
+    const legacyPrefsCandidate = explicitConfigDir ? undefined : resolveLegacyPrefsPath(home)
+    const settingsPath = path.join(configDir, 'settings.json')
+    const dshBin = cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+
+    if (showHelp || showVersion) {
+      return {
+        resolvedCwd,
+        dshBin,
+        dshHome,
+        agentsHome,
+        configDir,
+        settingsPath,
+        startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+        routeSource: 'dsh default',
+        ephemeral: false,
+        useEphemeralCredentials: false,
+        selection: {},
+        providers: {},
+        providerSources: {},
+        continueLatest: false,
+        ...(settingCommand ? { settingCommand } : {}),
+        ...(authCommand ? { authCommand } : {}),
+        ...(cliLanguage ? { language: cliLanguage } : {}),
+        showHelp,
+        showVersion,
+      }
+    }
+
+    const envStartupTimeout = env.DSH_CLI_STARTUP_TIMEOUT_MS?.trim()
+    const startupTimeoutMs =
+      cliStartupTimeoutMs ??
+      (envStartupTimeout ? parsePositiveInt(envStartupTimeout, 'DSH_CLI_STARTUP_TIMEOUT_MS') : DEFAULT_STARTUP_TIMEOUT_MS)
+
+    const providers: Record<string, SettingsProviderConfig> = {}
+    const providerSources: Record<string, 'user' | 'project'> = {}
+    let legacyPrefsPath: string | undefined
+    let projectConfigPath: string | undefined
+    if (settingCommand) {
+      const loadedProject = wrapSettingsError(() => loadProjectConfig(resolvedCwd))
+      const loadedUser = wrapSettingsError(() =>
+        loadUserSettings(configDir, { legacyPrefsPath: legacyPrefsCandidate }),
+      )
+      legacyPrefsPath = loadedUser.legacyFallbackPath
+      projectConfigPath = loadedProject.sourcePath ?? undefined
+      for (const [id, spec] of Object.entries(loadedUser.settings.providers ?? {})) {
+        providers[id] = spec
+        providerSources[id] = 'user'
+      }
+      for (const [id, spec] of Object.entries(loadedProject.settings.providers ?? {})) {
+        providers[id] = spec
+        providerSources[id] = 'project'
+      }
+    }
+
+    return {
+      resolvedCwd,
+      dshBin,
+      dshHome,
+      agentsHome,
+      configDir,
+      settingsPath,
+      ...(legacyPrefsPath ? { legacyPrefsPath } : {}),
+      ...(projectConfigPath ? { projectConfigPath } : {}),
+      startupTimeoutMs,
+      routeSource: 'dsh default',
+      ephemeral: false,
+      useEphemeralCredentials: false,
+      selection: {},
+      providers,
+      providerSources,
+      continueLatest: false,
+      ...(settingCommand ? { settingCommand } : {}),
+      ...(authCommand ? { authCommand } : {}),
+      ...(cliLanguage ? { language: cliLanguage } : {}),
+      showHelp: false,
+      showVersion: false,
+    }
   }
 
-  for (let i = startIdx; i < argv.length; i += 1) {
-    const arg = argv[i]!
+  for (let i = startIdx; i < parseArgv.length; i += 1) {
+    const arg = parseArgv[i]!
     if (arg === '-h' || arg === '--help') {
       showHelp = true
     } else if (arg === '-v' || arg === '--version') {
       showVersion = true
     } else if (arg === '--provider') {
-      cliProvider = takeValue(i, arg)
+      cliProvider = takeSubValue(i, arg)
       i += 1
     } else if (arg === '-m' || arg === '--model') {
-      cliModel = takeValue(i, arg)
+      cliModel = takeSubValue(i, arg)
       i += 1
     } else if (arg === '-e' || arg === '--effort') {
-      cliEffort = takeValue(i, arg)
+      cliEffort = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--api-key-env') {
-      cliApiKeyEnv = takeValue(i, arg)
+      cliApiKeyEnv = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--base-url') {
-      cliBaseUrl = takeValue(i, arg)
+      cliBaseUrl = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--api') {
-      cliApi = takeValue(i, arg)
+      cliApi = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--models') {
-      cliModelsCsv = takeValue(i, arg)
+      cliModelsCsv = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--multimodal' || arg === '--no-multimodal' || arg.startsWith('--multimodal=')) {
       const next = arg === '--multimodal'
@@ -790,33 +907,33 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       }
       cliMultimodal = next
     } else if (arg === '--input') {
-      cliInputCsv = takeValue(i, arg)
+      cliInputCsv = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--default-input') {
-      cliDefaultInputCsv = takeValue(i, arg)
+      cliDefaultInputCsv = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--reasoning-efforts') {
-      cliReasoningEffortsCsv = takeValue(i, arg)
+      cliReasoningEffortsCsv = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--no-reasoning') {
       cliNoReasoning = true
     } else if (arg === '--context-window') {
-      cliContextWindow = parsePositiveInt(takeValue(i, arg), arg)
+      cliContextWindow = parsePositiveInt(takeSubValue(i, arg), arg)
       i += 1
     } else if (arg === '--max-tokens') {
-      cliMaxTokens = parsePositiveInt(takeValue(i, arg), arg)
+      cliMaxTokens = parsePositiveInt(takeSubValue(i, arg), arg)
       i += 1
     } else if (arg === '--env-credentials') {
       cliEnvCredentials = true
     } else if (arg === '--permission') {
-      cliPermission = takeValue(i, arg)
+      cliPermission = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--auto') {
       cliPermission = 'auto'
     } else if (arg === '-c' || arg === '--continue') {
       continueLatest = true
     } else if (arg === '-r' || arg === '--resume') {
-      const next = argv[i + 1]
+      const next = parseArgv[i + 1]
       if (next === undefined || next.startsWith('-')) {
         throw new CliArgError(
           'MISSING_SESSION_ID',
@@ -826,7 +943,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       resumeSessionId = next
       i += 1
     } else if (arg === '--worktree') {
-      const next = argv[i + 1]
+      const next = parseArgv[i + 1]
       if (next !== undefined && !next.startsWith('-')) {
         worktreeName = next
         i += 1
@@ -834,26 +951,23 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         worktreeName = true
       }
     } else if (arg === '--cwd') {
-      cliCwd = takeValue(i, arg)
+      cliCwd = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--dsh-bin') {
-      cliDshBin = takeValue(i, arg)
+      cliDshBin = takeSubValue(i, arg)
       i += 1
     } else if (arg === '--language') {
-      cliLanguage = parseLanguageOption(takeValue(i, arg))
+      cliLanguage = parseLanguageOption(takeSubValue(i, arg))
       i += 1
     } else if (arg === '--dsh-home') {
-      if (settingCommand || authCommand) {
-        throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
-      }
-      const value = takeValue(i, arg).trim()
+      const value = takeSubValue(i, arg).trim()
       if (value.length === 0) {
         throw new CliArgError('MISSING_VALUE', 'Option --dsh-home requires a non-empty value')
       }
       cliDshHome = value
       i += 1
     } else if (arg === '--startup-timeout-ms') {
-      cliStartupTimeoutMs = parsePositiveInt(takeValue(i, arg), arg)
+      cliStartupTimeoutMs = parsePositiveInt(takeSubValue(i, arg), arg)
       i += 1
     } else {
       throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)

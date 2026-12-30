@@ -662,9 +662,8 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     const sessionId = session.id
     const descendant = subagentDescendants.get(sessionId)
     if (descendant === undefined) {
-      // A live session outside this bridge's tree only pulls itself in through
-      // its own catalog (for example a grandchild announced by an unknown parent).
-      if (event.type === 'subagent/catalog') registerDescendantFromCatalog(sessionId, parseEventData(event))
+      // Ignore sessions outside this bridge's active subagent tree so unrelated
+      // live sessions cannot inject subagent events into the active UI.
       return
     }
     const data = parseEventData(event)

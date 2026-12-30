@@ -430,6 +430,8 @@ test('DshEditor prototype contract guard & DshAutocompleteProvider setCwd', asyn
     'isAtStartOfMessage',
     'isInSlashCommandContext',
     'isInSlashCommandNameContext',
+    'navigateHistory',
+    'layoutText',
   ]) {
     assert.equal(typeof proto[method], 'function', `Expected Editor.prototype.${method} to exist`)
   }

@@ -124,3 +124,25 @@ test('NdjsonSocketServer + Client: 0700 dir, 0600 socket, short path, out-of-ord
     fs.rmSync(runDir.dir, { recursive: true, force: true })
   }
 })
+
+test('NdjsonSocketClient.notifyExternalDisconnect destroys socket and suppresses subsequent events', async () => {
+  const runDir = createPrivateSocketPath('dsh-ndj-ext-')
+  const server = new NdjsonSocketServer(runDir.socketPath)
+  server.onRequest(async () => ({ servers: [] }))
+  await server.listen()
+
+  const client = new NdjsonSocketClient(runDir.socketPath)
+  try {
+    await client.connect()
+    const received: string[] = []
+    client.onEvent((ev) => received.push(ev.kind))
+    client.notifyExternalDisconnect({ reason: 'protocol violation' })
+    server.emitEvent({ kind: 'turn.started', sessionId: 's1', turnId: 't1' })
+    await new Promise((r) => setTimeout(r, 30))
+    assert.deepEqual(received, [])
+  } finally {
+    client.close()
+    await server.close()
+    fs.rmSync(runDir.dir, { recursive: true, force: true })
+  }
+})

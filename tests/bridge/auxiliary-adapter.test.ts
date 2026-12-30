@@ -259,3 +259,41 @@ test('applyAuxiliaryRows handles missing loader entries or loader lookup errors 
   assert.deepEqual(res2.applied, [])
   assert.deepEqual(res2.missing, [TITLE_ID])
 })
+
+test('applyAuxiliaryRows clears prior reasoningEffort when omitted and rolls back partial volatile writes', async () => {
+  const title = createFakeEntry({
+    id: TITLE_ID,
+    name: SLOT_NAME,
+    rawConfig: { model: { provider: 'p1', model: 'm1' }, reasoningEffort: 'high' },
+  })
+  const { ctx } = makeHarness([title.entry])
+  const res = await applyAuxiliaryRows(ctx, {
+    rows: [{ id: TITLE_ID, config: { model: 'primary' } }],
+  })
+  assert.deepEqual(res.applied, [TITLE_ID])
+  const fiber = title.entry.fiber!
+  assert.equal('reasoningEffort' in (fiber.rawConfig as Record<string, unknown>), false)
+  assert.equal((fiber.effectiveConfig as { reasoningEffort: MockVolatile }).reasoningEffort.get(), undefined)
+
+  // Partial write failure must roll back earlier volatile ref writes
+  const failing = createFakeEntry({
+    id: TIMELINE_ID,
+    name: SLOT_NAME,
+    rawConfig: { model: 'primary', reasoningEffort: 'low' },
+  })
+  const eff = failing.entry.fiber!.effectiveConfig as { model: MockVolatile; reasoningEffort: MockVolatile }
+  const origModel = eff.model.get()
+  eff.reasoningEffort = Object.freeze({
+    get: () => 'low',
+    [VOLATILE_WRITE]: () => {
+      throw new Error('volatile write boom')
+    },
+  })
+  const { ctx: ctx2 } = makeHarness([failing.entry])
+  const res2 = await applyAuxiliaryRows(ctx2, {
+    rows: [{ id: TIMELINE_ID, config: { model: 'auxiliary', reasoningEffort: 'high' } }],
+  })
+  assert.deepEqual(res2.applied, [])
+  assert.deepEqual(res2.missing, [TIMELINE_ID])
+  assert.equal(eff.model.get(), origModel)
+})

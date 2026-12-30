@@ -49,23 +49,31 @@ function lineNumberAt(text, index) {
   return line
 }
 
-function isBridgeImport(filePath, specifier, rootDir) {
-  if (/(?:^|\/)bridge(?:\/|$)/.test(specifier)) {
-    if (specifier.startsWith('.')) {
-      const resolved = path.resolve(path.dirname(filePath), specifier)
-      const bridgeSrc = path.resolve(rootDir, 'src', 'bridge')
-      const bridgeDist = path.resolve(rootDir, 'dist', 'bridge')
-      if (
-        resolved === bridgeSrc ||
-        resolved.startsWith(`${bridgeSrc}${path.sep}`) ||
-        resolved === bridgeDist ||
-        resolved.startsWith(`${bridgeDist}${path.sep}`)
-      ) {
-        return true
-      }
+function resolveRelativeTarget(filePath, specifier, rootDir) {
+  if (!specifier.startsWith('.')) return null
+  const resolved = path.resolve(path.dirname(filePath), specifier)
+  const rel = path.relative(rootDir, resolved).split(path.sep).join('/')
+  return rel
+}
+
+function layerOfRelPath(rel) {
+  if (!rel) return null
+  if (rel === 'src/index.ts' || rel === 'src/index.js' || rel === 'dist/index.js') return 'entry'
+  for (const layer of ['bridge', 'protocol', 'cli', 'tui']) {
+    if (
+      rel === `src/${layer}` ||
+      rel.startsWith(`src/${layer}/`) ||
+      rel === `dist/${layer}` ||
+      rel.startsWith(`dist/${layer}/`)
+    ) {
+      return layer
     }
   }
-  return false
+  return null
+}
+
+function isBridgeImport(filePath, specifier, rootDir) {
+  return layerOfRelPath(resolveRelativeTarget(filePath, specifier, rootDir)) === 'bridge'
 }
 
 export function checkBoundaries(rootDir) {
@@ -128,20 +136,54 @@ export function checkBoundaries(rootDir) {
     }
   }
 
-  // 3. Reject lowercase legacy command name `dst` in src/ and bin/ (case-sensitive: `DST_*` env names do not match)
+  // 2b. Enforce strict downward layering for src/protocol/ and src/bridge/
+  for (const { dir, forbidden, label } of [
+    {
+      dir: path.join(rootDir, 'src', 'protocol'),
+      forbidden: new Set(['cli', 'tui', 'bridge', 'entry']),
+      label: 'src/protocol/',
+    },
+    {
+      dir: path.join(rootDir, 'src', 'bridge'),
+      forbidden: new Set(['cli', 'tui', 'entry']),
+      label: 'src/bridge/',
+    },
+  ]) {
+    for (const filePath of collectFiles(dir)) {
+      const raw = fs.readFileSync(filePath, 'utf8')
+      const cleaned = stripComments(raw)
+      for (const pattern of SPECIFIER_PATTERNS) {
+        pattern.lastIndex = 0
+        let match
+        while ((match = pattern.exec(cleaned)) !== null) {
+          const specifier = match[1]
+          if (!specifier || !specifier.startsWith('.')) continue
+          const targetLayer = layerOfRelPath(resolveRelativeTarget(filePath, specifier, rootDir))
+          if (targetLayer && forbidden.has(targetLayer)) {
+            violations.push({
+              file: path.relative(rootDir, filePath),
+              line: lineNumberAt(cleaned, match.index),
+              reason: `Forbidden upward import "${specifier}" from ${label} into ${targetLayer}`,
+            })
+          }
+        }
+      }
+    }
+  }
+
+  // 3. Reject lowercase legacy command name `dst` word remnants in src/ and bin/ (case-sensitive; DST_* env names exempt)
+  const LEGACY_DST_RE = /(?<![A-Za-z0-9_])dst(?![A-Za-z0-9_])/g
   for (const target of [path.join(rootDir, 'src'), path.join(rootDir, 'bin')]) {
     for (const filePath of collectFiles(target)) {
       const raw = fs.readFileSync(filePath, 'utf8')
-      let from = 0
-      while (true) {
-        const idx = raw.indexOf('dst', from)
-        if (idx === -1) break
+      LEGACY_DST_RE.lastIndex = 0
+      let match
+      while ((match = LEGACY_DST_RE.exec(raw)) !== null) {
         violations.push({
           file: path.relative(rootDir, filePath),
-          line: lineNumberAt(raw, idx),
+          line: lineNumberAt(raw, match.index),
           reason: 'Forbidden lowercase legacy command name "dst" (use "dsc")',
         })
-        from = idx + 3
       }
     }
   }

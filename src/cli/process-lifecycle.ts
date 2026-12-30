@@ -392,7 +392,7 @@ export async function killProcessGroup(
     }
     await new Promise((r) => setTimeout(r, 25))
   }
-  return true
+  return !isProcessGroupAlive(pgid)
 }
 
 /**
@@ -438,7 +438,7 @@ export function killProcessGroupSync(
       sleepSync(20)
     }
   }
-  return true
+  return !isProcessGroupAlive(pgid)
 }
 
 /**

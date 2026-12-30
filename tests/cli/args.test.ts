@@ -789,3 +789,58 @@ test('parseCliArgs main chat extracts auxiliary env/settings/initial rows withou
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('login/logout/setting ignore chat custom-route/ephemeral env vars and reject chat flags', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-sub-iso-'))
+  try {
+    const env: NodeJS.ProcessEnv = {
+      DSH_HOME: path.join(tmp, 'dsh'),
+      DSH_CLI_CONFIG_DIR: path.join(tmp, 'cfg'),
+      DSH_CLI_ENV_CREDENTIALS: '1',
+      DSH_CLI_BASE_URL: 'https://partial.example/v1',
+    }
+    for (const argv of [['login'], ['logout'], ['setting'], ['setting', 'provider']]) {
+      const cfg = parseCliArgs(argv, { cwd: tmp, env, homedir: tmp })
+      assert.equal(cfg.useEphemeralCredentials, false, `${argv.join(' ')} must not use ephemeral credentials`)
+      assert.equal(cfg.ephemeral, false, `${argv.join(' ')} must not be ephemeral`)
+      assert.equal(cfg.customRoute, undefined, `${argv.join(' ')} must not carry customRoute`)
+    }
+    for (const bad of [
+      ['login', '--provider', 'acme'],
+      ['logout', '--env-credentials'],
+      ['setting', '-m', 'deepseek-chat'],
+      ['setting', '--auto'],
+    ]) {
+      assert.throws(
+        () => parseCliArgs(bad, { cwd: tmp, env, homedir: tmp }),
+        (err: unknown) => err instanceof CliArgError && err.code === 'UNKNOWN_ARG',
+      )
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('leading --language <mode> works before any subcommand and trailing --language overrides it', () => {
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-lead-lang-'))
+  try {
+    const env: NodeJS.ProcessEnv = { DSH_HOME: path.join(tmp, 'dsh'), DSH_CLI_CONFIG_DIR: path.join(tmp, 'cfg') }
+    const u = parseCliArgs(['--language', 'english', 'update', '--yes'], { cwd: tmp, env, homedir: tmp })
+    assert.equal(u.language, 'en')
+    assert.equal(u.updateCommand?.yes, true)
+
+    const s = parseCliArgs(['--language', 'english', 'setting', 'default'], { cwd: tmp, env, homedir: tmp })
+    assert.equal(s.language, 'en')
+    assert.equal(s.settingCommand?.section, 'default')
+
+    const l = parseCliArgs(['--language', 'english', 'login', '--language', 'chinese'], { cwd: tmp, env, homedir: tmp })
+    assert.equal(l.language, 'zh')
+    assert.equal(l.authCommand, 'login')
+
+    const a = parseCliArgs(['--language', 'english', 'about'], { cwd: tmp, env, homedir: tmp })
+    assert.equal(a.language, 'en')
+    assert.equal(a.aboutCommand, true)
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

@@ -94,10 +94,17 @@ export function readDshCompatMetadata(pkgPath: string): DshCompatMetadata {
     values[key] = value.trim()
   }
   const min = parseSemver(values.min)!
+  const recommended = parseSemver(values.recommended)!
   const max = parseSemver(values.maxExclusive)!
   if (compareSemver(min, max) >= 0) {
     throw new Error(
       `Invalid "dshCompat" in ${pkgPath}: dshCompat.min must be lower than dshCompat.maxExclusive`,
+    )
+  }
+  const effectiveMax: ParsedSemver = max.pre.length === 0 ? { ...max, pre: [0] } : max
+  if (compareSemver(recommended, min) < 0 || compareSemver(recommended, effectiveMax) >= 0) {
+    throw new Error(
+      `Invalid "dshCompat" in ${pkgPath}: dshCompat.recommended (${values.recommended}) must satisfy min (${values.min}) <= recommended < maxExclusive (${values.maxExclusive})`,
     )
   }
   return {

@@ -154,29 +154,20 @@ export class NdjsonSocketServer {
     if (fs.existsSync(this.socketPath)) {
       fs.unlinkSync(this.socketPath)
     }
-    const prevUmask = process.umask(0o077)
-    try {
-      await new Promise<void>((resolve, reject) => {
-        const onError = (err: Error): void => {
-          this.server.off('listening', onListening)
-          reject(err)
-        }
-        const onListening = (): void => {
-          this.server.off('error', onError)
-          resolve()
-        }
-        this.server.once('error', onError)
-        this.server.once('listening', onListening)
-        this.server.listen(this.socketPath)
-      })
-    } finally {
-      process.umask(prevUmask)
-    }
-    try {
-      fs.chmodSync(this.socketPath, 0o600)
-    } catch {
-      // Best-effort tighten; umask(0o077) already guarded creation
-    }
+    await new Promise<void>((resolve, reject) => {
+      const onError = (err: Error): void => {
+        this.server.off('listening', onListening)
+        reject(err)
+      }
+      const onListening = (): void => {
+        this.server.off('error', onError)
+        resolve()
+      }
+      this.server.once('error', onError)
+      this.server.once('listening', onListening)
+      this.server.listen(this.socketPath)
+    })
+    fs.chmodSync(this.socketPath, 0o600)
   }
 
   emitEvent(event: BridgeEvent): number {
@@ -470,6 +461,7 @@ export class NdjsonSocketClient {
   }
 
   private handleMessage(msg: WireMessage): void {
+    if (this.disconnected) return
     if (msg.type === 'event') {
       for (const listener of this.eventListeners) {
         listener(msg.event, msg.seq)
@@ -499,6 +491,11 @@ export class NdjsonSocketClient {
   private handleDisconnect(info: DisconnectInfo): void {
     if (this.disconnected) return
     this.disconnected = true
+    const socket = this.socket
+    this.socket = null
+    if (socket && !socket.destroyed) {
+      socket.destroy()
+    }
     const enriched: DisconnectInfo =
       info.logPath === undefined && this.defaultLogPath !== undefined
         ? { ...info, logPath: this.defaultLogPath }

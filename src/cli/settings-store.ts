@@ -111,9 +111,19 @@ export function findProjectRoot(resolvedCwd: string): string {
 }
 
 function readJsonObject(filePath: string): Record<string, unknown> {
+  let raw: string
+  try {
+    raw = fs.readFileSync(filePath, 'utf8')
+  } catch (err) {
+    throw new SettingsStoreError(
+      'CONFIG_READ_ERROR',
+      `Failed to read config file ${filePath}: ${(err as Error).message}`,
+      filePath,
+    )
+  }
   let parsed: unknown
   try {
-    parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'))
+    parsed = JSON.parse(raw)
   } catch (err) {
     throw new SettingsStoreError(
       'INVALID_CONFIG',

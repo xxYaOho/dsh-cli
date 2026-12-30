@@ -207,9 +207,15 @@ function compileSharedServerPolicy(
 }
 
 function compileSingleMcpFile(sourceFile: string, baseDir: string): Record<string, McpServerSpec> {
+  let raw: string
+  try {
+    raw = fs.readFileSync(sourceFile, 'utf8')
+  } catch (err) {
+    throw new McpCompileError('MCP_READ_ERROR', sourceFile, `failed to read file: ${(err as Error).message}`)
+  }
   let parsed: unknown
   try {
-    parsed = JSON.parse(fs.readFileSync(sourceFile, 'utf8'))
+    parsed = JSON.parse(raw)
   } catch (err) {
     throw new McpCompileError('INVALID_MCP_JSON', sourceFile, `invalid JSON: ${(err as Error).message}`)
   }

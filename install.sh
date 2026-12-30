@@ -943,6 +943,47 @@ load_dsh_compat() {
         process.exit(1);
       }
     }
+    const parse = (s) => {
+      const m = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(s);
+      return {
+        major: Number(m[1]),
+        minor: Number(m[2]),
+        patch: Number(m[3]),
+        pre: m[4] ? m[4].split(".").map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+      };
+    };
+    const cmp = (a, b) => {
+      if (a.major !== b.major) return a.major - b.major;
+      if (a.minor !== b.minor) return a.minor - b.minor;
+      if (a.patch !== b.patch) return a.patch - b.patch;
+      if (a.pre.length === 0 && b.pre.length === 0) return 0;
+      if (a.pre.length === 0) return 1;
+      if (b.pre.length === 0) return -1;
+      const len = Math.max(a.pre.length, b.pre.length);
+      for (let i = 0; i < len; i += 1) {
+        if (i >= a.pre.length) return -1;
+        if (i >= b.pre.length) return 1;
+        const x = a.pre[i], y = b.pre[i];
+        if (x === y) continue;
+        if (typeof x === "number" && typeof y === "number") return x - y;
+        if (typeof x === "number") return -1;
+        if (typeof y === "number") return 1;
+        return x < y ? -1 : 1;
+      }
+      return 0;
+    };
+    const min = parse(compat.min);
+    const max = parse(compat.maxExclusive);
+    const rec = parse(compat.recommended);
+    const effectiveMax = max.pre.length === 0 ? { ...max, pre: [0] } : max;
+    if (cmp(min, max) >= 0) {
+      console.error("invalid dshCompat in " + process.argv[1] + ": min must be lower than maxExclusive");
+      process.exit(1);
+    }
+    if (cmp(rec, min) < 0 || cmp(rec, effectiveMax) >= 0) {
+      console.error("invalid dshCompat in " + process.argv[1] + ": recommended must be within [min, maxExclusive)");
+      process.exit(1);
+    }
     process.stdout.write([compat.min, compat.maxExclusive, compat.recommended].join("\n"));
   ' "$pkg" 2>&1)" || fail "Failed to read dshCompat compatibility metadata from $pkg: ${compat_out}"
 

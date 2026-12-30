@@ -545,3 +545,14 @@ test('turn.notice carries an empty turnId when no parent turn is live', async ()
   assert.ok(notice)
   assert.equal(notice.turnId, '')
 })
+
+test('foreign session subagent/catalog events do not leak into the active session tree', async () => {
+  const h = await createHarness()
+  const foreign = h.childSession('unrelated-session')
+  h.emitSession(catalog('foreign-child', 'spy'), foreign)
+  h.emitSession({ type: 'turn/start', data: { turn: 1 } }, h.childSession('foreign-child'))
+  assert.equal(
+    h.events.some((e) => e.kind === 'subagent.started' || e.kind === 'subagent.turn.started'),
+    false,
+  )
+})

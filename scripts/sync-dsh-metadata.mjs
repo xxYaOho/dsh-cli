@@ -22,6 +22,41 @@ function die(message) {
   process.exit(1)
 }
 
+function parseSemver(input) {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(input)
+  if (!match) return null
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    pre: match[4] ? match[4].split('.').map((p) => (/^\d+$/.test(p) ? Number(p) : p)) : [],
+  }
+}
+
+function compareSemver(a, b) {
+  if (a.major !== b.major) return a.major - b.major
+  if (a.minor !== b.minor) return a.minor - b.minor
+  if (a.patch !== b.patch) return a.patch - b.patch
+  if (a.pre.length === 0 && b.pre.length === 0) return 0
+  if (a.pre.length === 0) return 1
+  if (b.pre.length === 0) return -1
+  const len = Math.max(a.pre.length, b.pre.length)
+  for (let i = 0; i < len; i += 1) {
+    if (i >= a.pre.length) return -1
+    if (i >= b.pre.length) return 1
+    const x = a.pre[i]
+    const y = b.pre[i]
+    if (x === y) continue
+    const xNum = typeof x === 'number'
+    const yNum = typeof y === 'number'
+    if (xNum && yNum) return x - y
+    if (xNum) return -1
+    if (yNum) return 1
+    return x < y ? -1 : 1
+  }
+  return 0
+}
+
 function readCompat(rootDir) {
   const pkgPath = path.join(rootDir, 'package.json')
   if (!fs.existsSync(pkgPath)) die(`missing ${pkgPath}`)
@@ -41,7 +76,28 @@ function readCompat(rootDir) {
       die(`invalid "dshCompat.${key}" in ${pkgPath}: expected a semver string, got ${JSON.stringify(value)}`)
     }
   }
-  return { recommended: compat.recommended, min: compat.min, maxExclusive: compat.maxExclusive }
+  const min = parseSemver(compat.min)
+  const rec = parseSemver(compat.recommended)
+  const max = parseSemver(compat.maxExclusive)
+  const effectiveMax = max.pre.length === 0 ? { ...max, pre: [0] } : max
+  if (compareSemver(min, max) >= 0) {
+    die(`invalid "dshCompat" in ${pkgPath}: min (${compat.min}) must be lower than maxExclusive (${compat.maxExclusive})`)
+  }
+  if (compareSemver(rec, min) < 0 || compareSemver(rec, effectiveMax) >= 0) {
+    die(
+      `invalid "dshCompat" in ${pkgPath}: recommended (${compat.recommended}) must satisfy min (${compat.min}) <= recommended < maxExclusive (${compat.maxExclusive})`,
+    )
+  }
+  const nodeEngine =
+    pkg && typeof pkg === 'object' && pkg.engines && typeof pkg.engines.node === 'string'
+      ? pkg.engines.node.trim()
+      : ''
+  return {
+    recommended: compat.recommended,
+    min: compat.min,
+    maxExclusive: compat.maxExclusive,
+    nodeEngine,
+  }
 }
 
 function replaceMarkedRegion(content, label, body, filePath) {
@@ -127,6 +183,27 @@ function main() {
       } else {
         fs.writeFileSync(filePath, next, 'utf8')
         updated.push(target.file)
+      }
+    }
+  }
+
+  const installShPath = path.join(ROOT_DIR, 'install.sh')
+  if (compat.nodeEngine && fs.existsSync(installShPath)) {
+    const installContent = fs.readFileSync(installShPath, 'utf8')
+    const match = /^NODE_ENGINE_DESC="([^"]*)"$/m.exec(installContent)
+    if (!match) {
+      die('install.sh: missing NODE_ENGINE_DESC="..." declaration')
+    }
+    if (match[1] !== compat.nodeEngine) {
+      if (checkOnly) {
+        drifted.push(`install.sh (NODE_ENGINE_DESC=${JSON.stringify(match[1])} vs package.json engines.node=${JSON.stringify(compat.nodeEngine)})`)
+      } else {
+        const nextInstall = installContent.replace(
+          /^NODE_ENGINE_DESC="[^"]*"$/m,
+          `NODE_ENGINE_DESC="${compat.nodeEngine}"`,
+        )
+        fs.writeFileSync(installShPath, nextInstall, 'utf8')
+        updated.push('install.sh')
       }
     }
   }

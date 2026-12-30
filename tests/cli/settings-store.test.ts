@@ -170,3 +170,14 @@ test('removeUserProvider and resetUserDefaultKey preserve unknown top-level fiel
     assert.equal('defaults' in diskEmptyDefs, false)
   })
 })
+
+test('loadUserSettings distinguishes filesystem read errors from invalid JSON', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    fs.mkdirSync(settingsPath)
+    assert.throws(
+      () => loadUserSettings(dir),
+      (err: unknown) => err instanceof SettingsStoreError && err.code === 'CONFIG_READ_ERROR',
+    )
+  })
+})

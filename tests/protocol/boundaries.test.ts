@@ -198,3 +198,37 @@ test('check-changelog enforces ASD-STE100 Unreleased bullet format and placehold
     fs.rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('check-boundaries enforces downward layering for protocol/bridge and uses word-boundary dst matching', () => {
+  const cleanDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'ok' }),
+    'src/cli/stream.ts': "export const state = 'midstream headstart'\n",
+  })
+  try {
+    const out = execFileSync(process.execPath, [SCRIPT, cleanDir], { encoding: 'utf8' })
+    assert.match(out, /check-boundaries: OK/)
+  } finally {
+    fs.rmSync(cleanDir, { recursive: true, force: true })
+  }
+
+  const badDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'upward' }),
+    'src/protocol/bad.ts': "import { x } from '../cli/args.js'\nexport { x }\n",
+    'src/bridge/bad.ts': "import { y } from '../tui/app.js'\nexport { y }\n",
+  })
+  try {
+    let failed = false
+    let stderr = ''
+    try {
+      execFileSync(process.execPath, [SCRIPT, badDir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      failed = true
+      stderr = String((err as { stderr?: string }).stderr ?? '')
+    }
+    assert.equal(failed, true)
+    assert.match(stderr, /src\/protocol\/bad\.ts:1/)
+    assert.match(stderr, /src\/bridge\/bad\.ts:1/)
+  } finally {
+    fs.rmSync(badDir, { recursive: true, force: true })
+  }
+})

@@ -662,19 +662,50 @@ test('decodeLinuxDevice decodes glibc makedev encodings', () => {
   assert.deepEqual(decodeLinuxDevice(0x1200000a345bcn), { major: 74565, minor: 2748 })
 })
 
-test('test preload isolates DSC_BACKEND_STATE_DIR and cleans it up', () => {
+test('test preload isolates DSC_BACKEND_STATE_DIR, DSH dirs, and default locale then cleans up', () => {
   const script = `import fs from 'node:fs'
 const dir = process.env.DSC_BACKEND_STATE_DIR
 const stat = fs.lstatSync(dir)
-process.stdout.write(JSON.stringify({ dir, mode: stat.mode & 0o777, uid: stat.uid }))
+process.stdout.write(JSON.stringify({
+  dir,
+  dshHome: process.env.DSH_HOME,
+  configDir: process.env.DSH_CLI_CONFIG_DIR,
+  agentsHome: process.env.DSH_AGENTS_HOME,
+  lang: process.env.LANG,
+  lcAll: process.env.LC_ALL ?? null,
+  mode: stat.mode & 0o777,
+  uid: stat.uid,
+}))
 `
   const res = spawnSync(process.execPath, ['--import', SETUP_PRELOAD, '-e', script], {
     encoding: 'utf8',
-    env: { ...process.env, DSC_BACKEND_STATE_DIR: '' },
+    env: {
+      ...process.env,
+      DSC_BACKEND_STATE_DIR: '',
+      DSH_HOME: '',
+      DSH_CLI_CONFIG_DIR: '',
+      DSH_AGENTS_HOME: '',
+      LANG: 'zh_CN.UTF-8',
+      LC_ALL: 'zh_CN.UTF-8',
+    },
   })
   assert.equal(res.status, 0, res.stderr)
-  const parsed = JSON.parse(res.stdout) as { dir: string; mode: number; uid: number }
+  const parsed = JSON.parse(res.stdout) as {
+    dir: string
+    dshHome: string
+    configDir: string
+    agentsHome: string
+    lang: string
+    lcAll: string | null
+    mode: number
+    uid: number
+  }
   assert.ok(parsed.dir.startsWith(realTmp()))
+  assert.ok(parsed.dshHome.startsWith(parsed.dir))
+  assert.ok(parsed.configDir.startsWith(parsed.dir))
+  assert.ok(parsed.agentsHome.startsWith(parsed.dir))
+  assert.equal(parsed.lang, 'C')
+  assert.equal(parsed.lcAll, null)
   assert.equal(parsed.mode, 0o700)
   assert.equal(parsed.uid, process.getuid?.())
   assert.equal(fs.existsSync(parsed.dir), false)

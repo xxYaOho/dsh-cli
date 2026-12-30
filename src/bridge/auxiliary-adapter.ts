@@ -135,24 +135,44 @@ function applyOneEntry(
   const mergedRawConfig: Record<string, unknown> = {
     ...(isPlainObject(fiber.rawConfig) ? fiber.rawConfig : {}),
     model: config.model,
-    ...(config.reasoningEffort !== undefined ? { reasoningEffort: config.reasoningEffort } : {}),
+  }
+  if (config.reasoningEffort !== undefined) {
+    mergedRawConfig.reasoningEffort = config.reasoningEffort
+  } else {
+    delete mergedRawConfig.reasoningEffort
   }
   const candidate = fiber.resolveConfig(mergedRawConfig)
   const oldRefs = collectVolatileRefs(fiber.effectiveConfig)
   const newRefs = collectVolatileRefs(candidate)
   if (oldRefs.size !== newRefs.size) return { ok: false }
 
-  const updates: Array<{ ref: VolatileRef; value: unknown }> = []
+  const updates: Array<{ ref: VolatileRef; prev: unknown; value: unknown }> = []
   for (const [key, oldRef] of oldRefs) {
     const newRef = newRefs.get(key)
     if (!newRef) return { ok: false }
+    const prevValue = oldRef.get()
     const nextValue = newRef.get()
-    if (!isDeepStrictEqual(oldRef.get(), nextValue)) {
-      updates.push({ ref: oldRef, value: nextValue })
+    if (!isDeepStrictEqual(prevValue, nextValue)) {
+      updates.push({ ref: oldRef, prev: prevValue, value: nextValue })
     }
   }
 
-  for (const update of updates) writeVolatile(update.ref, update.value)
+  const appliedUpdates: Array<{ ref: VolatileRef; prev: unknown }> = []
+  try {
+    for (const update of updates) {
+      writeVolatile(update.ref, update.value)
+      appliedUpdates.push({ ref: update.ref, prev: update.prev })
+    }
+  } catch (err) {
+    for (let i = appliedUpdates.length - 1; i >= 0; i -= 1) {
+      try {
+        writeVolatile(appliedUpdates[i]!.ref, appliedUpdates[i]!.prev)
+      } catch {
+        // Best-effort rollback of already-written volatile refs
+      }
+    }
+    throw err
+  }
   fiber.rawConfig = mergedRawConfig
 
   const effectiveModel = (fiber.effectiveConfig as { model?: unknown } | null | undefined)?.model

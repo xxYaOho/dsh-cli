@@ -134,15 +134,25 @@ function hasAnySelection(sel: ModelSelectionOverride): boolean {
   return sel.provider !== undefined || sel.model !== undefined || sel.effort !== undefined
 }
 
-function readRepeatedFlagValue(argv: readonly string[], flag: string): string | undefined {
+function readLastFlagValue(argv: readonly string[], flags: readonly string[]): string | undefined {
   let found: string | undefined
   for (let i = 0; i < argv.length; i += 1) {
-    if (argv[i] === flag) {
+    if (flags.includes(argv[i]!)) {
       const next = argv[i + 1]
       if (next !== undefined && !next.startsWith('-')) found = next
     }
   }
   return found
+}
+
+function resolveEffectiveLegacyPrefsPath(
+  config: LaunchConfig,
+  env: NodeJS.ProcessEnv,
+  home: string,
+): string | undefined {
+  if (config.legacyPrefsPath) return config.legacyPrefsPath
+  if (env.DSH_CLI_CONFIG_DIR?.trim()) return undefined
+  return resolveLegacyPrefsPath(home)
 }
 
 export interface ProviderResolutionInput {
@@ -365,10 +375,9 @@ async function runAuthMode(
   const command = config.authCommand ?? 'login'
   const zh = locale === 'zh'
   const needsWebServer = command === 'login'
-  const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
   const supervisor = new DshSupervisor({
     config: { ...config, enableWebServer: needsWebServer },
-    mcpServers: compiledMcp.servers,
+    mcpServers: {},
     env: options.env,
     keepLogsOnExit: options.keepLogsOnExit,
     enableWebServer: needsWebServer,
@@ -542,18 +551,20 @@ async function runSettingMode(
 ): Promise<RunCliResult> {
   const section = config.settingCommand?.section ?? 'home'
   const home = options.homedir ?? os.homedir()
+  const env = options.env ?? process.env
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
   const loadedProject = loadProjectConfig(config.resolvedCwd)
-  const legacyPrefsPath = config.legacyPrefsPath ?? resolveLegacyPrefsPath(home)
+  const legacyPrefsPath = resolveEffectiveLegacyPrefsPath(config, env, home)
   const loadedUser = loadUserSettings(config.configDir, { legacyPrefsPath })
+  const displayLegacyPrefsPath = legacyPrefsPath ?? resolveLegacyPrefsPath(home)
 
   const pathEntries = buildSettingPathEntries({
     dshHome: config.dshHome,
     agentsHome: config.agentsHome,
     settingsPath: config.settingsPath,
     settingsExists: fs.existsSync(config.settingsPath),
-    legacyPrefsPath,
-    legacyPrefsExists: fs.existsSync(legacyPrefsPath),
+    legacyPrefsPath: displayLegacyPrefsPath,
+    legacyPrefsExists: fs.existsSync(displayLegacyPrefsPath),
     profileManifestPath: path.join(config.dshHome, 'profiles', DSH_CLI_PROFILE_NAME, 'package.json'),
     profileManifestExists: fs.existsSync(
       path.join(config.dshHome, 'profiles', DSH_CLI_PROFILE_NAME, 'package.json'),
@@ -782,8 +793,12 @@ async function runAboutMode(
       controllerRef = null
       const backend = backendRef
       backendRef = null
+      const supervisor = activeSupervisor
+      activeSupervisor = null
       if (backend) {
         await backend.shutdown().catch(() => undefined)
+      } else if (supervisor) {
+        await supervisor.shutdown().catch(() => undefined)
       }
     })().finally(() => {
       resolveDone()
@@ -834,30 +849,30 @@ async function runAboutMode(
   controllerRef = controller
   controller.open()
 
-  void probeCoreVersion(config.dshBin, { env: options.env }).then((coreVersion) => {
-    if (!closed && coreVersion) {
-      controller.setCoreVersion(coreVersion)
-    }
-  })
-
-  const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
-  const supervisor = new DshSupervisor({
-    config: { ...config, enableWebServer: true },
-    mcpServers: compiledMcp.servers,
-    env: options.env,
-    keepLogsOnExit: options.keepLogsOnExit,
-    enableWebServer: true,
-  })
-  activeSupervisor = supervisor
-
-  void supervisor
-    .start()
-    .then(async (backend) => {
-      if (closed) {
-        await backend.shutdown().catch(() => undefined)
-        return
+  try {
+    void probeCoreVersion(config.dshBin, { env: options.env }).then((coreVersion) => {
+      if (!closed && coreVersion) {
+        controller.setCoreVersion(coreVersion)
       }
-      backendRef = backend
+    })
+
+    const supervisor = new DshSupervisor({
+      config: { ...config, enableWebServer: true },
+      mcpServers: {},
+      env: options.env,
+      keepLogsOnExit: options.keepLogsOnExit,
+      enableWebServer: true,
+    })
+    activeSupervisor = supervisor
+
+    void supervisor
+      .start()
+      .then(async (backend) => {
+        if (closed) {
+          await backend.shutdown().catch(() => undefined)
+          return
+        }
+        backendRef = backend
       if (backend.initResult.dshVersion) {
         controller.setCoreVersion(backend.initResult.dshVersion)
       }
@@ -872,11 +887,15 @@ async function runAboutMode(
         }
       }
     })
-    .catch(() => {
-      if (!closed && controller.isOpen) {
-        controller.setAuthState('unavailable')
-      }
-    })
+      .catch(() => {
+        if (!closed && controller.isOpen) {
+          controller.setAuthState('unavailable')
+        }
+      })
+  } catch (err) {
+    await closeAll()
+    throw err
+  }
 
   return {
     exitCode: 0,
@@ -1020,18 +1039,14 @@ export async function runCli(
   }
 
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
-  const legacyPrefsPath = config.legacyPrefsPath ?? resolveLegacyPrefsPath(options.homedir ?? os.homedir())
+  const legacyPrefsPath = resolveEffectiveLegacyPrefsPath(config, parseEnv, options.homedir ?? os.homedir())
   const loadedProject = loadProjectConfig(config.resolvedCwd)
   const cliProvider =
-    readRepeatedFlagValue(argv, '--provider') ?? (parseEnv.DSH_CLI_PROVIDER?.trim() || undefined)
+    readLastFlagValue(argv, ['--provider']) ?? (parseEnv.DSH_CLI_PROVIDER?.trim() || undefined)
   const cliModel =
-    readRepeatedFlagValue(argv, '--model') ??
-    readRepeatedFlagValue(argv, '-m') ??
-    (parseEnv.DSH_CLI_MODEL?.trim() || undefined)
+    readLastFlagValue(argv, ['--model', '-m']) ?? (parseEnv.DSH_CLI_MODEL?.trim() || undefined)
   const cliEffort =
-    readRepeatedFlagValue(argv, '--effort') ??
-    readRepeatedFlagValue(argv, '-e') ??
-    (parseEnv.DSH_CLI_EFFORT?.trim() || undefined)
+    readLastFlagValue(argv, ['--effort', '-e']) ?? (parseEnv.DSH_CLI_EFFORT?.trim() || undefined)
   const cliOverride: ModelSelectionOverride = {
     ...(cliProvider !== undefined ? { provider: cliProvider } : {}),
     ...(cliModel !== undefined ? { model: cliModel } : {}),
