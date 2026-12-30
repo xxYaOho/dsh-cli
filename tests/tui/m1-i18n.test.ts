@@ -72,6 +72,7 @@ test('onboarding: default LANG=C locale renders English with zero CJK and zero c
   const app = new DshOnboardingApp({
     engine,
     terminal: mt,
+    locale: 'en',
     openUrl: async () => true,
   })
   try {

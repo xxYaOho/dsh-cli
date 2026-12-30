@@ -695,7 +695,7 @@ test('bang shell: disconnect clears pending shell context', async () => {
     h.engine.simulateDisconnect({ reason: 'test disconnect' })
     assert.equal(internal.pendingShellContext.length, 0)
     assert.equal(internal.droppedShellContextCount, 0)
-    assert.ok(transcriptPlain(h.app).includes('后端连接已断开'))
+    assert.ok(transcriptPlain(h.app).includes('Backend connection lost'))
   } finally {
     await h.app.dispose()
   }

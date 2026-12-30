@@ -7,6 +7,7 @@ import type {
 import { extractImageReferenceIndexes, imagePlaceholder } from '../../protocol/image-refs.js'
 import type { TranscriptContainer } from '../renderers.js'
 import { getQuoteCopy } from '../quote-copy.js'
+import { createTuiCopy } from '../tui-copy.js'
 import { scanImagePathSpans, type ImagePathRewriteResult } from '../image-input.js'
 import type { UiLocale } from '../../protocol/locale.js'
 import type { SessionScopedController } from './session-controller.js'
@@ -31,9 +32,11 @@ export class ImageDraftController implements SessionScopedController {
   private nextImageNumber = 1
   private imagePathsExpanded = false
   private readonly host: ImageControllerHost
+  private readonly t: ReturnType<typeof createTuiCopy>
 
   constructor(host: ImageControllerHost) {
     this.host = host
+    this.t = createTuiCopy(host.locale)
   }
 
   get isImagePathsExpanded(): boolean {
@@ -71,16 +74,12 @@ export class ImageDraftController implements SessionScopedController {
 
   blockedImageNotice(): string {
     const status = this.host.getStatus()
-    return [
-      `当前模型 ${status.provider}/${status.model} 不支持图片输入，已拦截发送并保留草稿。`,
-      '请切换到支持图片的模型；若该服务商实际支持图片，可在 settings.json 中为服务商或模型设置 "multimodal": true（高级用法可用 "defaultInput"/"input" 数组），',
-      '自定义路由可加 --multimodal（高级用法可用 --default-input text,image 或 --input text,image）。',
-    ].join('')
+    return this.t('app.imageBlockedNotice', { model: `${status.provider}/${status.model}` })
   }
 
-  notifyImagesBlocked(hint: string): void {
+  notifyImagesBlocked(hint?: string): void {
     this.host.appendNotice(this.blockedImageNotice())
-    this.host.setHint(hint)
+    this.host.setHint(hint ?? this.t('app.imageBlockedDraftHint'))
     this.host.scheduleRender()
   }
 
@@ -104,12 +103,12 @@ export class ImageDraftController implements SessionScopedController {
     return extractImageReferenceIndexes(text).some((index) => this.draftImageIndexes.has(index))
   }
 
-  imagesBlockedForCurrentModel(text: string, hint = '当前模型不支持图片输入 · 已保留草稿'): boolean {
+  imagesBlockedForCurrentModel(text: string, hint?: string): boolean {
     if (this.currentModelAcceptsImages()) return false
     if (!this.hasDraftImageReference(text) && scanImagePathSpans(text, this.imageScanOptions()).length === 0) {
       return false
     }
-    this.notifyImagesBlocked(hint)
+    this.notifyImagesBlocked(hint ?? this.t('app.imageBlockedDraftHint'))
     return true
   }
 
@@ -183,7 +182,7 @@ export class ImageDraftController implements SessionScopedController {
         const draftList = editorDrafts
           .map((index) => `${imagePlaceholder(index)} ${this.imageCatalog.get(index) ?? ''}`)
           .join(' · ')
-        this.host.appendNotice(`草稿图片原始路径: ${draftList}`)
+        this.host.appendNotice(this.t('app.draftImagePathsNotice', { list: draftList }))
       }
     }
     this.host.refreshQuoteOriginals()
@@ -192,8 +191,8 @@ export class ImageDraftController implements SessionScopedController {
         ? copy('toggleExpanded')
         : copy('toggleCollapsed')
       : this.imagePathsExpanded
-        ? '已展开图片原始路径 · Ctrl+O 收起'
-        : '已收起图片原始路径 · Ctrl+O 展开'
+        ? this.t('app.imagePathsExpandedHint')
+        : this.t('app.imagePathsCollapsedHint')
     this.host.setHint(hint)
     this.host.scheduleRender()
   }

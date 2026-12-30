@@ -24,6 +24,7 @@ function makeTurn(turnId: string, steps: ProcessStep[], userText = 'request'): P
 function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
   const state = { turns, running: false, closeCalls: 0, cols, rows }
   const panel = new SidebarPanel({
+    locale: 'en',
     getTurns: () => state.turns,
     isRunning: () => state.running,
     getRows: () => state.rows,

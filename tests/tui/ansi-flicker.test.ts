@@ -94,6 +94,7 @@ async function createHarness(opts: {
     terminal: mt,
     presetFiles: ['src/index.ts', 'src/tui/app.ts', 'README.md'],
     ...opts.appOptions,
+    locale: opts.appOptions?.locale ?? 'en',
   })
 
   const captured: string[] = []
@@ -585,7 +586,7 @@ test('State machine: Esc/Ctrl+C cancel running only, cancelling anti-reentry, id
     cols: 80,
     rows: 24,
     driver: slowDriver,
-    appOptions: { onRequestExit: () => { exitRequests++ } },
+    appOptions: { onRequestExit: () => { exitRequests++ }, locale: 'zh' },
   })
   const origCancel = h.engine.cancelTurn.bind(h.engine)
   h.engine.cancelTurn = async (params) => {
@@ -665,7 +666,7 @@ test('State machine: running Ctrl+C never exits; Esc during pending approval/que
 })
 
 test('Session lifecycle: /new appends divider keeping scrollback; /clear calls createSession and resets banner', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   let createCalls = 0
   const origCreate = h.engine.createSession.bind(h.engine)
   h.engine.createSession = async (params) => {
@@ -720,7 +721,7 @@ test('Commands & prefs: /resume truncation, /models & /effort overlays, /status 
     cols: 100,
     rows: 30,
     engineOptions: { initialHistory: { 'resume-me': makeHistoryTurns(25) } },
-    appOptions: { onSavePrefs: () => { savedPrefs++ } },
+    appOptions: { onSavePrefs: () => { savedPrefs++ }, locale: 'zh' },
   })
   try {
     await h.app.submitPrompt('/resume')
@@ -923,7 +924,7 @@ test('Disconnect: pending card closed, focus and idle restored, error and log pa
 })
 
 test('Benign RPC error containing "closed" does not trigger permanent disconnect', async () => {
-  const h = await createHarness({ cols: 80, rows: 24 })
+  const h = await createHarness({ cols: 80, rows: 24, appOptions: { locale: 'zh' } })
   try {
     h.engine.getMcpStatus = async () => {
       throw new Error('MCP transport stream closed remotely')
@@ -938,7 +939,7 @@ test('Benign RPC error containing "closed" does not trigger permanent disconnect
 })
 
 test('Idle /pro autocomplete renders visible dropdown inside DshTuiApp, bottom-dock pins input, and /mode switches preset with new session', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   try {
     // Bottom-dock layout fills viewport height (30 rows) with a fixed two-row status bar at bottom
     const initialLines = screenPlainFromTui(h.app)
@@ -1464,7 +1465,7 @@ test('Kitty key release events do not trigger accidental exit, double zoom toggl
   const h = await createHarness({
     cols: 80,
     rows: 24,
-    appOptions: { onRequestExit: () => { exitRequests++ } },
+    appOptions: { onRequestExit: () => { exitRequests++ }, locale: 'zh' },
   })
   try {
     // Single Ctrl+C press + Kitty key release must only show hint, never exit
@@ -1662,7 +1663,7 @@ test('AltScreen stream order & barriers: A -> thinking T -> B lands as A -> proc
 })
 
 test('AltScreen local cancel, send failure and running /status /mode flush pending deltas before terminal writes and never rebuild late blocks', async () => {
-  const h = await createHarness({ cols: 100, rows: 30 })
+  const h = await createHarness({ cols: 100, rows: 30, appOptions: { locale: 'zh' } })
   try {
     // 1) requestCancelTurn local fallback (!res.cancelled) flushes buffered delta before closing segment
     h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'local-cancel-turn' })
@@ -1863,6 +1864,7 @@ test('prefs save failure surfaces visible notice instead of silent catch (MINOR)
     cols: 100,
     rows: 30,
     appOptions: {
+      locale: 'zh',
       onSavePrefs: async () => {
         throw new Error('disk full simulate')
       },
@@ -1885,6 +1887,7 @@ test('prefs save synchronous throw also surfaces save-failure notice (gate NON-B
     cols: 100,
     rows: 30,
     appOptions: {
+      locale: 'zh',
       onSavePrefs: () => {
         throw new Error('sync disk read-only')
       },

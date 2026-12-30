@@ -1,5 +1,7 @@
 import type { HistoryMessage } from '../clipboard.js'
 import type { SteerMessageStatus, UserMessageBlock } from '../renderers.js'
+import { createTuiCopy } from '../tui-copy.js'
+import type { UiLocale } from '../../protocol/locale.js'
 import type { SessionScopedController } from './session-controller.js'
 
 export interface SteerRecord {
@@ -23,6 +25,7 @@ const STEER_TRANSITIONS: Record<SteerMessageStatus, readonly SteerMessageStatus[
 export const ACTIVE_STEER_STATES: readonly SteerMessageStatus[] = ['submitting', 'pending', 'received', 'requeued']
 
 export interface SteerTrackerHost {
+  locale: UiLocale
   getSessionHistory(): HistoryMessage[]
   setHint(text: string | null): void
   scheduleRender(): void
@@ -32,9 +35,11 @@ export class SteerTracker implements SessionScopedController {
   readonly records: SteerRecord[] = []
   readonly recordsByMessageId = new Map<string, SteerRecord>()
   private readonly host: SteerTrackerHost
+  private readonly t: ReturnType<typeof createTuiCopy>
 
   constructor(host: SteerTrackerHost) {
     this.host = host
+    this.t = createTuiCopy(host.locale)
   }
 
   createRecord(text: string, messageId: string): SteerRecord {
@@ -54,15 +59,15 @@ export class SteerTracker implements SessionScopedController {
   updateHint(preferred: SteerMessageStatus): void {
     const active = this.records.filter((record) => ACTIVE_STEER_STATES.includes(record.state))
     if (active.some((record) => record.state === 'submitting' || record.state === 'pending')) {
-      this.host.setHint('已插话 · 当前步骤结束后生效')
+      this.host.setHint(this.t('app.steerHintActive'))
     } else if (active.some((record) => record.state === 'requeued')) {
-      this.host.setHint('插话已退回队列 · 等待下一步')
+      this.host.setHint(this.t('steer.requeued'))
     } else if (active.some((record) => record.state === 'received')) {
-      this.host.setHint('插话已接收 · 准备进入下一步')
+      this.host.setHint(this.t('steer.received'))
     } else if (preferred === 'claimed') {
-      this.host.setHint('插话已读取')
+      this.host.setHint(this.t('steer.claimed'))
     } else if (preferred === 'discarded') {
-      this.host.setHint('插话未读取 · 已取消')
+      this.host.setHint(this.t('steer.discarded'))
     } else if (preferred === 'failed') {
       this.host.setHint(null)
     }

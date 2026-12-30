@@ -59,7 +59,7 @@ async function createHarness(options: HarnessOptions = {}) {
   const app = new DshTuiApp(engine, init, session, {
     version: '0.1.0',
     terminal: mt,
-    ...(options.locale ? { locale: options.locale } : {}),
+    locale: options.locale ?? 'en',
     ...(options.homeDir ? { homeDir: options.homeDir } : {}),
     ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     readClipboard: options.clipboard ?? (() => ''),

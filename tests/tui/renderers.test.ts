@@ -133,7 +133,7 @@ test('computeMutableBandBudget exhaustive terminalRows 2..40 across card/editor/
 })
 
 test('renderScrollToEndIndicator returns a compact themed label without hardcoded dark background', () => {
-  const raw = renderScrollToEndIndicator()
+  const raw = renderScrollToEndIndicator('en')
   assert.equal(typeof raw, 'string')
   assert.ok(!raw.includes('\n') && !raw.includes('\r'), 'indicator is a single-line label')
   const plain = stripTerminalSequences(raw)
@@ -411,8 +411,8 @@ test('StatusBar stays two rows, hides unavailable usage, degrades by priority an
   assert.equal(formatContextLabel(status), 'ctx --')
   assert.equal(formatPlanLabel({ ...status, planMode: false }), '')
 
-  assertWidths(new StatusDetailView(status, init).render(40), 40, 'statusDetail')
-  const mcpLines = new McpStatusView(init.mcpServers).render(120).map(stripTerminalSequences).join('\n')
+  assertWidths(new StatusDetailView(status, init, 'en').render(40), 40, 'statusDetail')
+  const mcpLines = new McpStatusView(init.mcpServers, 'en').render(120).map(stripTerminalSequences).join('\n')
   assert.ok(mcpLines.includes('credential not ready'), 'MCP lastError surfaced')
 })
 

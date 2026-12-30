@@ -42,6 +42,7 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     rows,
   }
   const panel = new SidebarPanel({
+    locale: 'en',
     getTurns: () => state.turns,
     isRunning: () => state.running,
     getRows: () => state.rows,

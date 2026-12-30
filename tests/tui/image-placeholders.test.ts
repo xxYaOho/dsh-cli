@@ -38,6 +38,7 @@ interface HarnessOptions {
   root: string
   cols?: number
   rows?: number
+  locale?: 'en' | 'zh'
   engineOptions?: MockEngineOptions
   resume?: { sessionId: string; maxRecentTurns?: number }
 }
@@ -56,6 +57,7 @@ async function createHarness(options: HarnessOptions) {
   const app = new DshTuiApp(engine, init, session, {
     version: '0.1.0',
     terminal: mt,
+    locale: options.locale ?? 'en',
     homeDir: options.root,
     readClipboard: () => '',
     writeClipboard: () => true,
@@ -312,7 +314,7 @@ test('text-only model blocks image paths with guidance and preserves draft until
       models: [{ id: 'seer', name: 'Seer', inputModalities: ['text', 'image'] }],
     },
   ]
-  const h = await createHarness({ root: fixture.root, engineOptions: { providers } })
+  const h = await createHarness({ root: fixture.root, locale: 'zh', engineOptions: { providers } })
   try {
     const rawDraft = `看看 ${fixture.shot} 这里`
     await h.app.submitPrompt(rawDraft)
@@ -488,7 +490,7 @@ test('history recall and unavailable quote capture keep placeholders consistent 
 test('Ctrl+O exposes draft image paths while the editor keeps placeholders', async () => {
   const fixture = makeFixture()
   const escapedShot = fixture.shot.replace(/ /g, '\\ ')
-  const h = await createHarness({ root: fixture.root })
+  const h = await createHarness({ root: fixture.root, locale: 'zh' })
   try {
     h.app.editor.handleInput(`\x1b[200~${escapedShot}\x1b[201~`)
     assert.equal(h.app.editor.getText(), '[image-1]')
@@ -561,7 +563,7 @@ test('live pasted placeholder on a text-only model is blocked and keeps its numb
     { id: 'vision', displayName: 'Vision', models: [{ id: 'seer', name: 'Seer', inputModalities: ['text', 'image'] }] },
   ]
   const escapedShot = fixture.shot.replace(/ /g, '\\ ')
-  const h = await createHarness({ root: fixture.root, engineOptions: { providers } })
+  const h = await createHarness({ root: fixture.root, locale: 'zh', engineOptions: { providers } })
   try {
     h.app.editor.handleInput(`\x1b[200~看看 ${escapedShot}\x1b[201~`)
     assert.equal(h.app.editor.getText(), '看看 [image-1]')

@@ -26,9 +26,7 @@ import {
   type McpServerStatus,
   type ModelEffortPreviewMap,
   type ModelEffortPreviewTarget,
-  type ModelInputModality,
   type QuoteReference,
-  type QuoteSourceKind,
   type ReasoningEffortOption,
   type RuntimeInitResult,
   type SessionCreateResult,
@@ -102,7 +100,8 @@ import {
   showWorktreeSelector,
   type SelectOverlayController,
 } from './overlays.js'
-import { editorTheme, inferAppearanceFromBackground, semantic, type AppAppearance } from './theme.js'
+import { editorTheme, inferAppearanceFromBackground, type AppAppearance } from './theme.js'
+import { createTuiCopy, resolveBuiltinModeDisplay, type TuiCopy } from './tui-copy.js'
 import { resumeSessionWithReclaim } from '../cli/session-lock.js'
 
 export interface SavePrefsPayload {
@@ -245,6 +244,9 @@ export class DshTuiApp {
   private readonly steerTracker: SteerTracker
   private readonly localShell: LocalShellController
   private sessionSwitching = false
+  private sessionEpoch = 0
+  private overlayRequestSeq = 0
+  private readonly t: TuiCopy
   private readonly deferredMainOps: DeferredMainOp[] = []
   private readonly unsubscribeEvent: () => void
   private readonly unsubscribeDisconnect: () => void
@@ -261,6 +263,7 @@ export class DshTuiApp {
     this.options = options
     this.dshHome = options.dshHome
     this.locale = options.locale ?? detectTerminalLocale()
+    this.t = createTuiCopy(this.locale)
     this.shellEnv = options.shellEnv ?? process.env
     this.currentSessionId = initialSession.sessionId
     this.currentStatus = { ...initialSession.status }
@@ -372,6 +375,7 @@ export class DshTuiApp {
       scheduleRender: () => this.scheduleRender(),
     })
     this.steerTracker = new SteerTracker({
+      locale: this.locale,
       getSessionHistory: () => this.sessionHistory,
       setHint: (text) => this.hintBar.setHint(text),
       scheduleRender: () => this.scheduleRender(),
@@ -433,7 +437,7 @@ export class DshTuiApp {
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
       skills: this.skillsCatalog,
-      locale: options.locale ?? detectTerminalLocale(),
+      locale: this.locale,
       ...(options.presetFiles ? { presetFiles: options.presetFiles } : {}),
     })
     this.editor.setAutocompleteProvider(this.autocompleteProvider)
@@ -593,6 +597,8 @@ export class DshTuiApp {
   async dispose(): Promise<void> {
     if (this.disposed) return
     this.disposed = true
+    this.sessionEpoch += 1
+    this.overlayRequestSeq += 1
     this.insertChordArmedAt = null
     if (this.hintTimer) clearTimeout(this.hintTimer)
     if (this.spinnerTimer) clearInterval(this.spinnerTimer)
@@ -902,7 +908,7 @@ export class DshTuiApp {
           },
           { locale: this.locale },
         )
-        this.dispatchMainOp({ kind: 'card', card, hint: '审批待处理 · Esc 取消轮次' })
+        this.dispatchMainOp({ kind: 'card', card, hint: this.t('app.approvalPendingHint') })
         this.scheduleRender()
         break
       }
@@ -926,7 +932,7 @@ export class DshTuiApp {
           },
           { locale: this.locale },
         )
-        this.dispatchMainOp({ kind: 'card', card, hint: '问卷待回答 · Esc 取消轮次' })
+        this.dispatchMainOp({ kind: 'card', card, hint: this.t('app.questionPendingHint') })
         this.scheduleRender()
         break
       }
@@ -951,9 +957,12 @@ export class DshTuiApp {
         this.settleLocalTurn(event.reason, event.metrics)
         this.hintBar.setHint(null)
         if (event.reason === 'cancelled') {
-          this.dispatchMainOp({ kind: 'notice', text: '本轮已取消' })
+          this.dispatchMainOp({ kind: 'notice', text: this.t('app.turnCancelled') })
         } else if (event.reason === 'error') {
-          this.dispatchMainOp({ kind: 'error', text: `本轮出错: ${event.error ?? '未知错误'}` })
+          this.dispatchMainOp({
+            kind: 'error',
+            text: this.t('app.turnError', { message: event.error ?? this.t('app.unknownError') }),
+          })
         }
         this.applyBudget()
         this.scheduleRender()
@@ -1068,11 +1077,14 @@ export class DshTuiApp {
       this.activeOverlay = null
       overlay.close()
     }
-    this.hintBar.setHint('后端已断开')
+    this.hintBar.setHint(this.t('app.backendDisconnectedHint'))
     const codePart = info.code !== undefined && info.code !== null ? ` (exit=${info.code}${info.signal ? `, ${info.signal}` : ''})` : ''
-    this.dispatchMainOp({ kind: 'error', text: `后端连接已断开: ${info.reason}${codePart}` })
+    this.dispatchMainOp({
+      kind: 'error',
+      text: this.t('app.backendDisconnectedError', { reason: info.reason, code: codePart }),
+    })
     if (info.logPath) {
-      this.dispatchMainOp({ kind: 'notice', text: `日志: ${info.logPath}` })
+      this.dispatchMainOp({ kind: 'notice', text: this.t('app.logPathNotice', { path: info.logPath }) })
     }
     this.drawer.markDirty()
     this.scheduleRender()
@@ -1087,7 +1099,7 @@ export class DshTuiApp {
       this.handleDisconnect({ reason: message })
       return
     }
-    this.dispatchMainOp({ kind: 'error', text: `操作失败: ${message}` })
+    this.dispatchMainOp({ kind: 'error', text: this.t('app.rpcFailed', { message }) })
     this.scheduleRender()
   }
 
@@ -1099,7 +1111,9 @@ export class DshTuiApp {
     if (insertShortcut !== undefined) return insertShortcut
 
     if (matchesKey(data, 'ctrl+o') || data === '\x0f') {
-      this.imageController.toggleImagePaths()
+      if (this.canUseNonModalShortcut()) {
+        this.imageController.toggleImagePaths()
+      }
       return { consume: true }
     }
 
@@ -1131,7 +1145,9 @@ export class DshTuiApp {
     }
 
     if (matchesKey(data, 'shift+tab')) {
-      void this.cyclePermissionPreset()
+      if (this.canUseNonModalShortcut()) {
+        void this.cyclePermissionPreset()
+      }
       return { consume: true }
     }
 
@@ -1209,7 +1225,7 @@ export class DshTuiApp {
         return { consume: true }
       }
       this.lastCtrlCAt = now
-      this.hintBar.setHint('再按一次 Ctrl+C 退出')
+      this.hintBar.setHint(this.t('app.ctrlCAgainHint'))
       if (this.hintTimer) clearTimeout(this.hintTimer)
       this.hintTimer = setTimeout(() => {
         this.hintBar.setHint(null)
@@ -1221,6 +1237,17 @@ export class DshTuiApp {
     }
 
     return undefined
+  }
+
+  private canUseNonModalShortcut(): boolean {
+    return (
+      !this.disposed &&
+      !this.aboutActive &&
+      this.activeOverlay === null &&
+      !this.localShell.hasViewer &&
+      !this.drawerActive &&
+      !this.hasActiveCard()
+    )
   }
 
   private canUseInsertShortcut(): boolean {
@@ -1282,6 +1309,7 @@ export class DshTuiApp {
     this.scheduleRender()
     try {
       const res = await this.engine.cancelTurn({ sessionId: this.currentSessionId })
+      if (this.disposed) return
       if (!res.cancelled && this.runningState) {
         this.settleLocalTurn('cancelled')
         this.hintBar.setHint(null)
@@ -1289,6 +1317,7 @@ export class DshTuiApp {
         this.flushNextQueuedTurn()
       }
     } catch (err) {
+      if (this.disposed) return
       this.cancellingState = false
       this.appendRpcFailure(err)
     }
@@ -1457,12 +1486,12 @@ export class DshTuiApp {
   private async enqueueOrDispatchTurn(item: FollowUpItem): Promise<void> {
     if (!item.text) return
     if (item.images.length > 0 && !this.imageController.currentModelAcceptsImages()) {
-      this.imageController.notifyImagesBlocked('当前模型不支持图片输入 · 未发送')
+      this.imageController.notifyImagesBlocked(this.t('app.imageBlockedUnsentHint'))
       return
     }
     if (this.runningState || this.cancellingState) {
       this.followUpQueue.push(item)
-      this.hintBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
+      this.hintBar.setHint(this.t('app.queuedFollowUpsHint', { count: this.followUpQueue.length }))
       this.scheduleRender()
       return
     }
@@ -1633,7 +1662,7 @@ export class DshTuiApp {
     const next = this.followUpQueue.shift()
     if (!next) return
     if (this.followUpQueue.length > 0) {
-      this.hintBar.setHint(`已排队 ${this.followUpQueue.length} 条后续消息`)
+      this.hintBar.setHint(this.t('app.queuedFollowUpsHint', { count: this.followUpQueue.length }))
     } else {
       this.hintBar.setHint(null)
     }
@@ -1641,7 +1670,7 @@ export class DshTuiApp {
   }
 
   private async runBuiltinCommand(name: BuiltinName, args: string): Promise<void> {
-    const locale = this.options.locale ?? detectTerminalLocale()
+    const locale = this.locale
     switch (name) {
       case 'models': {
         if (args) {
@@ -1649,6 +1678,9 @@ export class DshTuiApp {
           if (provider && model) await this.applyModelChoice(provider, model)
           return
         }
+        if (this.disposed || this.sessionSwitching) return
+        const expectedEpoch = this.sessionEpoch
+        const expectedReqSeq = ++this.overlayRequestSeq
         const targets: ModelEffortPreviewTarget[] = []
         for (const provider of this.initResult.providers) {
           for (const model of provider.models) {
@@ -1672,21 +1704,22 @@ export class DshTuiApp {
             effortPreviews = this.buildFallbackEffortPreviews()
           }
         }
-        this.activeOverlay = showModelSelector(
-          this.tui,
-          this.initResult,
-          this.currentStatus,
-          (choice) => {
-            this.activeOverlay = null
-            void this.applyModelChoice(choice.provider, choice.model, choice.effort)
-          },
-          () => {
-            this.activeOverlay = null
-          },
-          locale,
-          effortPreviews === undefined ? undefined : { effortPreviews },
+        this.mountActiveOverlay(expectedEpoch, expectedReqSeq, () =>
+          showModelSelector(
+            this.tui,
+            this.initResult,
+            this.currentStatus,
+            (choice) => {
+              this.activeOverlay = null
+              void this.applyModelChoice(choice.provider, choice.model, choice.effort)
+            },
+            () => {
+              this.activeOverlay = null
+            },
+            locale,
+            effortPreviews === undefined ? undefined : { effortPreviews },
+          ),
         )
-        this.scheduleRender()
         return
       }
       case 'effort': {
@@ -1694,22 +1727,23 @@ export class DshTuiApp {
           await this.applyEffortChoice(args)
           return
         }
+        if (this.disposed || this.sessionSwitching) return
         const efforts = this.resolveEffortOptions()
-        const effortCtrl = showEffortSelector(
-          this.tui,
-          efforts,
-          this.currentStatus.effort,
-          (effortId) => {
-            this.activeOverlay = null
-            void this.applyEffortChoice(effortId)
-          },
-          () => {
-            this.activeOverlay = null
-          },
-          locale,
+        this.mountActiveOverlay(this.sessionEpoch, ++this.overlayRequestSeq, () =>
+          showEffortSelector(
+            this.tui,
+            efforts,
+            this.currentStatus.effort,
+            (effortId) => {
+              this.activeOverlay = null
+              void this.applyEffortChoice(effortId)
+            },
+            () => {
+              this.activeOverlay = null
+            },
+            locale,
+          ),
         )
-        this.activeOverlay = effortCtrl
-        this.scheduleRender()
         return
       }
       case 'mode': {
@@ -1717,20 +1751,22 @@ export class DshTuiApp {
           await this.switchAgentMode(args.trim())
           return
         }
-        this.activeOverlay = showModeSelector(
-          this.tui,
-          this.resolveModes(),
-          this.currentStatus.mode ?? 'standard',
-          (modeId) => {
-            this.activeOverlay = null
-            void this.switchAgentMode(modeId)
-          },
-          () => {
-            this.activeOverlay = null
-          },
-          locale,
+        if (this.disposed || this.sessionSwitching) return
+        this.mountActiveOverlay(this.sessionEpoch, ++this.overlayRequestSeq, () =>
+          showModeSelector(
+            this.tui,
+            this.resolveModes(),
+            this.currentStatus.mode ?? 'standard',
+            (modeId) => {
+              this.activeOverlay = null
+              void this.switchAgentMode(modeId)
+            },
+            () => {
+              this.activeOverlay = null
+            },
+            locale,
+          ),
         )
-        this.scheduleRender()
         return
       }
       case 'permission': {
@@ -1738,39 +1774,46 @@ export class DshTuiApp {
           await this.applyPermissionChoice(args)
           return
         }
-        this.activeOverlay = showPermissionSelector(
-          this.tui,
-          this.initResult.permissions,
-          this.currentStatus.permission,
-          (preset) => {
-            this.activeOverlay = null
-            void this.applyPermissionChoice(preset)
-          },
-          () => {
-            this.activeOverlay = null
-          },
-          locale,
-        )
-        this.scheduleRender()
-        return
-      }
-      case 'worktree': {
-        try {
-          const list = await this.engine.listWorktrees({ sessionId: this.currentSessionId })
-          this.activeOverlay = showWorktreeSelector(
+        if (this.disposed || this.sessionSwitching) return
+        this.mountActiveOverlay(this.sessionEpoch, ++this.overlayRequestSeq, () =>
+          showPermissionSelector(
             this.tui,
-            list,
-            (action, wtName) => {
+            this.initResult.permissions,
+            this.currentStatus.permission,
+            (preset) => {
               this.activeOverlay = null
-              void this.runWorktree(action, wtName)
+              void this.applyPermissionChoice(preset)
             },
             () => {
               this.activeOverlay = null
             },
             locale,
+          ),
+        )
+        return
+      }
+      case 'worktree': {
+        if (this.disposed || this.sessionSwitching) return
+        const expectedEpoch = this.sessionEpoch
+        const expectedReqSeq = ++this.overlayRequestSeq
+        try {
+          const list = await this.engine.listWorktrees({ sessionId: this.currentSessionId })
+          this.mountActiveOverlay(expectedEpoch, expectedReqSeq, () =>
+            showWorktreeSelector(
+              this.tui,
+              list,
+              (action, wtName) => {
+                this.activeOverlay = null
+                void this.runWorktree(action, wtName)
+              },
+              () => {
+                this.activeOverlay = null
+              },
+              locale,
+            ),
           )
-          this.scheduleRender()
         } catch (err) {
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.appendRpcFailure(err)
         }
         return
@@ -1780,24 +1823,29 @@ export class DshTuiApp {
           await this.resumeById(args)
           return
         }
+        if (this.disposed || this.sessionSwitching) return
+        const expectedEpoch = this.sessionEpoch
+        const expectedReqSeq = ++this.overlayRequestSeq
         try {
           const list = await this.engine.listSessions()
           // Subagent child sessions are internal workspaces of a parent turn; hide them from resume.
           const sessions = list.sessions.filter((item) => item.origin !== 'subagent')
-          this.activeOverlay = showResumeSelector(
-            this.tui,
-            sessions,
-            (id) => {
-              this.activeOverlay = null
-              void this.resumeById(id)
-            },
-            () => {
-              this.activeOverlay = null
-            },
-            locale,
+          this.mountActiveOverlay(expectedEpoch, expectedReqSeq, () =>
+            showResumeSelector(
+              this.tui,
+              sessions,
+              (id) => {
+                this.activeOverlay = null
+                void this.resumeById(id)
+              },
+              () => {
+                this.activeOverlay = null
+              },
+              locale,
+            ),
           )
-          this.scheduleRender()
         } catch (err) {
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.appendRpcFailure(err)
         }
         return
@@ -1806,36 +1854,46 @@ export class DshTuiApp {
       case 'clear':
         await this.createFreshSession(name === 'clear')
         return
-      case 'compact':
+      case 'compact': {
+        if (this.disposed || this.sessionSwitching) return
+        const expectedEpoch = this.sessionEpoch
         try {
           const res = await this.engine.compactSession({ sessionId: this.currentSessionId })
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.flushPendingAssistantStream()
-          this.transcript.appendNotice(res.compacted ? '上下文已压缩' : '当前无需压缩上下文')
+          this.transcript.appendNotice(res.compacted ? this.t('app.compactDone') : this.t('app.compactNoop'))
           this.scheduleRender()
         } catch (err) {
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.appendRpcFailure(err)
         }
         return
+      }
       case 'status':
       case 'context':
         this.flushPendingAssistantStream()
-        this.transcript.appendView(new StatusDetailView(this.currentStatus, this.initResult))
+        this.transcript.appendView(new StatusDetailView(this.currentStatus, this.initResult, this.locale))
         this.scheduleRender()
         return
-      case 'mcp':
+      case 'mcp': {
+        if (this.disposed || this.sessionSwitching) return
+        const expectedEpoch = this.sessionEpoch
         try {
           const restartMatch = /^restart\s+(\S+)$/i.exec(args.trim())
           const res = restartMatch?.[1]
             ? await this.engine.getMcpStatus({ restart: restartMatch[1] })
             : await this.engine.getMcpStatus()
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.mcpServers = res.servers
           this.flushPendingAssistantStream()
-          this.transcript.appendView(new McpStatusView(this.mcpServers))
+          this.transcript.appendView(new McpStatusView(this.mcpServers, this.locale))
           this.scheduleRender()
         } catch (err) {
+          if (!this.isCurrentSessionOp(expectedEpoch)) return
           this.appendRpcFailure(err)
         }
         return
+      }
       case 'plan':
         await this.togglePlanMode()
         return
@@ -1892,43 +1950,85 @@ export class DshTuiApp {
     return previews
   }
 
+  private isCurrentSessionOp(expectedEpoch: number): boolean {
+    return !this.disposed && !this.sessionSwitching && expectedEpoch === this.sessionEpoch
+  }
+
+  private mountActiveOverlay(
+    expectedEpoch: number,
+    expectedReqSeq: number,
+    factory: () => SelectOverlayController,
+  ): boolean {
+    if (
+      this.disposed ||
+      this.aboutActive ||
+      this.sessionSwitching ||
+      expectedEpoch !== this.sessionEpoch ||
+      expectedReqSeq !== this.overlayRequestSeq
+    ) {
+      return false
+    }
+    if (this.activeOverlay) {
+      const previous = this.activeOverlay
+      this.activeOverlay = null
+      previous.close()
+    }
+    this.activeOverlay = factory()
+    this.scheduleRender()
+    return true
+  }
+
   private async applyModelChoice(provider: string, model: string, effort?: string): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
+    const sessionId = this.currentSessionId
     try {
-      const res = await this.engine.setModel({ sessionId: this.currentSessionId, provider, model })
+      const res = await this.engine.setModel({ sessionId, provider, model })
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.currentStatus = { ...res.status }
       this.lastModelEfforts = { provider, model, efforts: res.efforts }
       if (effort !== undefined && res.efforts.some((e) => e.id === effort)) {
-        const effRes = await this.engine.setEffort({ sessionId: this.currentSessionId, effort })
+        const effRes = await this.engine.setEffort({ sessionId, effort })
+        if (!this.isCurrentSessionOp(expectedEpoch)) return
         this.currentStatus = { ...effRes.status }
       }
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
       this.maybeSavePrefs({ provider: this.currentStatus.provider, model: this.currentStatus.model, effort: this.currentStatus.effort })
     } catch (err) {
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.appendRpcFailure(err)
     }
   }
 
   private async applyEffortChoice(effort: string): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
     try {
       const res = await this.engine.setEffort({ sessionId: this.currentSessionId, effort })
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.currentStatus = { ...res.status }
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
       this.maybeSavePrefs({ effort })
     } catch (err) {
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.appendRpcFailure(err)
     }
   }
 
   private async applyPermissionChoice(preset: string): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
     try {
       const res = await this.engine.setPermission({ sessionId: this.currentSessionId, preset })
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.currentStatus = { ...res.status }
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
       this.maybeSavePrefs({ permission: preset })
     } catch (err) {
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.appendRpcFailure(err)
     }
   }
@@ -1938,7 +2038,7 @@ export class DshTuiApp {
     const onFailure = (err: unknown): void => {
       if (this.disposed) return
       const message = err instanceof Error ? err.message : String(err)
-      this.transcript.appendNotice(`保存偏好失败: ${message}`)
+      this.transcript.appendNotice(this.t('app.savePrefsFailed', { message }))
       this.scheduleRender()
     }
     try {
@@ -1959,6 +2059,8 @@ export class DshTuiApp {
   }
 
   private async runWorktree(action: 'enter' | 'create' | 'exit', wtName?: string): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
     try {
       const params =
         action === 'create'
@@ -1967,12 +2069,14 @@ export class DshTuiApp {
             ? { sessionId: this.currentSessionId, action: 'enter' as const, name: wtName ?? 'main' }
             : { sessionId: this.currentSessionId, action: 'exit' as const }
       const res = await this.engine.runWorktreeAction(params)
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
     } catch (err) {
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.appendRpcFailure(err)
     }
   }
@@ -1982,10 +2086,10 @@ export class DshTuiApp {
       return this.initResult.modes.filter((m) => m.id !== 'cordis')
     }
     return [
-      { id: 'standard', name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
-      { id: 'chat', name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
-      { id: 'ptc', name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
-      { id: 'minimal', name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
+      { id: 'standard', name: this.t('builtinMode.standard.name'), description: this.t('builtinMode.standard.description'), supportsPlan: true },
+      { id: 'chat', name: this.t('builtinMode.chat.name'), description: this.t('builtinMode.chat.description'), supportsPlan: false },
+      { id: 'ptc', name: this.t('builtinMode.ptc.name'), description: this.t('builtinMode.ptc.description'), supportsPlan: true },
+      { id: 'minimal', name: this.t('builtinMode.minimal.name'), description: this.t('builtinMode.minimal.description'), supportsPlan: false },
     ]
   }
 
@@ -1999,33 +2103,70 @@ export class DshTuiApp {
     await this.applyPermissionChoice(next)
   }
 
-  async switchAgentMode(targetMode: string): Promise<void> {
+  canSwitchSession(): boolean {
+    return (
+      !this.disposed &&
+      !this.runningState &&
+      !this.cancellingState &&
+      !this.activeShell &&
+      !this.sessionSwitching
+    )
+  }
+
+  beginSessionSwitch(): number {
+    this.sessionSwitching = true
+    this.sessionEpoch += 1
+    this.overlayRequestSeq += 1
+    if (this.activeOverlay) {
+      const overlay = this.activeOverlay
+      this.activeOverlay = null
+      overlay.close()
+    }
+    return this.sessionEpoch
+  }
+
+  private guardSessionSwitchEntry(runningNotice: string): boolean {
+    if (this.disposed) return false
     this.flushPendingAssistantStream()
-    if (this.runningState || this.cancellingState) {
-      this.transcript.appendNotice('运行中不可切换模式，请先等待当前轮结束或取消')
+    if (this.sessionSwitching) {
+      this.transcript.appendNotice(this.t('app.sessionSwitchingNotice'))
       this.scheduleRender()
-      return
+      return false
+    }
+    if (this.runningState || this.cancellingState) {
+      this.transcript.appendNotice(runningNotice)
+      this.scheduleRender()
+      return false
     }
     if (this.activeShell) {
       this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
       this.scheduleRender()
-      return
+      return false
     }
+    return this.canSwitchSession()
+  }
+
+  async switchAgentMode(targetMode: string): Promise<void> {
+    if (!this.guardSessionSwitchEntry(this.t('app.modeSwitchRunning'))) return
     const modes = this.resolveModes()
     const match = modes.find((m) => m.id === targetMode)
     if (!match) {
-      this.transcript.appendError(`不支持的模式 "${targetMode}"（可用：${modes.map((m) => m.id).join(', ')}）`)
+      this.transcript.appendError(
+        this.t('app.modeUnsupported', { target: targetMode, available: modes.map((m) => m.id).join(', ') }),
+      )
       this.scheduleRender()
       return
     }
     const currentMode = this.currentStatus.mode ?? 'standard'
     if (currentMode === match.id) {
-      this.transcript.appendNotice(`当前已是 ${match.name}（${match.id}）`)
+      this.transcript.appendNotice(
+        this.t('app.modeAlreadyActive', { name: resolveBuiltinModeDisplay(match, this.locale).name, id: match.id }),
+      )
       this.scheduleRender()
       return
     }
-    this.closeCardAndRestoreFocus()
-    this.sessionSwitching = true
+    const switchEpoch = this.beginSessionSwitch()
+    const modeName = resolveBuiltinModeDisplay(match, this.locale).name
     try {
       const res = await this.engine.createSession({
         cwd: this.currentStatus.cwd,
@@ -2037,28 +2178,38 @@ export class DshTuiApp {
         },
         initialPermission: this.currentStatus.permission,
       })
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.currentSessionId = res.sessionId
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.resetSessionRuntimeState()
       this.flushPendingAssistantStream()
-      this.transcript.appendDivider(`切换模式: ${match.name} (${match.id}) · 已创建新会话 ${res.sessionId}`)
+      this.transcript.appendDivider(
+        this.t('app.modeSwitchedDivider', { name: modeName, id: match.id, sessionId: res.sessionId }),
+      )
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.appendRpcFailure(err)
     } finally {
-      this.sessionSwitching = false
+      if (this.sessionEpoch === switchEpoch) {
+        this.sessionSwitching = false
+      }
     }
   }
 
   async togglePlanMode(): Promise<void> {
     this.flushPendingAssistantStream()
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
     const currentMode = this.currentStatus.mode ?? 'standard'
     const modeInfo = this.resolveModes().find((m) => m.id === currentMode)
     if (modeInfo && !modeInfo.supportsPlan) {
-      this.transcript.appendNotice(`当前 ${modeInfo.name}（${currentMode}）不支持 Plan 模式，请先使用 /mode standard 或 /mode ptc`)
+      this.transcript.appendNotice(
+        this.t('app.planUnsupported', { name: resolveBuiltinModeDisplay(modeInfo, this.locale).name, id: currentMode }),
+      )
       this.scheduleRender()
       return
     }
@@ -2067,6 +2218,7 @@ export class DshTuiApp {
     this.pendingPlanTarget = active
     try {
       const res = await this.engine.setPlanMode({ sessionId: this.currentSessionId, active })
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       if (res.result !== 'queued') this.pendingPlanTarget = null
       this.currentStatus = {
         ...res.status,
@@ -2075,25 +2227,15 @@ export class DshTuiApp {
       this.statusBar.setStatus(this.currentStatus)
       this.scheduleRender()
     } catch (err) {
+      if (!this.isCurrentSessionOp(expectedEpoch)) return
       this.pendingPlanTarget = null
       this.appendRpcFailure(err)
     }
   }
 
   private async createFreshSession(clearScreen: boolean): Promise<void> {
-    this.flushPendingAssistantStream()
-    if (this.runningState || this.cancellingState) {
-      this.transcript.appendNotice('请先等待当前轮结束或取消后再新建会话')
-      this.scheduleRender()
-      return
-    }
-    if (this.activeShell) {
-      this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
-      this.scheduleRender()
-      return
-    }
-    this.closeCardAndRestoreFocus()
-    this.sessionSwitching = true
+    if (!this.guardSessionSwitchEntry(this.t('app.newSessionRunning'))) return
+    const switchEpoch = this.beginSessionSwitch()
     try {
       const res = await this.engine.createSession({
         cwd: this.currentStatus.cwd,
@@ -2105,6 +2247,7 @@ export class DshTuiApp {
         },
         initialPermission: this.currentStatus.permission,
       })
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.currentSessionId = res.sessionId
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
@@ -2124,30 +2267,23 @@ export class DshTuiApp {
         this.scrollView.scrollToEnd()
         this.tui.resetTextSelection()
       } else {
-        this.transcript.appendDivider(`新会话 ${res.sessionId}`)
+        this.transcript.appendDivider(this.t('app.newSessionDivider', { sessionId: res.sessionId }))
       }
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.appendRpcFailure(err)
     } finally {
-      this.sessionSwitching = false
+      if (this.sessionEpoch === switchEpoch) {
+        this.sessionSwitching = false
+      }
     }
   }
 
   private async resumeById(id: string): Promise<void> {
-    this.flushPendingAssistantStream()
-    if (this.runningState) {
-      this.transcript.appendNotice('运行中不可切换会话，请先取消当前轮')
-      this.scheduleRender()
-      return
-    }
-    if (this.activeShell) {
-      this.transcript.appendNotice(getShellCopy(this.locale)('shellRunningBlockHint'))
-      this.scheduleRender()
-      return
-    }
-    this.sessionSwitching = true
+    if (!this.guardSessionSwitchEntry(this.t('app.resumeRunning'))) return
+    const switchEpoch = this.beginSessionSwitch()
     try {
       const { result: res } = await resumeSessionWithReclaim(
         this.engine,
@@ -2158,27 +2294,37 @@ export class DshTuiApp {
           locale: this.locale,
         },
       )
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.currentSessionId = res.sessionId
       this.currentStatus = { ...res.status }
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.resetSessionRuntimeState()
       this.flushPendingAssistantStream()
-      this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
+      this.transcript.appendDivider(this.t('app.resumeDivider', { sessionId: res.sessionId }))
       this.appendResumeHistory(res.history)
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
+      if (this.disposed || this.sessionEpoch !== switchEpoch) return
       this.appendRpcFailure(err)
     } finally {
-      this.sessionSwitching = false
+      if (this.sessionEpoch === switchEpoch) {
+        this.sessionSwitching = false
+      }
     }
   }
 
   private appendResumeHistory(history: SessionResumeResult['history']): void {
     this.flushPendingAssistantStream()
     if (history.omittedTurns > 0) {
-      this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
+      this.transcript.appendNotice(
+        this.t('app.historyOmittedNotice', {
+          omitted: history.omittedTurns,
+          total: history.totalTurns,
+          shown: history.turns.length,
+        }),
+      )
     }
     const normalizedTurns = history.turns.map((turn) => {
       const parsed = parsePromptMapBlocks(stripShellContextBlocks(turn.userText))
@@ -2501,6 +2647,7 @@ export class DshTuiApp {
       background?: { r: number; g: number; b: number }
       foreground?: { r: number; g: number; b: number }
     }): void => {
+      if (this.disposed) return
       if (colors.background || colors.foreground) {
         this.drawer.setSurfaceColors({
           ...(colors.background !== undefined ? { background: colors.background } : {}),
