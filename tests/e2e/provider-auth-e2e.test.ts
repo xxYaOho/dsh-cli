@@ -652,10 +652,10 @@ test('M5 first-run & fallback E2E: non-TTY guidance exit 1, TTY onboarding login
       makeBrowserCallbackOpener({ openedUrls: [], callbackStatuses: [], codePrefix: 'onb_code' }),
     ),
   })
-  await waitFor(() => onbTerm.output.includes('Login DeepSeek Account'), 20_000, 'onboarding menu rendered')
+  await waitFor(() => onbTerm.output.includes('登录 DeepSeek 账号'), 20_000, 'onboarding menu rendered')
   for (let attempt = 0; attempt < 40 && onbPlatform.authInits.length === 0; attempt += 1) {
     await new Promise((r) => setTimeout(r, 100))
-    if (onbTerm.started && !onbTerm.stopped && onbTerm.output.includes('Login DeepSeek Account')) {
+    if (onbTerm.started && !onbTerm.stopped && onbTerm.output.includes('登录 DeepSeek 账号')) {
       onbTerm.emitInput('\r')
     }
   }
