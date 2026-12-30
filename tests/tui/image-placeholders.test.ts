@@ -327,7 +327,8 @@ test('text-only model blocks image paths with guidance and preserves draft until
     assert.equal(h.app.editor.getText(), '看看 [image-1] 这里', 'blocked draft is restored with the live placeholder')
     assert.ok(!blocked.includes('[image-1]'), 'blocked submission must not consume an image number')
 
-    await h.engine.setModel({ sessionId: h.app.sessionId, provider: 'vision', model: 'seer' })
+    const modelSwitch = await h.engine.setModel({ sessionId: h.app.sessionId, provider: 'vision', model: 'seer' })
+    h.engine.emit({ kind: 'status.updated', status: modelSwitch.status })
     await sleep(10)
     h.app.editor.handleInput('\r')
     await waitFor(() => h.engine.sentTurns.length === 1, 2000, 'draft submitted after model switch')
@@ -573,7 +574,8 @@ test('live pasted placeholder on a text-only model is blocked and keeps its numb
     assert.equal(h.app.editor.getText(), '看看 [image-1]', 'blocked draft keeps the placeholder')
     assert.ok(!h.app.editor.getText().includes(fixture.shot))
 
-    await h.engine.setModel({ sessionId: h.app.sessionId, provider: 'vision', model: 'seer' })
+    const modelSwitch = await h.engine.setModel({ sessionId: h.app.sessionId, provider: 'vision', model: 'seer' })
+    h.engine.emit({ kind: 'status.updated', status: modelSwitch.status })
     await sleep(10)
     h.app.editor.handleInput('\r')
     await waitFor(() => h.engine.sentTurns.length === 1, 2000, 'draft sent on image-capable model')

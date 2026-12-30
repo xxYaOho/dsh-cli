@@ -3,6 +3,8 @@
  * development and deterministic ANSI/state-machine testing.
  */
 
+import fs from 'node:fs'
+import { fileURLToPath } from 'node:url'
 import {
   ProtocolError,
   type AccountAttemptSnapshot,
@@ -66,6 +68,32 @@ import {
 } from './types.js'
 import { parsePromptMapBlocks } from './prompt-maps.js'
 import { ModelEffortPolicy } from './model-effort-policy.js'
+import { toImageReferences } from './image-refs.js'
+import { listBuiltinModes } from './mode-metadata.js'
+
+function readRecommendedDshVersion(): string {
+  const pkgPath = fileURLToPath(new URL('../../package.json', import.meta.url))
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(fs.readFileSync(pkgPath, 'utf8'))
+  } catch (err) {
+    throw new Error(`MockEngine failed to read ${pkgPath}: ${(err as Error).message}`, { cause: err })
+  }
+  const compat =
+    parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as { dshCompat?: unknown }).dshCompat
+      : undefined
+  const recommended =
+    compat !== null && typeof compat === 'object' && !Array.isArray(compat)
+      ? (compat as { recommended?: unknown }).recommended
+      : undefined
+  if (typeof recommended !== 'string' || recommended.trim() === '') {
+    throw new Error(`MockEngine missing dshCompat.recommended in ${pkgPath}`)
+  }
+  return recommended.trim()
+}
+
+const DEFAULT_MOCK_DSH_VERSION = readRecommendedDshVersion()
 
 export interface MockTurnContext {
   sessionId: string
@@ -132,17 +160,6 @@ interface MockSessionRecord {
   images: Map<number, string>
 }
 
-function uniqueImageReferences(entries: readonly ImageReference[]): ImageReference[] {
-  const seen = new Set<number>()
-  const result: ImageReference[] = []
-  for (const entry of entries) {
-    if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0 || seen.has(entry.index)) continue
-    seen.add(entry.index)
-    result.push({ index: entry.index, path: entry.path })
-  }
-  return result
-}
-
 function uniqueQuoteReferences(entries: readonly QuoteReference[]): QuoteReference[] {
   const seen = new Set<number>()
   const result: QuoteReference[] = []
@@ -175,7 +192,7 @@ function normalizeStoredHistory(turns: readonly HistoryTurn[]): {
   const imageCatalog = new Map<number, string>()
   const normalized = turns.map((turn) => {
     const parsed = parsePromptMapBlocks(turn.userText)
-    const turnImages = uniqueImageReferences(
+    const turnImages = toImageReferences(
       turn.images ?? parsed.images.map(({ index, path }) => ({ index, path })),
     )
     for (const image of turnImages) {
@@ -310,7 +327,7 @@ export class MockEngine implements ClientEngine {
     }
 
     this.initSnapshot = {
-      dshVersion: options.dshVersion ?? '0.3.0-rc.2',
+      dshVersion: options.dshVersion ?? DEFAULT_MOCK_DSH_VERSION,
       routeSource: this.baseStatus.routeSource,
       providers,
       permissions: [
@@ -319,12 +336,7 @@ export class MockEngine implements ClientEngine {
         { name: 'auto', label: 'Auto Review' },
         { name: 'danger-full-access', label: 'Full Access' },
       ],
-      modes: [
-        { id: 'standard', name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
-        { id: 'chat', name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
-        { id: 'ptc', name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
-        { id: 'minimal', name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
-      ],
+      modes: listBuiltinModes('zh'),
       skills: options.skills ?? [
         { name: 'go-spec', description: 'Layered spec planning' },
         { name: 'grill-me', description: 'Stress-test design decisions' },
@@ -556,16 +568,14 @@ export class MockEngine implements ClientEngine {
 
     this.emit({ kind: 'turn.started', sessionId: params.sessionId, turnId })
     const parsedTurn = parsePromptMapBlocks(params.text)
-    const turnImages = uniqueImageReferences(
+    const turnImages = toImageReferences(
       parsedTurn.images.map(({ index, path }) => ({ index, path })),
     )
     for (const image of turnImages) {
       if (!record.images.has(image.index)) record.images.set(image.index, image.path)
     }
-    for (const image of params.images ?? []) {
-      if (Number.isSafeInteger(image.index) && image.index >= 1 && image.path.length > 0 && !record.images.has(image.index)) {
-        record.images.set(image.index, image.path)
-      }
+    for (const image of toImageReferences(params.images ?? [])) {
+      if (!record.images.has(image.index)) record.images.set(image.index, image.path)
     }
     const turnQuotes = uniqueQuoteReferences(parsedTurn.quotes)
 
@@ -771,7 +781,6 @@ export class MockEngine implements ClientEngine {
       model: params.model,
       ...(resolvedEffort === undefined ? {} : { reasoningEffort: resolvedEffort }),
     })
-    this.emit({ kind: 'status.updated', status: { ...record.status } })
     return { status: { ...record.status }, efforts, ...(defaultEffort === undefined ? {} : { defaultEffort }) }
   }
 
@@ -803,7 +812,6 @@ export class MockEngine implements ClientEngine {
     const record = this.requireSession(params.sessionId)
     record.status.effort = params.effort
     this.effortPolicy.rememberExplicit(params.sessionId, record.status.provider, record.status.model, params.effort)
-    this.emit({ kind: 'status.updated', status: { ...record.status } })
     return { status: { ...record.status } }
   }
 
@@ -811,7 +819,6 @@ export class MockEngine implements ClientEngine {
     this.assertOpen()
     const record = this.requireSession(params.sessionId)
     record.status.permission = params.preset
-    this.emit({ kind: 'status.updated', status: { ...record.status } })
     return { status: { ...record.status } }
   }
 

@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import fs from 'node:fs'
 import test from 'node:test'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import type { BridgeEvent, HistoryTurn } from '../../dist/protocol/types.js'
@@ -122,4 +123,35 @@ test('MockEngine keeps a cancelled turn and its unfinished tool step in resume h
 
   release?.()
   await Promise.resolve()
+})
+
+test('MockEngine defaults dshVersion to package.json dshCompat.recommended and emits no spontaneous status.updated', async () => {
+  const pkg = JSON.parse(fs.readFileSync(new URL('../../package.json', import.meta.url), 'utf8')) as {
+    dshCompat: { recommended: string }
+  }
+  const engine = new MockEngine()
+  const init = await engine.init()
+  assert.equal(init.dshVersion, pkg.dshCompat.recommended)
+  assert.deepEqual(
+    init.modes?.map((mode) => mode.id),
+    ['standard', 'chat', 'ptc', 'minimal'],
+  )
+
+  const explicit = new MockEngine({ dshVersion: '9.9.9-test' })
+  assert.equal((await explicit.init()).dshVersion, '9.9.9-test')
+  explicit.close()
+
+  const created = await engine.createSession({ cwd: '/tmp/proj' })
+  const events: BridgeEvent[] = []
+  engine.onEvent((event) => events.push(event))
+  const switched = await engine.setModel({
+    sessionId: created.sessionId,
+    provider: 'mock-provider',
+    model: 'mock-lite',
+  })
+  assert.equal(switched.status.model, 'mock-lite')
+  await engine.setEffort({ sessionId: created.sessionId, effort: 'high' })
+  await engine.setPermission({ sessionId: created.sessionId, preset: 'auto' })
+  assert.equal(events.some((event) => event.kind === 'status.updated'), false)
+  engine.close()
 })
