@@ -161,7 +161,7 @@ test('createSocketClientEngine covers all 29 Bridge RPC methods and event dispat
     assert.equal((await engine.listSessions()).sessions.length, 1)
     assert.equal((await engine.resumeSession({ sessionId: 's1' })).sessionId, 's1')
     assert.equal((await engine.compactSession({ sessionId: 's1' })).compacted, true)
-    assert.equal((await engine.sendTurn({ sessionId: 's1', text: 'hi', files: [], mode: 'followup' })).accepted, true)
+    assert.equal((await engine.sendTurn({ sessionId: 's1', text: 'hi', mode: 'followup' })).accepted, true)
     assert.equal((await engine.cancelTurn({ sessionId: 's1' })).cancelled, true)
     assert.equal((await engine.respondApproval({ requestId: 'a1', outcome: 'allowed-once' })).ok, true)
     assert.equal(

@@ -832,7 +832,7 @@ async function sendAndComplete(
   marker: string,
 ): Promise<{ readonly from: number; readonly turnId: string }> {
   const from = fixture.events.length
-  await fixture.engine.sendTurn({ sessionId, text: marker, files: [], mode: 'followup' })
+  await fixture.engine.sendTurn({ sessionId, text: marker, mode: 'followup' })
   const finished = await waitForEvent(
     fixture.events,
     (event) => event.kind === 'turn.finished',
@@ -1055,7 +1055,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
 
     await t.test('6 multiple explicit skills inject into one native turn', async () => {
       const from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'SKILLS /smoke-one /smoke-two', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'SKILLS /smoke-one /smoke-two', mode: 'followup' })
       const finished = await waitForEvent(fixture.events, (event) => event.kind === 'turn.finished', from)
       assert.equal(finished.kind, 'turn.finished')
       assert.equal(finished.reason, 'completed')
@@ -1066,7 +1066,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
 
     await t.test('7 streaming delta cancellation preserves the next turn', async () => {
       const from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'CANCEL_STREAM', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'CANCEL_STREAM', mode: 'followup' })
       const delta = await waitForEvent(
         fixture.events,
         (event) => event.kind === 'text.delta' && event.channel === 'assistant' && event.text.includes('cancel-before'),
@@ -1082,7 +1082,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
 
     await t.test('7b steer reports lifecycle at the next step and discards on cancel on real DSH', async () => {
       const from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'WAIT_COMPLETE', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'WAIT_COMPLETE', mode: 'followup' })
       await waitForEvent(
         fixture.events,
         (event) => event.kind === 'text.delta' && event.channel === 'assistant' && event.text.includes('wait-before'),
@@ -1091,7 +1091,6 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       const steer = await fixture.engine.sendTurn({
         sessionId: currentSessionId,
         text: 'STEER_STEP_HINT',
-        files: [],
         mode: 'steer',
       })
       assert.ok(steer.messageId.length > 0)
@@ -1128,7 +1127,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       assert.ok(steeredRequest, 'steer text reached the next model request')
 
       const cancelFrom = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'CANCEL_STREAM', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'CANCEL_STREAM', mode: 'followup' })
       await waitForEvent(
         fixture.events,
         (event) => event.kind === 'text.delta' && event.channel === 'assistant' && event.text.includes('cancel-before'),
@@ -1137,7 +1136,6 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       const pendingSteer = await fixture.engine.sendTurn({
         sessionId: currentSessionId,
         text: 'STEER_DROP_HINT',
-        files: [],
         mode: 'steer',
       })
       await fixture.engine.cancelTurn({ sessionId: currentSessionId })
@@ -1155,7 +1153,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
     await t.test('8 approval waterfall resolves allowed-once and cancels without executing the tool', async () => {
       await fixture.engine.setPermission({ sessionId: currentSessionId, preset: 'workspace-write' })
       let from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'APPROVAL_OK', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'APPROVAL_OK', mode: 'followup' })
       const approval = await waitForEvent(fixture.events, (event) => event.kind === 'approval.requested', from)
       assert.equal(approval.kind, 'approval.requested')
       assert.equal(approval.toolName, 'write')
@@ -1168,7 +1166,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       assert.equal(fs.readFileSync(okPath, 'utf8'), 'approved\n')
 
       from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'APPROVAL_CANCEL', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'APPROVAL_CANCEL', mode: 'followup' })
       const pending = await waitForEvent(fixture.events, (event) => event.kind === 'approval.requested', from)
       assert.equal(pending.kind, 'approval.requested')
       await fixture.engine.cancelTurn({ sessionId: currentSessionId })
@@ -1180,7 +1178,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
 
     await t.test('9 question waterfall returns multi-select/custom answers and clears pending on cancel', async () => {
       let from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'QUESTION_OK', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'QUESTION_OK', mode: 'followup' })
       const asked = await waitForEvent(fixture.events, (event) => event.kind === 'question.requested', from)
       assert.equal(asked.kind, 'question.requested')
       assert.equal(asked.questions.length, 2)
@@ -1201,7 +1199,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       assert.ok(questionRequest.currentToolTexts.some((text) => text.includes('Red') && text.includes('custom-note')))
 
       from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'QUESTION_CANCEL', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'QUESTION_CANCEL', mode: 'followup' })
       const pending = await waitForEvent(fixture.events, (event) => event.kind === 'question.requested', from)
       assert.equal(pending.kind, 'question.requested')
       await fixture.engine.cancelTurn({ sessionId: currentSessionId })
@@ -1213,7 +1211,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
 
     await t.test('10 edit tool emits defensively narrowed structured diffs', async () => {
       const from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'DIFF_TEST', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'DIFF_TEST', mode: 'followup' })
       const finished = await waitForEvent(
         fixture.events,
         (event) => event.kind === 'tool.finished' && event.name === 'edit',
@@ -1261,7 +1259,6 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       await fixture.engine.sendTurn({
         sessionId: currentSessionId,
         text,
-        files: [],
         images: [{ index: 1, path: imagePath }],
         mode: 'followup',
       })
@@ -1301,7 +1298,6 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
           fixture.engine.sendTurn({
             sessionId: created.sessionId,
             text: 'text-only model image turn',
-            files: [],
             images: [{ index: 1, path: imagePath }],
             mode: 'followup',
           }),
@@ -1328,7 +1324,7 @@ test(`DSH ${DSH_VERSION} Bridge smoke covers all verification groups`, async (t)
       const planOff = await fixture.engine.setPlanMode({ sessionId: currentSessionId, active: false })
       assert.equal(planOff.status.planMode, false)
       const from = fixture.events.length
-      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'WAIT_COMPLETE', files: [], mode: 'followup' })
+      await fixture.engine.sendTurn({ sessionId: currentSessionId, text: 'WAIT_COMPLETE', mode: 'followup' })
       await waitForEvent(fixture.events, (event) => event.kind === 'text.delta' && event.text.includes('wait-before'), from)
       const queued = await fixture.engine.setPlanMode({ sessionId: currentSessionId, active: true })
       assert.equal(queued.result, 'queued')

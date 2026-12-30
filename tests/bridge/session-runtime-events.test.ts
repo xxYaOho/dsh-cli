@@ -424,11 +424,10 @@ test('turn.send routes mode steer to agent.steer and followup to agent.followup'
   const steerResult = await h.adapter.send({
     sessionId: h.sessionId,
     text: '插话当前轮',
-    files: [],
     messageId: 'client-steer-1',
     mode: 'steer',
   })
-  const followResult = await h.adapter.send({ sessionId: h.sessionId, text: '排队下一轮', files: [], mode: 'followup' })
+  const followResult = await h.adapter.send({ sessionId: h.sessionId, text: '排队下一轮', mode: 'followup' })
   assert.deepEqual(calls.map(({ mode, text }) => ({ mode, text })), [
     { mode: 'steer', text: '插话当前轮' },
     { mode: 'followup', text: '排队下一轮' },
@@ -486,11 +485,10 @@ test('steer inbox events stay non-terminal until user/message and discard still 
   const first = await h.adapter.send({
     sessionId: h.sessionId,
     text: '第一条插话',
-    files: [],
     messageId: 'steer-client-1',
     mode: 'steer',
   })
-  const followup = await h.adapter.send({ sessionId: h.sessionId, text: '排队消息', files: [], mode: 'followup' })
+  const followup = await h.adapter.send({ sessionId: h.sessionId, text: '排队消息', mode: 'followup' })
   assert.equal(first.messageId, 'steer-client-1')
   assert.equal(steered[0]?.id, 'steer-client-1')
   assert.equal(followup.messageId, followed[0]?.id)
@@ -521,7 +519,6 @@ test('steer inbox events stay non-terminal until user/message and discard still 
   const second = await h.adapter.send({
     sessionId: h.sessionId,
     text: '第二条插话',
-    files: [],
     messageId: 'steer-client-2',
     mode: 'steer',
   })
@@ -556,14 +553,12 @@ test('turn/end discards tracked steers missing from inbox queues and keeps queue
   const missing = await h.adapter.send({
     sessionId: h.sessionId,
     text: '静默丢弃的插话',
-    files: [],
     messageId: 'steer-missing',
     mode: 'steer',
   })
   const queued = await h.adapter.send({
     sessionId: h.sessionId,
     text: '归还队列的插话',
-    files: [],
     messageId: 'steer-queued',
     mode: 'steer',
   })
@@ -593,7 +588,6 @@ test('turn/end discards tracked steers missing from inbox queues and keeps queue
   const cancelledInPreStep = await h.adapter.send({
     sessionId: h.sessionId,
     text: '预占后取消的插话',
-    files: [],
     messageId: 'steer-pre-step-cancel',
     mode: 'steer',
   })
@@ -613,7 +607,6 @@ test('switching sessions drops pending steer tracking from the previous session'
   const steer = await h.adapter.send({
     sessionId: h.sessionId,
     text: '切换前的插话',
-    files: [],
     messageId: 'steer-before-switch',
     mode: 'steer',
   })

@@ -228,7 +228,6 @@ test('turn.send attaches admitted images after the text block and preserves orde
     await h.adapter.send({
       sessionId: h.sessionId,
       text,
-      files: [],
       images: [
         { index: 1, path: pngPath },
         { index: 2, path: jpgPath },
@@ -258,7 +257,6 @@ test('turn.send attaches admitted images after the text block and preserves orde
     await h.adapter.send({
       sessionId: h.sessionId,
       text: 'steer text',
-      files: [],
       images: [{ index: 3, path: pngPath }],
       mode: 'steer',
     })
@@ -302,7 +300,6 @@ test('steer cancelled during image admission rejects TURN_CANCELLED without reac
     const pending = h.adapter.send({
       sessionId: h.sessionId,
       text: 'steer [image-1]',
-      files: [],
       images: [{ index: 1, path: pngPath }],
       messageId: 'steer-image-cancel',
       mode: 'steer',
@@ -353,7 +350,6 @@ test('steer awaiting image admission rejects SESSION_NOT_ACTIVE after the sessio
     const pending = h.adapter.send({
       sessionId: h.sessionId,
       text: 'steer [image-1]',
-      files: [],
       images: [{ index: 1, path: pngPath }],
       messageId: 'steer-image-switch',
       mode: 'steer',
@@ -379,7 +375,6 @@ test('turn.send without images stays text-only and does not require an attachmen
     await h.adapter.send({
       sessionId: h.sessionId,
       text: 'plain text',
-      files: [],
       mode: 'followup',
     })
     assert.deepEqual(h.followups[0]?.content, [{ type: 'text', text: 'plain text' }])
@@ -408,7 +403,6 @@ test('turn.send reports attachment failures before queueing the message', async 
       withoutStore.adapter.send({
         sessionId: withoutStore.sessionId,
         text: '[image-1]',
-        files: [],
         images: [{ index: 1, path: pngPath }],
         mode: 'followup',
       }),
@@ -420,7 +414,6 @@ test('turn.send reports attachment failures before queueing the message', async 
       withStore.adapter.send({
         sessionId: withStore.sessionId,
         text: '[image-1]',
-        files: [],
         images: [{ index: 1, path: path.join(root, 'missing.png') }],
         mode: 'followup',
       }),
@@ -432,7 +425,6 @@ test('turn.send reports attachment failures before queueing the message', async 
       withStore.adapter.send({
         sessionId: withStore.sessionId,
         text: '[image-1]',
-        files: [],
         images: [{ index: 1, path: fakePath }],
         mode: 'followup',
       }),
@@ -444,7 +436,6 @@ test('turn.send reports attachment failures before queueing the message', async 
       withStore.adapter.send({
         sessionId: withStore.sessionId,
         text: '[image-1]',
-        files: [],
         images: [
           { index: 1, path: pngPath },
           { index: 1, path: pngPath },
@@ -459,7 +450,6 @@ test('turn.send reports attachment failures before queueing the message', async 
       failingStore.adapter.send({
         sessionId: failingStore.sessionId,
         text: '[image-1]',
-        files: [],
         images: [{ index: 1, path: pngPath }],
         mode: 'followup',
       }),
@@ -488,7 +478,6 @@ test('turn.send blocks new images for models whose resolved input modalities omi
       textOnly.adapter.send({
         sessionId: textOnly.sessionId,
         text: '截图在 [image-1]',
-        files: [],
         images: [{ index: 1, path: pngPath }],
         mode: 'followup',
       }),
@@ -504,14 +493,13 @@ test('turn.send blocks new images for models whose resolved input modalities omi
     assert.equal(textOnly.followups.length, 0)
 
     // Plain text still works on a text-only model.
-    await textOnly.adapter.send({ sessionId: textOnly.sessionId, text: 'plain', files: [], mode: 'followup' })
+    await textOnly.adapter.send({ sessionId: textOnly.sessionId, text: 'plain', mode: 'followup' })
     assert.equal(textOnly.followups.length, 1)
 
     await assert.rejects(
       emptyModalities.adapter.send({
         sessionId: emptyModalities.sessionId,
         text: '截图在 [image-1]',
-        files: [],
         images: [{ index: 1, path: pngPath }],
         mode: 'followup',
       }),
@@ -521,7 +509,6 @@ test('turn.send blocks new images for models whose resolved input modalities omi
     await imageCapable.adapter.send({
       sessionId: imageCapable.sessionId,
       text: '截图在 [image-1]',
-      files: [],
       images: [{ index: 1, path: pngPath }],
       mode: 'followup',
     })

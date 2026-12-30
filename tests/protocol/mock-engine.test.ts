@@ -49,7 +49,7 @@ test('MockEngine handles streaming, approval/question cancellation, resume trunc
   const events: BridgeEvent[] = []
   engine.onEvent((ev) => events.push(ev))
 
-  await engine.sendTurn({ sessionId: created.sessionId, text: 'run', files: [], mode: 'followup' })
+  await engine.sendTurn({ sessionId: created.sessionId, text: 'run', mode: 'followup' })
   await new Promise((r) => setTimeout(r, 15))
   assert.ok(events.some((e) => e.kind === 'approval.requested'))
   const cancelRes = await engine.cancelTurn({ sessionId: created.sessionId })
@@ -67,7 +67,7 @@ test('MockEngine handles streaming, approval/question cancellation, resume trunc
     answeredText = ans.answers[0]?.selected[0]
   })
   events.length = 0
-  await engine.sendTurn({ sessionId: created.sessionId, text: 'ask', files: [], mode: 'followup' })
+  await engine.sendTurn({ sessionId: created.sessionId, text: 'ask', mode: 'followup' })
   await new Promise((r) => setTimeout(r, 15))
   const qEv = events.find((e) => e.kind === 'question.requested')
   assert.ok(qEv && qEv.kind === 'question.requested')
@@ -107,7 +107,7 @@ test('MockEngine keeps a cancelled turn and its unfinished tool step in resume h
     await blocked
   })
 
-  await engine.sendTurn({ sessionId: created.sessionId, text: 'wait', files: [], mode: 'followup' })
+  await engine.sendTurn({ sessionId: created.sessionId, text: 'wait', mode: 'followup' })
   assert.equal((await engine.cancelTurn({ sessionId: created.sessionId })).cancelled, true)
 
   const resumed = await engine.resumeSession({ sessionId: created.sessionId })

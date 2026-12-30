@@ -142,7 +142,6 @@ export interface DshTuiAppOptions {
 interface FollowUpItem {
   text: string
   modelText: string
-  files: string[]
   images: ImageReference[]
   displayImages: ImageReference[]
   quotes: QuoteReference[]
@@ -1524,13 +1523,12 @@ export class DshTuiApp {
     this.tui.resumeFromSubscreen()
   }
 
-  private buildFollowUpItem(text: string, files: string[], newImages: readonly ImageReference[]): FollowUpItem {
+  private buildFollowUpItem(text: string, newImages: readonly ImageReference[]): FollowUpItem {
     const { entries, attachedImages } = this.imageController.consumeImageEntries(text, newImages)
     const quoteEntries = this.quoteController.collectQuoteEntries(text)
     return {
       text,
       modelText: appendQuoteMapBlock(appendImageMapBlock(text, entries), quoteEntries),
-      files,
       images: attachedImages,
       displayImages: entries.map((entry) => ({ index: entry.index, path: entry.path })),
       quotes: quoteEntries,
@@ -1578,7 +1576,7 @@ export class DshTuiApp {
     }
 
     const rewritten = this.imageController.rewriteDraftImagePaths(parsed.text)
-    const item = this.buildFollowUpItem(rewritten.text, parsed.files, rewritten.images)
+    const item = this.buildFollowUpItem(rewritten.text, rewritten.images)
     const isSteer = source === 'insert' && this.runningState && !this.cancellingState
     if (isSteer) {
       for (const quote of item.quotes ?? []) this.activeTurnQuoteIndexes.add(quote.index)
@@ -1614,7 +1612,6 @@ export class DshTuiApp {
       await this.engine.sendTurn({
         sessionId: this.currentSessionId,
         text: modelText,
-        files: item.files,
         ...(item.images.length > 0 ? { images: item.images } : {}),
         mode: 'followup',
       })
@@ -1659,7 +1656,6 @@ export class DshTuiApp {
       const result = await this.engine.sendTurn({
         sessionId: sessionIdAtSend,
         text: modelText,
-        files: item.files,
         ...(item.images.length > 0 ? { images: item.images } : {}),
         messageId,
         mode: 'steer',

@@ -518,7 +518,6 @@ test('Message insert: stale image steer settling after session switch cannot lea
     dispatchSteer(item: {
       text: string
       modelText: string
-      files: string[]
       images: Array<{ index: number; path: string }>
       displayImages: Array<{ index: number; path: string }>
     }): Promise<void>
@@ -573,7 +572,6 @@ test('Message insert: stale image steer settling after session switch cannot lea
       const pendingSteer = internals.dispatchSteer({
         text: '旧带图插话',
         modelText: '旧带图插话',
-        files: [],
         images: [{ index: 1, path: '/tmp/old-image.png' }],
         displayImages: [{ index: 1, path: '/tmp/old-image.png' }],
       })
