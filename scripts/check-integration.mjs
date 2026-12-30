@@ -1,17 +1,44 @@
 #!/usr/bin/env node
 /**
  * Fail-loud L3 integration runner for dsh-cli.
- * Verifies the real `dsh` binary is available (never silently skips),
+ * Resolves the real `dsh` binary in order: DSH_CLI_DSH_BIN, `dsh` on PATH,
+ * then /opt/homebrew/bin/dsh. Verifies it is available (never silently skips),
  * then executes build + Bridge smoke + production CLI -> Bridge -> TUI E2E.
  */
 
 import { execFileSync } from 'node:child_process'
+import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
 const rootDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
-const dshBin = process.env.DSH_CLI_DSH_BIN?.trim() || '/opt/homebrew/bin/dsh'
 const probeOnly = process.argv.includes('--probe-only')
+
+function findExecutableOnPath(command) {
+  const pathValue = process.env.PATH ?? ''
+  for (const dir of pathValue.split(path.delimiter)) {
+    if (!dir) continue
+    const candidate = path.join(dir, command)
+    try {
+      if (!fs.statSync(candidate).isFile()) continue
+      fs.accessSync(candidate, fs.constants.X_OK)
+      return candidate
+    } catch {
+      // Keep probing the remaining PATH entries.
+    }
+  }
+  return undefined
+}
+
+function resolveDshBin() {
+  const explicit = process.env.DSH_CLI_DSH_BIN?.trim()
+  if (explicit) return explicit
+  const onPath = findExecutableOnPath('dsh')
+  if (onPath !== undefined) return onPath
+  return '/opt/homebrew/bin/dsh'
+}
+
+const dshBin = resolveDshBin()
 let version
 
 try {

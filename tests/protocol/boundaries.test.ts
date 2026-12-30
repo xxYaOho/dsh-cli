@@ -119,6 +119,41 @@ test('check-integration fails loud when dsh binary is unavailable', () => {
   assert.match(stderr, /unavailable/)
 })
 
+test('check-integration prefers DSH_CLI_DSH_BIN and falls back to dsh on PATH', () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-cli-integration-probe-'))
+  try {
+    const explicitDir = path.join(dir, 'explicit')
+    fs.mkdirSync(explicitDir, { recursive: true })
+    const explicitBin = path.join(explicitDir, 'dsh')
+    fs.writeFileSync(explicitBin, '#!/bin/sh\necho "explicit-dsh 9.9.9"\n', 'utf8')
+    fs.chmodSync(explicitBin, 0o755)
+
+    const pathBinDir = path.join(dir, 'path-bin')
+    fs.mkdirSync(pathBinDir, { recursive: true })
+    const pathBin = path.join(pathBinDir, 'dsh')
+    fs.writeFileSync(pathBin, '#!/bin/sh\necho "path-dsh 1.2.3"\n', 'utf8')
+    fs.chmodSync(pathBin, 0o755)
+    const pathWithFake = `${pathBinDir}${path.delimiter}${process.env.PATH ?? ''}`
+
+    const explicitOut = execFileSync(process.execPath, [INTEGRATION_SCRIPT, '--probe-only'], {
+      encoding: 'utf8',
+      env: { ...process.env, DSH_CLI_DSH_BIN: explicitBin, PATH: pathWithFake },
+    })
+    assert.ok(explicitOut.includes(explicitBin), explicitOut)
+    assert.ok(explicitOut.includes('explicit-dsh 9.9.9'), explicitOut)
+    assert.ok(!explicitOut.includes(pathBin), explicitOut)
+
+    const pathOut = execFileSync(process.execPath, [INTEGRATION_SCRIPT, '--probe-only'], {
+      encoding: 'utf8',
+      env: { ...process.env, DSH_CLI_DSH_BIN: '', PATH: pathWithFake },
+    })
+    assert.ok(pathOut.includes(pathBin), pathOut)
+    assert.ok(pathOut.includes('path-dsh 1.2.3'), pathOut)
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('check-boundaries rejects lowercase dst remnants in src/bin while allowing DST_ env names', () => {
   const cleanDir = makeFixture({
     'package.json': JSON.stringify({ name: 'ok', dependencies: { '@earendil-works/pi-tui': '1.10.0' } }),
