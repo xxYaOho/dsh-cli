@@ -64,38 +64,68 @@ export const akiraMagenta: Record<
   light: { border: '#c9186e', titleFg: '#ffffff', titleBg: '#c9186e' },
 }
 
-// Drawer surface tokens: a subtle shift from the common terminal background in both
-// schemes, so the overlay reads as a layer without fighting the terminal palette.
-export const drawerBg: Record<AppAppearance, string> = {
-  dark: '#23272e',
-  light: '#e9edf2',
+export interface RgbColor {
+  r: number
+  g: number
+  b: number
 }
 
-// Drawer header tokens: muted keycap that sits on the drawer surface with enough
-// contrast in both schemes.
-export const drawerHeaderTones: Record<AppAppearance, { keycapBg: string; keycapFg: string }> = {
-  dark: { keycapBg: '#303743', keycapFg: '#b8c1ce' },
-  light: { keycapBg: '#d5dce6', keycapFg: '#4a5666' },
+export interface TerminalSurfaceColors {
+  background?: RgbColor
+  foreground?: RgbColor
 }
 
-export function drawerBackgroundAnsi(appearance: AppAppearance): string {
-  const hex = drawerBg[appearance]
-  const r = parseInt(hex.slice(1, 3), 16)
-  const g = parseInt(hex.slice(3, 5), 16)
-  const b = parseInt(hex.slice(5, 7), 16)
+const DEFAULT_SURFACE_COLORS: Record<AppAppearance, { background: RgbColor; foreground: RgbColor }> = {
+  dark: {
+    background: { r: 30, g: 31, b: 34 },
+    foreground: { r: 230, g: 230, b: 230 },
+  },
+  light: {
+    background: { r: 251, g: 246, b: 238 },
+    foreground: { r: 43, g: 42, b: 39 },
+  },
+}
+
+/** Alpha ratio for mixing terminal foreground into terminal background for neutral selection highlights. */
+export const DRAWER_SELECTION_BLEND_ALPHA = 0.11
+
+export function blendRgb(base: RgbColor, overlay: RgbColor, alpha: number): RgbColor {
+  const t = Math.max(0, Math.min(1, alpha))
+  return {
+    r: Math.round(base.r * (1 - t) + overlay.r * t),
+    g: Math.round(base.g * (1 - t) + overlay.g * t),
+    b: Math.round(base.b * (1 - t) + overlay.b * t),
+  }
+}
+
+export function drawerSelectionBgRgb(
+  appearance: AppAppearance,
+  surface?: TerminalSurfaceColors,
+): RgbColor {
+  const fallback = DEFAULT_SURFACE_COLORS[appearance]
+  const bg = surface?.background ?? fallback.background
+  const fg = surface?.foreground ?? fallback.foreground
+  return blendRgb(bg, fg, DRAWER_SELECTION_BLEND_ALPHA)
+}
+
+export function drawerSelectionBgAnsi(
+  appearance: AppAppearance,
+  surface?: TerminalSurfaceColors,
+): string {
+  const { r, g, b } = drawerSelectionBgRgb(appearance, surface)
   return `\x1b[48;2;${r};${g};${b}m`
 }
 
 const SGR_RESET = '\x1b[0m'
 
-// Keep the drawer background alive across segment resets inside a rendered line.
-export function paintDrawerBackground(line: string, bgAnsi: string): string {
+// Keep a row highlight background alive across segment resets inside a rendered line.
+export function paintRowBackground(line: string, bgAnsi: string): string {
   const withBg = line.split(SGR_RESET).join(`${SGR_RESET}${bgAnsi}`)
   return `${bgAnsi}${withBg}${SGR_RESET}`
 }
 
 export function inferAppearanceFromBackground(
-  background: { r: number; g: number; b: number } | undefined,
+  background: RgbColor | undefined,
 ): AppAppearance | undefined {
   if (!background) return undefined
   const channel = (value: number): number => {

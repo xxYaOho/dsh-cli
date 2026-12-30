@@ -100,8 +100,8 @@ async function openProcessOnSubagent(h: Harness): Promise<void> {
   h.mt.emitInput('\x1b[A')
   await sleep(10)
   const screen = screenPlain(h.app)
-  assert.ok(screen.includes('Subagent calc'), screen)
-  assert.ok(screen.includes('i 插话'), `subagent node must be focused: ${screen}`)
+  assert.ok(screen.includes('Subagent · calc'), screen)
+  assert.ok(screen.includes('i prompt'), `subagent node must be focused: ${screen}`)
 }
 
 test('subagent prompt and interrupt RPC failures show failure toasts in the drawer', async () => {
@@ -123,27 +123,27 @@ test('subagent prompt and interrupt RPC failures show failure toasts in the draw
     await sleep(10)
     for (const ch of '你好') h.mt.emitInput(ch)
     h.mt.emitInput('\r')
-    await waitFor(() => screenPlain(h.app).includes('发送失败：'), 1500, 'prompt failure toast')
+    await waitFor(() => screenPlain(h.app).includes('Send failed:'), 1500, 'prompt failure toast')
     const promptScreen = screenPlain(h.app)
-    assert.ok(promptScreen.includes('发送失败：Subagent'), promptScreen)
+    assert.ok(promptScreen.includes('Send failed: Subagent'), promptScreen)
     assert.ok(promptScreen.includes('…'), 'long failure toast truncates inside the drawer footer')
-    assert.ok(!promptScreen.includes('已发送至 Subagent calc'))
+    assert.ok(!promptScreen.includes('Sent to calc'))
     assert.equal(sent, 1)
 
     h.mt.emitInput('x')
     await sleep(10)
     h.mt.emitInput('x')
-    await waitFor(() => screenPlain(h.app).includes('中断失败：'), 1500, 'interrupt failure toast')
+    await waitFor(() => screenPlain(h.app).includes('Interrupt failed:'), 1500, 'interrupt failure toast')
     const interruptScreen = screenPlain(h.app)
-    assert.ok(interruptScreen.includes('中断失败：The DSH'), interruptScreen)
-    assert.ok(!interruptScreen.includes('已请求中断 calc'))
+    assert.ok(interruptScreen.includes('Interrupt failed: The DSH'), interruptScreen)
+    assert.ok(!interruptScreen.includes('Interrupt requested for calc'))
     assert.equal(interrupted, 1)
   } finally {
     await h.close()
   }
 })
 
-test('Shift+Left closing the drawer drops a stale prompt draft; Enter after reopening only toggles', async () => {
+test('Shift+Left closing the drawer drops a stale prompt draft; Enter after reopening does not send', async () => {
   const h = await createHarness()
   try {
     const sent: AgentSendParams[] = []
@@ -156,7 +156,7 @@ test('Shift+Left closing the drawer drops a stale prompt draft; Enter after reop
     await sleep(10)
     for (const ch of 'stale draft') h.mt.emitInput(ch)
     await sleep(10)
-    assert.ok(screenPlain(h.app).includes('插话 calc > stale draft'))
+    assert.ok(screenPlain(h.app).includes('Prompt calc › stale draft'))
 
     h.mt.emitInput('\x1b[1;2D')
     await sleep(20)
@@ -166,18 +166,18 @@ test('Shift+Left closing the drawer drops a stale prompt draft; Enter after reop
     await sleep(20)
     assert.equal(h.app.isSidebarOpen, true, 'Shift+Right reopens the drawer')
     h.app.tui.renderNow()
-    if (!screenPlain(h.app).includes('i 插话')) {
+    if (!screenPlain(h.app).includes('i prompt')) {
       h.mt.emitInput('\x1b[A')
       await sleep(10)
     }
     h.mt.emitInput('\r')
     await sleep(30)
     assert.equal(sent.length, 0, 'Enter after reopening must not send the dropped draft')
-    assert.ok(!screenPlain(h.app).includes('插话 calc >'))
+    assert.ok(!screenPlain(h.app).includes('Prompt calc ›'))
 
     h.mt.emitInput('i')
     await sleep(10)
-    assert.ok(screenPlain(h.app).includes('插话 calc > ▏'), 'fresh editor starts empty')
+    assert.ok(screenPlain(h.app).includes('Prompt calc › ▏'), 'fresh editor starts empty')
     h.mt.emitInput('h')
     h.mt.emitInput('i')
     h.mt.emitInput('\r')

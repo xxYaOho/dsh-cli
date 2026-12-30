@@ -233,9 +233,10 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 84, width: 36, height: 30 })
     const screen = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(screen.length, 30)
-    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Process'), 'row 0 keeps main text left and drawer right')
+    assert.ok(screen[0]?.startsWith('MAIN-0'), 'row 0 keeps main text left')
+    assert.ok(screen[1]?.startsWith('MAIN-1') && screen[1]?.slice(84).includes('Process'), 'drawer nav tab renders on row 1 with top breathing room')
     assert.ok(screen[29]?.startsWith('MAIN-29'), 'main text stays visible left of the drawer on the last row')
-    assert.ok(screen[29]?.slice(84).includes('Esc 关闭'), 'drawer footer occupies the last row of the right column')
+    assert.ok(screen[29]?.slice(84).includes('esc close'), 'drawer footer occupies the last row of the right column')
     for (const line of screen) {
       assert.ok(!line?.slice(0, 84).includes('Process'), 'drawer never bleeds into the main region')
     }
@@ -246,9 +247,9 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 70, width: 30, height: 24 })
     const resized = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(resized.length, 24)
-    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Proc'), '30-column compact header visible')
+    assert.ok(resized[1]?.startsWith('MAIN-1') && resized[1]?.slice(70).includes('Process'), '30-column single-tab header keeps full Process label')
     assert.ok(resized[23]?.startsWith('MAIN-23'), 'last row keeps main column left of the drawer')
-    assert.ok(resized[23]?.slice(70).includes('Esc 关闭'), '30-column drawer hint fits the last row')
+    assert.ok(resized[23]?.slice(70).includes('esc close'), '30-column drawer hint fits the last row')
 
     // full-window zoom: covers every row and follows terminal size without re-show
     mt.consumeWrites()
@@ -264,7 +265,7 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
     assert.equal(drawer.isFocused(), true, 'zoom toggle keeps keyboard focus on the drawer')
     const zoomed = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.ok(!zoomed[23]?.startsWith('MAIN-23'), 'zoom covers the status row')
-    assert.ok(zoomed[0]?.includes('Process Inspector'), zoomed[0])
+    assert.ok(zoomed[1]?.includes('Process') && zoomed[1]?.includes('nodes 0/0'), zoomed[1])
     mt.resize(120, 30)
     tui.renderNow()
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 120, height: 30 }, 'zoomed width 100% follows resize')
@@ -280,7 +281,7 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 0, width: 39, height: 12 })
     const narrow = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.ok(!narrow[11]?.startsWith('MAIN-11'), 'narrow full-width drawer covers every row')
-    assert.ok(narrow[11]?.includes('Esc 关闭'), 'narrow full-width drawer keeps its own hint on the last row')
+    assert.ok(narrow[11]?.includes('esc close'), 'narrow full-width drawer keeps its own hint on the last row')
   } finally {
     drawer.dispose()
     tui.stop()

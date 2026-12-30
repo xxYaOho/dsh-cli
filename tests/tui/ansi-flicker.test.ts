@@ -1137,8 +1137,12 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     h.mt.emitInput('f')
     await sleep(10)
     assert.equal(h.app.isDrawerZoomed, true, 'f switches to full-window mode')
-    h.mt.emitInput('e')
-    const inspector = collectDrawerScreens(h.app, h.mt, '\x1b[5~', 12)
+    // Expand each process node individually via Space while walking up with k.
+    for (let step = 0; step < 12; step += 1) {
+      h.mt.emitInput(' ')
+      h.mt.emitInput('k')
+    }
+    const inspector = collectDrawerScreens(h.app, h.mt, '\x1b[6~', 12)
     assert.ok(inspector.includes('SECRET_THINKING_LINE'), inspector)
     assert.ok(inspector.includes('SECOND_SECRET_THINKING'), inspector)
     assert.ok(inspector.includes('permission denied reading secret'), inspector)
@@ -1326,7 +1330,8 @@ test('Full-window drawer (f): frame sequence, live main turn, focus/draft restor
     await sleep(10)
     assert.equal(h.app.isDrawerZoomed, true, 'f enters full-window mode')
     h.app.tui.renderNow()
-    assert.ok(drawerScreenPlain(h.app).includes('Process Inspector'), 'zoomed process header visible')
+    const zoomedPlain = drawerScreenPlain(h.app)
+    assert.ok(zoomedPlain.includes('Process') && zoomedPlain.includes('nodes '), 'zoomed process header visible')
     await h.flush()
 
     background.resolve()

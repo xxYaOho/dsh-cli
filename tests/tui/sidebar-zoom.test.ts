@@ -76,15 +76,16 @@ test('zoomed process renders full terminal height (rows, not rows-1)', () => {
   const h = makeHarness([makeTurn('turn-a', [assistant('answer')])], 80, 12)
   const lines = h.panel.render(80)
   assert.equal(lines.length, 12, 'zoom covers every row including the status row')
-  assert.ok(stripTerminalSequences(lines[0] ?? '').includes('Process Inspector'))
+  const header = stripTerminalSequences(lines[1] ?? '')
+  assert.ok(header.includes('Process') && header.includes('nodes 1/1'), header)
   assert.ok(stripTerminalSequences(lines.at(-1) ?? '').includes('f drawer'))
 })
 
 test('empty process history renders a concise empty state and late turns appear after markDirty', () => {
   const h = makeHarness([], 60, 12)
   const text = screenText(h)
-  assert.ok(text.includes('Process Inspector'))
-  assert.ok(text.includes('暂无过程记录'))
+  assert.ok(text.includes('Process') && text.includes('nodes 0/0'))
+  assert.ok(text.includes('No process activity yet'))
   assert.equal(h.panel.focusedNodeId, undefined)
   assertWidths(h, 60)
 
@@ -95,7 +96,7 @@ test('empty process history renders a concise empty state and late turns appear 
   assert.ok(screenText(h).includes('late answer'))
 })
 
-test('keyboard navigation and single/all expansion controls follow the process tree', () => {
+test('keyboard navigation and Space expansion follow the process tree without consuming Enter or e/c', () => {
   const turns = [makeTurn('turn-a', [
     thinking('THINK_DETAIL'),
     tool({ callId: 'call-a', name: 'read', argumentsJson: '{"path":"a.ts"}', finished: true, ok: true, summary: 'SUMMARY_DETAIL' }),
@@ -111,22 +112,26 @@ test('keyboard navigation and single/all expansion controls follow the process t
   assert.ok(screenText(h).includes('SUMMARY_DETAIL'))
   h.panel.handleInput(' ')
   assert.equal(h.panel.expandedNodeIds.has('0:turn-a:1'), false)
+  // Enter, e, and c must not toggle or bulk-expand nodes.
   h.panel.handleInput('\r')
-  assert.equal(h.panel.expandedNodeIds.has('0:turn-a:1'), true)
-
-  h.panel.handleInput('e')
-  assert.deepEqual([...h.panel.expandedNodeIds].sort(), ['0:turn-a:0', '0:turn-a:1', '0:turn-a:2'])
-  assert.ok(screenText(h).includes('THINK_DETAIL'))
-  assert.ok(screenText(h).includes('ASSISTANT_DETAIL'))
-  h.panel.handleInput('c')
   assert.equal(h.panel.expandedNodeIds.size, 0)
+  h.panel.handleInput('e')
+  assert.equal(h.panel.expandedNodeIds.size, 0)
+  h.panel.handleInput(' ')
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-a:1'), true)
+  h.panel.handleInput('c')
+  assert.equal(h.panel.expandedNodeIds.has('0:turn-a:1'), true)
 
   h.panel.handleInput('\x1b[A')
   assert.equal(h.panel.focusedNodeId, '0:turn-a:0')
+  h.panel.handleInput(' ')
+  assert.ok(screenText(h).includes('THINK_DETAIL'))
   h.panel.handleInput('j')
   assert.equal(h.panel.focusedNodeId, '0:turn-a:1')
   h.panel.handleInput('\x1b[B')
   assert.equal(h.panel.focusedNodeId, '0:turn-a:2')
+  h.panel.handleInput(' ')
+  assert.ok(screenText(h).includes('ASSISTANT_DETAIL'))
   h.panel.handleInput('\x1b[B')
   assert.equal(h.panel.focusedNodeId, '0:turn-a:2')
 })
@@ -154,7 +159,11 @@ test('expanded details keep full thinking, arguments, summary, error, assistant 
     assistant('CONTINUED'),
   ])]
   const h = makeHarness(turns, 100, 60)
-  h.panel.handleInput('e')
+  // Expand all 4 nodes individually via Space.
+  for (let i = 0; i < 4; i += 1) {
+    h.panel.handleInput(' ')
+    h.panel.handleInput('k')
+  }
   const text = screenText(h)
 
   assert.ok(text.includes('THINK_LINE_1'))
@@ -174,7 +183,7 @@ test('expanded details keep full thinking, arguments, summary, error, assistant 
   const failedHeader = lines.find((line) => line.includes('read'))
   assert.ok(pendingHeader?.includes('interrupted/pending'))
   assert.equal(pendingHeader?.includes('failed'), false)
-  assert.ok(failedHeader?.includes('✗ failed'))
+  assert.ok(failedHeader?.includes('✕ failed'))
   assert.equal(failedHeader?.includes('interrupted/pending'), false)
   assert.equal(lines.filter((line) => line.includes('Assistant')).length, 1)
   assertWidths(h, 100)
@@ -290,5 +299,5 @@ test('Kitty key release sequences are ignored by the panel input handler', () =>
   assert.equal(h.panel.expandedNodeIds.size, 1)
   h.panel.handleInput('\x1b[99;5:3u')
   assert.equal(h.panel.active, true)
-  assert.ok(before.includes('Process Inspector'))
+  assert.ok(before.includes('Process') && before.includes('nodes 1/1'))
 })

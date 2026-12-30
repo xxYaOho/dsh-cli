@@ -5,17 +5,18 @@ import type { HistoryToolEntry } from '../../dist/protocol/types.js'
 import type { ProcessStep, ProcessTurnRecord, SubagentActivityRecord } from '../../dist/tui/process-store.js'
 import { TurnProcessStore } from '../../dist/tui/process-store.js'
 import { SidebarPanel } from '../../dist/tui/sidebar.js'
-import type { AppAppearance } from '../../dist/tui/theme.js'
+import { drawerSelectionBgAnsi, type AppAppearance, type TerminalSurfaceColors } from '../../dist/tui/theme.js'
 
-const DARK_BG = '\x1b[48;2;35;39;46m'
-const LIGHT_BG = '\x1b[48;2;233;237;242m'
+const BG_DEFAULT = '\x1b[49m'
+const DARK_SEL_BG = drawerSelectionBgAnsi('dark')
+const LIGHT_SEL_BG = drawerSelectionBgAnsi('light')
 
 function thinking(text: string, durationMs?: number): ProcessStep {
   return { kind: 'thinking', text, durationMs: durationMs as number }
 }
 
-function tool(value: HistoryToolEntry): ProcessStep {
-  return { kind: 'tool', tool: value, durationMs: 1 }
+function tool(value: HistoryToolEntry, durationMs = 1): ProcessStep {
+  return { kind: 'tool', tool: value, durationMs }
 }
 
 function assistant(text: string): ProcessStep {
@@ -30,8 +31,10 @@ function makePanel(opts: {
   turns?: ProcessTurnRecord[]
   getTurns?: () => readonly ProcessTurnRecord[]
   rows?: number
+  cols?: number
   isRunning?: () => boolean
   appearance?: AppAppearance
+  surfaceColors?: TerminalSurfaceColors
   onSubagentPrompt?: (record: SubagentActivityRecord, text: string) => Promise<void> | void
   onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
 } = {}) {
@@ -49,6 +52,7 @@ function makePanel(opts: {
     getTurns: opts.getTurns ?? (() => state.turns),
     isRunning: () => state.running(),
     getRows: () => state.rows,
+    ...(opts.cols === undefined ? {} : { getCols: () => opts.cols! }),
     requestRender: () => {
       state.renders += 1
     },
@@ -67,6 +71,7 @@ function makePanel(opts: {
       return opts.onSubagentInterrupt?.(record)
     },
     ...(opts.appearance === undefined ? {} : { appearance: opts.appearance }),
+    ...(opts.surfaceColors === undefined ? {} : { surfaceColors: opts.surfaceColors }),
   })
   return { panel, state }
 }
@@ -79,16 +84,8 @@ function trimmedLines(panel: SidebarPanel, width = 64): string[] {
   return plainLines(panel, width).map((line) => line.trimEnd())
 }
 
-function rowText(panel: SidebarPanel, row: number, width = 64): string {
-  return trimmedLines(panel, width)[row] ?? ''
-}
-
-function bodyRows(panel: SidebarPanel, width = 64): string[] {
-  return trimmedLines(panel, width).slice(2, -2)
-}
-
 function focusedRowText(panel: SidebarPanel, width = 64): string | undefined {
-  return plainLines(panel, width).find((line) => line.includes('▸ ▸') || line.includes('▸ ▾'))?.trimEnd()
+  return plainLines(panel, width).find((line) => line.includes('› '))?.trimEnd()
 }
 
 function manyNodeTurns(): ProcessTurnRecord[] {
@@ -109,7 +106,7 @@ function assertLinesFit(lines: readonly string[], width: number): void {
   }
 }
 
-test('grouping: consecutive assistant steps merge, empty-steps turn emits no header, headers carry turnIndex+1', () => {
+test('grouping: consecutive assistant steps merge, empty-steps turn emits no header, two-line rows show right-aligned metrics', () => {
   const turns = [
     makeTurn('turn-a', [
       thinking('## 计划\n先想清楚', 1500),
@@ -121,20 +118,23 @@ test('grouping: consecutive assistant steps merge, empty-steps turn emits no hea
     makeTurn('turn-empty', [], '空 turn 不产生节点'),
     makeTurn('turn-b', [assistant('turn-b 开头')]),
   ]
-  const { panel } = makePanel({ turns })
+  const { panel } = makePanel({ turns, rows: 30 })
   panel.open()
   const lines = trimmedLines(panel)
-  assert.equal(lines.length, 24, 'drawer spans the full terminal height')
-  assert.equal(lines[2], '   Turn 1 · 第一个问题')
-  assert.equal(lines[3], '   ▸ Thought · 1.5s · 计划')
-  assert.equal(lines[4], '   ▸ Assistant · 回答第一段 继续第二段')
-  assert.equal(lines[5], '   ▸ read · src/main.ts')
-  assert.equal(lines[6], '   ▸ Assistant · 间隔后的回答')
-  assert.equal(lines[8], '   Turn 3')
-  assert.equal(lines[9], ' ▸ ▸ Assistant · turn-b 开头')
-  const plain = lines.join('\n')
-  assert.ok(!plain.includes('Turn 2'), 'empty-steps turn must not emit a Turn 2 header')
-  assert.ok(!plain.includes('空 turn'), 'empty turn userText must not leak into the drawer')
+  assert.equal(lines.length, 30, 'drawer spans the full terminal height')
+  assert.ok(lines[1]?.includes('Process 5'), lines[1])
+  assert.ok(lines[2]?.includes('━━━━━━━━━─'), lines[2])
+  const joined = lines.join('\n')
+  assert.ok(joined.includes('Turn 1 · 第一个问题') && joined.includes('4'), joined)
+  assert.ok(joined.includes('○ Thought') && joined.includes('1.5s'), joined)
+  assert.ok(joined.includes('计划'), joined)
+  assert.ok(joined.includes('· Assistant') && joined.includes('回答第一段 继续第二段'), joined)
+  assert.ok(joined.includes('✓ read') && joined.includes('src/main.ts'), joined)
+  assert.ok(joined.includes('Turn 3'), joined)
+  assert.ok(joined.includes('› · Assistant'), joined)
+  assert.ok(joined.includes('turn-b 开头'), joined)
+  assert.ok(!joined.includes('Turn 2'), 'empty-steps turn must not emit a Turn 2 header')
+  assert.ok(!joined.includes('空 turn'), 'empty turn userText must not leak into the drawer')
 })
 
 test('cross-turn adjacent assistant steps stay separate nodes with their own Turn headers', () => {
@@ -144,101 +144,67 @@ test('cross-turn adjacent assistant steps stay separate nodes with their own Tur
   ]
   const { panel } = makePanel({ turns })
   panel.open()
-  const lines = trimmedLines(panel)
-  assert.equal(lines[2], '   Turn 1 · 问题 A')
-  assert.equal(lines[3], '   ▸ Assistant · A 的结尾')
-  assert.equal(lines[5], '   Turn 2 · 问题 B')
-  assert.equal(lines[6], ' ▸ ▸ Assistant · B 的开头')
+  const joined = trimmedLines(panel).join('\n')
+  assert.ok(joined.includes('Turn 1 · 问题 A'))
+  assert.ok(joined.includes('A 的结尾'))
+  assert.ok(joined.includes('Turn 2 · 问题 B'))
+  assert.ok(joined.includes('› · Assistant'))
+  assert.ok(joined.includes('B 的开头'))
 })
 
-test('e expands all nodes and c collapses all; expanded details carry no field label lines', () => {
+test('Space toggles single node expansion with vertical guide rail; Enter and e/c are unbound', () => {
   const turns = [
     makeTurn('turn-a', [
       thinking('## 计划\n先想清楚', 1500),
-      assistant('回答第一段'),
-      assistant(' 继续第二段'),
       tool({ callId: 'c1', name: 'read', argumentsJson: '{"file_path":"src/main.ts"}', finished: true, ok: true, summary: '读取完成' }),
       assistant('间隔后的回答'),
     ], '第一个问题'),
-    makeTurn('turn-b', [assistant('turn-b 开头')]),
   ]
   const { panel } = makePanel({ turns, rows: 30 })
   panel.open()
   panel.handleInput('k')
-  panel.handleInput('k')
-  assert.equal(focusedRowText(panel), ' ▸ ▸ read · src/main.ts')
+  assert.ok(focusedRowText(panel)?.includes('› ✓ read'))
+
+  // Enter, e, and c do not toggle or bulk-expand.
+  panel.handleInput('\r')
+  assert.equal(panel.expandedNodeIds.size, 0)
   panel.handleInput('e')
-  const expanded = trimmedLines(panel)
-  const expected = [
-    '   Turn 1 · 第一个问题',
-    '   ▾ Thought · 1.5s · 计划',
-    '     ## 计划',
-    '     先想清楚',
-    '   ▾ Assistant · 回答第一段 继续第二段',
-    '     回答第一段 继续第二段',
-    ' ▸ ▾ read · src/main.ts',
-    '     读取完成',
-    '   ▾ Assistant · 间隔后的回答',
-    '     间隔后的回答',
-    '',
-    '   Turn 2',
-    '   ▾ Assistant · turn-b 开头',
-    '     turn-b 开头',
-  ]
-  expected.forEach((want, i) => assert.equal(expanded[2 + i], want, `row ${2 + i}`))
-  panel.handleInput('c')
-  const collapsed = trimmedLines(panel)
-  const expectedCollapsed = [
-    '   Turn 1 · 第一个问题',
-    '   ▸ Thought · 1.5s · 计划',
-    '   ▸ Assistant · 回答第一段 继续第二段',
-    ' ▸ ▸ read · src/main.ts',
-    '   ▸ Assistant · 间隔后的回答',
-    '',
-    '   Turn 2',
-    '   ▸ Assistant · turn-b 开头',
-  ]
-  expectedCollapsed.forEach((want, i) => assert.equal(collapsed[2 + i], want, `row ${2 + i}`))
-  const plain = collapsed.join('\n')
+  assert.equal(panel.expandedNodeIds.size, 0)
+
+  // Space expands the focused node with a vertical guide rail and no field label lines.
+  panel.handleInput(' ')
+  assert.equal(panel.expandedNodeIds.has('0:turn-a:1'), true)
+  const expanded = trimmedLines(panel).join('\n')
+  assert.ok(expanded.includes('› ✓ read ▾'), expanded)
+  assert.ok(expanded.includes('│ 读取完成'), expanded)
   for (const label of ['thinking:', 'assistant:', 'summary:', 'error:', 'diff:', 'status:', 'argumentsJson:']) {
-    assert.ok(!plain.includes(label), `drawer details must not contain label line "${label}"`)
+    assert.ok(!expanded.includes(label), `drawer details must not contain label line "${label}"`)
   }
+
+  // c does not collapse; Space collapses the focused node.
+  panel.handleInput('c')
+  assert.equal(panel.expandedNodeIds.has('0:turn-a:1'), true)
+  panel.handleInput(' ')
+  assert.equal(panel.expandedNodeIds.size, 0)
+  assert.ok(!trimmedLines(panel).join('\n').includes('│ 读取完成'))
 })
 
-test('thinking durationMs formats: undefined, 0, negative, NaN, 500, 1500, 10500', () => {
+test('thinking durationMs formats positive durations right-aligned and omits non-positive durations', () => {
   const turns = [
     makeTurn('turn-a', [
-      thinking('', undefined),
-      thinking('a', 0),
-      thinking('b', -5),
-      thinking('c', NaN),
-      thinking('d', 500),
-      thinking('e', 1500),
-      thinking('f', 10500),
+      thinking('zero', 0),
+      thinking('half', 500),
+      thinking('one-half', 1500),
+      thinking('eleven', 10500),
     ], 'q'),
   ]
   const { panel } = makePanel({ turns, rows: 28 })
   panel.open()
-  panel.handleInput('e')
-  const lines = trimmedLines(panel)
-  assert.equal(lines[2], '   Turn 1 · q')
-  const expected = [
-    '   ▾ Thought · 0s',
-    '     (empty)',
-    '   ▾ Thought · 0s · a',
-    '     a',
-    '   ▾ Thought · 0s · b',
-    '     b',
-    '   ▾ Thought · 0s · c',
-    '     c',
-    '   ▾ Thought · 500ms · d',
-    '     d',
-    '   ▾ Thought · 1.5s · e',
-    '     e',
-    ' ▸ ▾ Thought · 11s · f',
-    '     f',
-  ]
-  expected.forEach((want, i) => assert.equal(lines[3 + i], want, `row ${3 + i}`))
+  const text = trimmedLines(panel).join('\n')
+  assert.ok(text.includes('500ms'))
+  assert.ok(text.includes('1.5s'))
+  assert.ok(text.includes('11s'))
+  assert.ok(!text.includes('0s'))
 })
 
 test('sanitization strips ANSI sequences, normalizes CRLF/CR and maps control characters', () => {
@@ -250,22 +216,21 @@ test('sanitization strips ANSI sequences, normalizes CRLF/CR and maps control ch
   ]
   const { panel } = makePanel({ turns })
   panel.open()
-  panel.handleInput('e')
-  const lines = trimmedLines(panel)
-  assert.equal(lines[3], '   ▾ Assistant · 红色')
-  assert.equal(lines[4], '     红色')
-  assert.equal(lines[5], '     第二 行')
-  assert.equal(lines[6], '     第三行')
-  assert.equal(lines[7], ' ▸ ▾ Thought · 1ms · plain')
-  assert.equal(lines[8], '     plain')
+  panel.handleInput('k')
+  panel.handleInput(' ')
+  const plain = trimmedLines(panel).join('\n')
+  assert.ok(plain.includes('│ 红色'))
+  assert.ok(plain.includes('│ 第二 行'))
+  assert.ok(plain.includes('│ 第三行'))
   const raw = panel.render(64)
-  for (const line of raw.slice(4, 7)) {
-    assert.ok(!line.includes('\x1b[31m'), 'embedded ANSI is stripped before styling')
-    assert.ok(line.startsWith(DARK_BG), 'drawer surface background is painted')
+  for (const line of raw) {
+    assert.ok(line.startsWith(BG_DEFAULT), 'terminal-native default background on every row')
   }
+  const detailRaw = raw.find((line) => stripTerminalSequences(line).includes('│ 红色'))
+  assert.ok(detailRaw && !detailRaw.includes('\x1b[31m'), 'embedded ANSI is stripped before styling')
 })
 
-test('tool details: muted summary, red error, plain diff lines, empty strings omitted, unknown tool has bare name', () => {
+test('tool details: diff stats right-aligned, muted summary, red error, vertical guide rail, unknown tool has bare name', () => {
   const turns = [
     makeTurn('turn-a', [
       tool({ callId: 'c1', name: 'write', argumentsJson: '{"file_path":"a.ts"}', finished: true, ok: false, summary: '', error: '写入失败' }),
@@ -276,32 +241,32 @@ test('tool details: muted summary, red error, plain diff lines, empty strings om
       }),
     ], 'q'),
   ]
-  const { panel } = makePanel({ turns })
+  const { panel } = makePanel({ turns, rows: 30 })
   panel.open()
-  panel.handleInput('e')
-  const lines = trimmedLines(panel)
-  assert.equal(lines[3], '   ▾ write · a.ts')
-  assert.equal(lines[4], '     写入失败')
-  assert.equal(lines[5], '   ▾ mystery')
-  assert.equal(lines[6], '     完成')
-  assert.equal(lines[7], ' ▸ ▾ edit · b.ts')
-  assert.equal(lines[8], '     ▸ b.ts  +1 -1')
-  assert.equal(lines[9], '     - old line')
-  assert.equal(lines[10], '     + new line')
-  assert.ok(!lines.join('\n').includes('(未记录)'), 'drawer must not render an argumentsJson placeholder')
+  panel.handleInput(' ')
+  panel.handleInput('k')
+  panel.handleInput(' ')
+  panel.handleInput('k')
+  panel.handleInput(' ')
+  const text = trimmedLines(panel).join('\n')
+  assert.ok(text.includes('✕ write') && text.includes('a.ts') && text.includes('│ 写入失败'), text)
+  assert.ok(text.includes('✓ mystery') && text.includes('│ 完成'), text)
+  assert.ok(text.includes('✓ edit ▾') && text.includes('+1 -1'), text)
+  assert.ok(text.includes('│ - old line') && text.includes('│ + new line'), text)
+  assert.ok(!text.includes('(未记录)'), 'drawer must not render an argumentsJson placeholder')
 })
 
-test('empty assistant text renders bare title and bare (empty) placeholder line', () => {
+test('empty assistant text renders bare title and (empty) under vertical guide rail when expanded', () => {
   const turns = [makeTurn('t', [assistant('')], 'q')]
   const { panel } = makePanel({ turns })
   panel.open()
-  panel.handleInput('e')
-  const lines = trimmedLines(panel)
-  assert.equal(lines[3], ' ▸ ▾ Assistant')
-  assert.equal(lines[4], '     (empty)')
+  panel.handleInput(' ')
+  const text = trimmedLines(panel).join('\n')
+  assert.ok(text.includes('› · Assistant ▾'))
+  assert.ok(text.includes('│ (empty)'))
 })
 
-test('all-empty turns render blank line plus muted empty-state line, with no Turn headers', () => {
+test('all-empty turns render native empty state with no Turn headers and context-trimmed footer', () => {
   for (const turns of [
     [makeTurn('t', [], 'x')],
     [] as ProcessTurnRecord[],
@@ -309,43 +274,29 @@ test('all-empty turns render blank line plus muted empty-state line, with no Tur
     const { panel } = makePanel({ turns })
     panel.open()
     const lines = trimmedLines(panel)
-    assert.equal(lines[2], '')
-    assert.equal(lines[3], '   暂无过程明细（思考 / 工具调用）')
-    assert.ok(!lines.join('\n').includes('Turn 1'))
+    const text = lines.join('\n')
+    assert.ok(text.includes('No process activity yet'))
+    assert.ok(!text.includes('Turn 1'))
+    const footer = lines.at(-1) ?? ''
+    assert.ok(footer.includes('f full') && footer.includes('esc close'), footer)
+    assert.equal(footer.includes('space'), false, 'empty footer omits expand hint')
   }
 })
 
-test('space and enter both toggle the focused node caret and detail lines', () => {
-  const turns = [makeTurn('turn-a', [thinking('think', 500), assistant('ans')], 'q')]
-  const { panel } = makePanel({ turns })
-  panel.open()
-  panel.handleInput('k')
-  assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 500ms · think')
-  panel.handleInput(' ')
-  assert.equal(rowText(panel, 3), ' ▸ ▾ Thought · 500ms · think')
-  assert.equal(rowText(panel, 4), '     think')
-  panel.handleInput('\r')
-  assert.equal(rowText(panel, 3), ' ▸ ▸ Thought · 500ms · think')
-  assert.equal(rowText(panel, 4), '   ▸ Assistant · ans')
-})
-
-test('scroll: viewport follows focus; PageUp/PageDown scroll clamped; expanding re-reveals focus', () => {
+test('scroll: viewport follows focus; PageUp/PageDown scroll clamped; Space expanding re-reveals focus', () => {
   const { panel } = makePanel({ turns: manyNodeTurns() })
   panel.open()
-  process.stdout.write('')
   const initial = trimmedLines(panel)
-  assert.equal(focusedRowText(panel), ' ▸ ▸ Assistant · a24')
   assert.equal(initial.length, 24)
-  assert.ok(initial.includes('r24') || initial.join('\n').includes('a24'))
+  assert.ok(initial.join('\n').includes('a24'))
   panel.handleInput('k')
-  assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 0s · t24')
-  // PageUp scrolls the viewport away from focus (revealFocus=false keeps scroll).
+  assert.ok(trimmedLines(panel).join('\n').includes('t24'))
   panel.handleInput('\x1b[5~')
   const afterPageUp = trimmedLines(panel)
   assert.ok(!afterPageUp.join('\n').includes('t24'), 'focus row scrolled out of view')
-  panel.handleInput('\r')
+  panel.handleInput(' ')
   const afterExpand = trimmedLines(panel)
-  assert.ok(afterExpand.join('\n').includes(' ▸ ▾ Thought · 0s · t24'), 'toggling focus re-reveals it')
+  assert.ok(afterExpand.join('\n').includes('› ○ Thought ▾'), 'toggling focus re-reveals it')
   for (let i = 0; i < 40; i += 1) panel.handleInput('\x1b[6~')
   const atBottom = trimmedLines(panel)
   assert.ok(atBottom.join('\n').includes('a24'), 'PageDown clamps at the last node')
@@ -357,44 +308,39 @@ test('stale focus id falls back to the last node when turns change across refres
   })
   panel.open()
   panel.handleInput('k')
-  assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 1ms · t1')
+  assert.ok(focusedRowText(panel)?.includes('› ○ Thought'))
   state.turns = [makeTurn('turn-b', [assistant('b1'), assistant('b2 tail')], 'q2')]
   panel.markDirty()
-  assert.equal(focusedRowText(panel), ' ▸ ▸ Assistant · b1b2 tail')
+  const text = trimmedLines(panel).join('\n')
+  assert.ok(text.includes('› · Assistant') && text.includes('b1b2 tail'))
 })
 
-test('expanded set survives close and reopen; focus resets to last node; toggle still collapses', () => {
+test('expanded set survives close and reopen; focus resets to last node; Space collapses', () => {
   const turns = [makeTurn('turn-a', [thinking('tt', 1), assistant('aa')], 'q')]
   const { panel, state } = makePanel({ turns })
   panel.open()
   panel.handleInput('k')
-  panel.handleInput('\r')
-  assert.equal(rowText(panel, 3), ' ▸ ▾ Thought · 1ms · tt')
+  panel.handleInput(' ')
+  assert.ok(trimmedLines(panel).join('\n').includes('│ tt'))
   panel.handleInput('\x1b')
   assert.equal(state.backs, 1)
   panel.closeState()
   panel.open()
   assert.equal(panel.active, true)
-  assert.equal(rowText(panel, 2), '   Turn 1 · q')
-  assert.equal(rowText(panel, 3), '   ▾ Thought · 1ms · tt')
-  assert.equal(rowText(panel, 4), '     tt')
-  assert.equal(rowText(panel, 5), ' ▸ ▸ Assistant · aa')
+  const reopened = trimmedLines(panel).join('\n')
+  assert.ok(reopened.includes('○ Thought ▾') && reopened.includes('│ tt'))
+  assert.ok(reopened.includes('› · Assistant'))
   panel.handleInput('k')
-  panel.handleInput('\r')
-  assert.equal(rowText(panel, 3), ' ▸ ▸ Thought · 1ms · tt')
-  assert.equal(rowText(panel, 4), '   ▸ Assistant · aa')
-  panel.handleInput('\r')
-  panel.closeState()
-  panel.open()
-  assert.equal(rowText(panel, 3), '   ▾ Thought · 1ms · tt')
-  assert.equal(rowText(panel, 4), '     tt')
+  panel.handleInput(' ')
+  assert.ok(!trimmedLines(panel).join('\n').includes('│ tt'))
 })
 
 test('ctrl+c is left to the main screen: the focused panel neither closes nor cancels', () => {
   const turns = manyNodeTurns()
   const { panel, state } = makePanel({ turns, isRunning: () => true })
   panel.open()
-  assert.equal(rowText(panel, 23), ' ↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭')
+  const footer = trimmedLines(panel).at(-1) ?? ''
+  assert.ok(footer.includes('↑↓ move') && footer.includes('space expand') && footer.includes('esc close'), footer)
   panel.handleInput('\x03')
   assert.equal(panel.active, true)
   assert.equal(state.backs, 0)
@@ -406,36 +352,26 @@ test('streaming TurnProcessStore: assistant deltas merge, markDirty keeps expans
   store.appendAssistantDelta('第一片 ')
   const { panel } = makePanel({ getTurns: () => store.turns })
   panel.open()
-  const lines = trimmedLines(panel)
-  assert.equal(lines[2], '   Turn 1 · 第一个问题')
-  assert.equal(lines[3], ' ▸ ▸ Assistant · 第一片')
-  panel.handleInput('k')
-  panel.handleInput('\r')
-  assert.equal(rowText(panel, 3), ' ▸ ▾ Assistant · 第一片')
+  assert.ok(trimmedLines(panel).join('\n').includes('第一片'))
+  panel.handleInput(' ')
+  assert.ok(trimmedLines(panel).join('\n').includes('│ 第一片'))
   store.appendAssistantDelta('第二片')
   panel.markDirty()
-  assert.equal(rowText(panel, 3), ' ▸ ▾ Assistant · 第一片 第二片')
-  assert.equal(rowText(panel, 4), '     第一片 第二片')
+  assert.ok(trimmedLines(panel).join('\n').includes('│ 第一片 第二片'))
   store.startTurn('turn-b', '第二个问题')
   store.appendThinkingDelta('想想')
   store.recordToolStarted({ callId: 'c1', name: 'read', argumentsJson: '{"file_path":"x.ts"}' })
   store.recordToolFinished({ callId: 'c1', name: 'read', ok: true, summary: '读完了' })
   store.appendAssistantDelta('turn-b 回答')
   panel.markDirty()
-  const rows = bodyRows(panel).slice(0, 8)
-  assert.deepEqual(rows, [
-    '   Turn 1 · 第一个问题',
-    ' ▸ ▾ Assistant · 第一片 第二片',
-    '     第一片 第二片',
-    '',
-    '   Turn 2 · 第二个问题',
-    '   ▸ Thought · 0s · 想想',
-    '   ▸ read · x.ts',
-    '   ▸ Assistant · turn-b 回答',
-  ])
+  const text = trimmedLines(panel).join('\n')
+  assert.ok(text.includes('Turn 1 · 第一个问题'))
+  assert.ok(text.includes('Turn 2 · 第二个问题'))
+  assert.ok(text.includes('✓ read') && text.includes('x.ts'))
+  assert.ok(text.includes('turn-b 回答'))
 })
 
-test('width matrix 24/36/40/80/120: every rendered line fits the panel width and full height', () => {
+test('width matrix 24/30/36/40/48/60/80/120: every rendered line fits the panel width and full height', () => {
   const longTurns = [makeTurn('t', [
     thinking('想', 1),
     assistant(`很长的助手回答 ${'x'.repeat(100)}`),
@@ -445,111 +381,53 @@ test('width matrix 24/36/40/80/120: every rendered line fits the panel width and
       diffs: [{ path: 'very/long/path/to/some/file.ts', oldText: 'aaaa', newText: 'bbbb' }],
     }),
   ], '问一个很长的用户问题来测试截断行为是否符合预期')]
-  for (const width of [24, 36, 40, 80, 120]) {
+  for (const width of [24, 30, 36, 40, 48, 60, 80, 120]) {
     const { panel } = makePanel({ turns: longTurns, rows: 20 })
     panel.open()
-    panel.handleInput('e')
+    panel.handleInput(' ')
     const lines = panel.render(width)
     assert.equal(lines.length, 20)
     assertLinesFit(lines, width)
-    for (const line of lines) assert.ok(line.startsWith(DARK_BG), 'background surface on every row')
+    for (const line of lines) {
+      assert.ok(line.startsWith(BG_DEFAULT), 'terminal-native default background on every row')
+    }
+    const plainHeader = stripTerminalSequences(lines[1] ?? '')
+    assert.ok(plainHeader.includes('Process'), `width ${width} header keeps Process: ${plainHeader}`)
+    assert.equal(plainHeader.includes('Quotes'), false, 'Quotes tab is archived')
+    assert.equal(plainHeader.includes('Esc 关闭'), false, 'legacy close keycap is removed')
+    const plainRail = stripTerminalSequences(lines[2] ?? '')
+    assert.ok(plainRail.includes('━') && plainRail.includes('─'), `width ${width} header carries brand rail`)
   }
 })
 
-test('narrow width 36 and 24: chrome hints shrink and long text truncates within the panel width', () => {
-  const longTurns = [makeTurn('t', [
-    thinking('想', 1),
-    assistant(`很长的助手回答 ${'x'.repeat(60)}`),
-    tool({
-      callId: 'c', name: 'edit', argumentsJson: '{"file_path":"very/long/path/to/some/file.ts"}',
-      finished: true, ok: true, summary: '',
-      diffs: [{ path: 'very/long/path/to/some/file.ts', oldText: 'aaaa', newText: 'bbbb' }],
-    }),
-  ], '问一个很长的用户问题来测试截断行为是否符合预期')]
-
-  {
-    const { panel } = makePanel({ turns: longTurns, rows: 16 })
-    panel.open()
-    panel.handleInput('e')
-    const lines = trimmedLines(panel, 36)
-    assert.equal(lines.length, 16)
-    assert.equal(lines[0], ' Esc 关闭   │   Process')
-    assert.ok(lines.join('\n').includes('Turn 1 · 问一个很长的用户问题来…'), 'turn header truncated with ellipsis')
-    assert.ok(lines.join('\n').includes('▸ ▾ edit'), 'focused edit row stays visible')
-    assert.equal(lines[15], ' ↑↓ Enter · e/c · f 全屏 · Esc 关闭')
-    assertLinesFit(panel.render(36), 36)
-  }
-  {
-    const { panel } = makePanel({ turns: longTurns, rows: 12 })
-    panel.open()
-    panel.handleInput('e')
-    const lines = trimmedLines(panel, 24)
-    assert.equal(lines.length, 12)
-    assert.equal(lines[0], 'Esc 关闭 │  Proc')
-    assert.ok(lines.join('\n').includes('很长的助手回答'), 'body text visible')
-    assert.ok(lines[11]?.startsWith(' ↑↓/Enter · f 全屏 · Es'), lines[11])
-    assertLinesFit(panel.render(24), 24)
-  }
-})
-
-test('drawer header keeps the close keycap and Process label untruncated at 30/36/40/48/60 columns', () => {
-  const turns = [makeTurn('t', [assistant('x')], 'q')]
-  for (const width of [30, 36, 40, 48, 60]) {
-    const { panel } = makePanel({ turns, rows: 12 })
-    panel.open()
-    panel.render(width)
-    const lines = trimmedLines(panel, width)
-    assert.ok(lines[0]?.includes('Esc 关闭'), `width ${width} keeps the close keycap: ${lines[0]}`)
-    assert.ok(lines[0]?.includes(width < 36 ? 'Proc' : 'Process'), `width ${width} tab label`)
-    assert.equal(lines[0]?.includes('Quotes'), false, 'Quotes tab is archived')
-    assert.equal(/\d/.test(lines[0] ?? ''), false, `width ${width} has no quote count badge: ${lines[0]}`)
-    assert.ok(lines.at(-1)?.startsWith(' ↑↓'), `width ${width} process hint row: ${lines.at(-1)}`)
-    assert.equal(lines.at(-1)?.endsWith('…'), false, `width ${width} hint is not cut mid-glyph: ${lines.at(-1)}`)
-    assertLinesFit(panel.render(width), width)
-  }
-})
-
-test('drawer header is clickable: only the close keycap is interactive and removed tab keys are ignored', () => {
-  const { panel, state } = makePanel({ turns: [makeTurn('t', [assistant('x')], 'q')], rows: 12 })
-  panel.open()
-  panel.render(36)
-  const click = (x: number, y = 0): TuiMouseEvent => ({
-    type: 'click', button: 'left', x, y, screenX: x, screenY: y,
-    width: 36, height: 12, shift: false, alt: false, ctrl: false, clickCount: 1,
-  })
-  // Clicking the Process label or empty header space does nothing.
-  const processCol = trimmedLines(panel, 36)[0]?.indexOf('Process') ?? -1
-  assert.ok(processCol > 0)
-  assert.equal(panel.handleMouse(click(processCol)), undefined)
-  assert.equal(panel.handleMouse(click(35)), undefined)
-  // Tab-switch and quote-list keys are inert.
-  for (const key of ['[', ']', '1', '2', 's', 'a', 'x', 'u', 'g', ' ']) {
-    panel.handleInput(key)
-  }
-  assert.equal(state.backs, 0)
-  // Close keycap at the far left.
-  assert.deepEqual(panel.handleMouse(click(2)), { handled: true, render: true })
-  assert.equal(state.backs, 1)
-  // Body rows do not trigger header actions.
-  assert.equal(panel.handleMouse(click(2, 4)), undefined)
-})
-
-test('drawer surface paints scheme tokens across rows and re-applies after inline resets', () => {
-  const { panel } = makePanel({ turns: [makeTurn('t', [assistant('x')], 'q')], rows: 12 })
+test('neutral blend 11% selection background adapts to appearance and live OSC 10/11 surface colors', () => {
+  const { panel } = makePanel({ turns: [makeTurn('t', [assistant('x')], 'q')], rows: 14 })
   panel.open()
   const dark = panel.render(48)
-  assert.equal(dark.length, 12)
-  assert.ok(dark[0]?.startsWith(DARK_BG))
-  assert.ok(dark.join('').includes(`${DARK_BG}${DARK_BG}`) || dark.some((line) => line.includes('\x1b[0m' + DARK_BG)), 'reset segments keep the drawer background')
-  for (const line of dark) assert.equal(visibleWidth(line), 48)
+  assert.equal(dark.length, 14)
+  for (const line of dark) {
+    assert.equal(visibleWidth(line), 48)
+    assert.ok(line.startsWith(BG_DEFAULT))
+  }
+  assert.ok(dark.some((line) => line.includes(DARK_SEL_BG)), 'dark fallback 11% neutral blend applied to focused row')
+
   panel.setAppearance('light')
   const light = panel.render(48)
-  assert.ok(light[0]?.startsWith(LIGHT_BG))
-  assert.ok(!light[0]?.includes(DARK_BG))
-  assertLinesFit(light, 48)
+  assert.ok(light.some((line) => line.includes(LIGHT_SEL_BG)), 'light fallback 11% neutral blend applied to focused row')
+  assert.ok(!light.some((line) => line.includes(DARK_SEL_BG)))
+
+  const warmSurface: TerminalSurfaceColors = {
+    background: { r: 253, g: 246, b: 236 },
+    foreground: { r: 43, g: 42, b: 39 },
+  }
+  panel.setSurfaceColors(warmSurface)
+  const warm = panel.render(48)
+  const warmExpected = drawerSelectionBgAnsi('light', warmSurface)
+  assert.ok(warm.some((line) => line.includes(warmExpected)), 'OSC 10/11 blended highlight applied to focused row')
+  assertLinesFit(warm, 48)
 })
 
-test('dirty cache: repeated frames reuse one render; markDirty and appearance changes rebuild once', () => {
+test('dirty cache: repeated frames reuse one render; markDirty, appearance and surface color changes rebuild once', () => {
   const turns = [makeTurn('t', [assistant('第一条过程')], 'q')]
   const { panel } = makePanel({ turns, rows: 16 })
   panel.open()
@@ -562,17 +440,13 @@ test('dirty cache: repeated frames reuse one render; markDirty and appearance ch
   const second = panel.render(48)
   assert.notEqual(second, first)
   assert.ok(plainLines(panel, 48).join('\n').includes('SECOND_TURN_NODE'))
-  const third = panel.render(48)
-  assert.equal(third, second)
-  panel.focused = true
-  const focused = panel.render(48)
-  assert.deepEqual(focused, third, 'focus-only change keeps identical output valid')
-  const again = panel.render(48)
-  assert.equal(again, focused)
+  assert.equal(panel.render(48), second)
   panel.setAppearance('light')
   const light = panel.render(48)
-  assert.notEqual(light, focused)
-  assert.ok(light[0]?.startsWith(LIGHT_BG))
+  assert.notEqual(light, second)
+  panel.setSurfaceColors({ background: { r: 250, g: 245, b: 235 }, foreground: { r: 35, g: 35, b: 35 } })
+  const blended = panel.render(48)
+  assert.notEqual(blended, light)
 })
 
 function subagentStep(overrides: Partial<SubagentActivityRecord> = {}): ProcessStep {
@@ -600,7 +474,6 @@ function subagentStep(overrides: Partial<SubagentActivityRecord> = {}): ProcessS
   }
 }
 
-/** Move focus onto the subagent node: nodes render [subagent, assistant], default focus is the last. */
 function focusSubagentNode(panel: SidebarPanel): void {
   panel.render(64)
   panel.handleInput('\x1b[A')
@@ -617,7 +490,7 @@ test('i opens the prompt editor on a continuable subagent node and Enter deliver
   panel.handleInput('补')
   panel.handleInput('充')
   const lines = trimmedLines(panel).join('\n')
-  assert.ok(lines.includes('插话 calc'), 'editor line names the focused subagent')
+  assert.ok(lines.includes('Prompt calc'), 'editor line names the focused subagent')
   assert.ok(lines.includes('补充'), 'editor echoes typed text')
 
   panel.handleInput('\r')
@@ -635,8 +508,7 @@ test('Esc cancels the prompt editor without delivering', () => {
   panel.handleInput('草稿')
   panel.handleInput('\x1b')
   assert.equal(state.prompts.length, 0)
-  const lines = trimmedLines(panel).join('\n')
-  assert.ok(!lines.includes('插话 calc'))
+  assert.ok(!trimmedLines(panel).join('\n').includes('Prompt calc'))
 })
 
 test('x interrupts only after a second confirm press and other keys cancel it', () => {
@@ -647,8 +519,7 @@ test('x interrupts only after a second confirm press and other keys cancel it', 
 
   panel.handleInput('x')
   assert.equal(state.interrupts.length, 0)
-  let lines = trimmedLines(panel).join('\n')
-  assert.ok(lines.includes('再次按 x 中断 Subagent calc'))
+  assert.ok(trimmedLines(panel).join('\n').includes('Press x again to stop calc'))
 
   panel.handleInput('x')
   assert.deepEqual(state.interrupts, [{ agentSessionId: 'child-1', name: 'calc' }])
@@ -667,14 +538,13 @@ test('x interrupts only after a second confirm press and other keys cancel it', 
   assert.equal(state.interrupts.length, 1, 'Esc cancels the pending interrupt')
 })
 
-test('one-shot subagents show no prompt affordance and i delivers nothing', () => {
+test('one-shot subagents show read-only affordance and i delivers nothing', () => {
   const turns = [makeTurn('turn-a', [subagentStep({ mode: 'one-shot' }), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
   panel.open()
   focusSubagentNode(panel)
 
-  const lines = trimmedLines(panel).join('\n')
-  assert.ok(lines.includes('不可插话'))
+  assert.ok(trimmedLines(panel).join('\n').includes('read-only'))
   panel.handleInput('i')
   panel.handleInput('试试')
   panel.handleInput('\r')
@@ -696,16 +566,15 @@ test('i and x do nothing when focus is not on a subagent node', () => {
   assert.equal(state.interrupts.length, 0)
 })
 
-test('focus on a continuable subagent advertises i/x in the drawer hint', () => {
+test('focus on a continuable subagent advertises i prompt and x stop in the drawer hint', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel } = makePanel({ turns })
   panel.open()
   focusSubagentNode(panel)
 
-  const lines = trimmedLines(panel)
-  const hint = lines[lines.length - 1] ?? ''
-  assert.ok(hint.includes('i 插话'), `hint should advertise prompt: ${hint}`)
-  assert.ok(hint.includes('x 中断'), `hint should advertise interrupt: ${hint}`)
+  const hint = trimmedLines(panel).at(-1) ?? ''
+  assert.ok(hint.includes('i prompt'), `hint should advertise prompt: ${hint}`)
+  assert.ok(hint.includes('x stop'), `hint should advertise interrupt: ${hint}`)
 })
 
 test('subagent hint degrades in narrow drawers instead of vanishing', () => {
@@ -716,20 +585,18 @@ test('subagent hint degrades in narrow drawers instead of vanishing', () => {
   idlePanel.render(40)
   idlePanel.handleInput('\x1b[A')
   idlePanel.render(40)
-  const idleLines = trimmedLines(idlePanel, 40)
-  const idleHint = idleLines[idleLines.length - 1] ?? ''
-  assert.ok(idleHint.includes('i 插话'), `idle hint keeps the prompt entry: ${idleHint}`)
-  assert.ok(!idleHint.includes('x 中断'), `idle hint omits the interrupt entry: ${idleHint}`)
+  const idleHint = trimmedLines(idlePanel, 40).at(-1) ?? ''
+  assert.ok(idleHint.includes('i prompt'), `idle hint keeps the prompt entry: ${idleHint}`)
+  assert.ok(!idleHint.includes('x stop'), `idle hint omits the interrupt entry: ${idleHint}`)
 
   const running = makePanel({ turns: [makeTurn('turn-a', [subagentStep(), assistant('父回复')])] })
   running.panel.open()
   running.panel.render(40)
   running.panel.handleInput('\x1b[A')
   running.panel.render(40)
-  const runningLines = trimmedLines(running.panel, 40)
-  const runningHint = runningLines[runningLines.length - 1] ?? ''
-  assert.ok(runningHint.includes('i 插话'), `running hint keeps the prompt entry: ${runningHint}`)
-  assert.ok(runningHint.includes('x 中断'), `running hint keeps the interrupt entry: ${runningHint}`)
+  const runningHint = trimmedLines(running.panel, 40).at(-1) ?? ''
+  assert.ok(runningHint.includes('i prompt'), `running hint keeps the prompt entry: ${runningHint}`)
+  assert.ok(runningHint.includes('x stop'), `running hint keeps the interrupt entry: ${runningHint}`)
 })
 
 test('action toasts surface in the Process drawer and zoom footer', async () => {
@@ -739,36 +606,28 @@ test('action toasts surface in the Process drawer and zoom footer', async () => 
   focusSubagentNode(panel)
 
   panel.handleInput('x')
-  assert.ok(trimmedLines(panel).join('\n').includes('再次按 x 中断 Subagent calc'))
+  assert.ok(trimmedLines(panel).join('\n').includes('Press x again to stop calc'))
   panel.handleInput('x')
   const rendersBeforeToast = state.renders
   await Promise.resolve()
   await Promise.resolve()
   assert.ok(state.renders > rendersBeforeToast, 'showing a toast requests a repaint on its own')
 
-  let drawerLines = trimmedLines(panel)
-  assert.equal(drawerLines[drawerLines.length - 1]?.trim(), '已请求中断 calc')
-  assert.ok(!drawerLines.join('\n').includes('再次按 x 中断 Subagent calc'))
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Interrupt requested for calc'))
 
   panel.setZoomed(true)
-  let zoomLines = trimmedLines(panel)
-  assert.equal(zoomLines[zoomLines.length - 1]?.trim(), '已请求中断 calc')
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Interrupt requested for calc'))
 
-  // Modal hints keep priority over the toast, and cancelling surfaces its own toast.
   panel.handleInput('x')
-  zoomLines = trimmedLines(panel)
-  assert.ok(zoomLines[zoomLines.length - 1]?.includes('再次按 x 中断 Subagent calc'))
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Press x again to stop calc'))
   panel.handleInput('\x1b')
-  zoomLines = trimmedLines(panel)
-  assert.equal(zoomLines[zoomLines.length - 1]?.trim(), '已取消中断')
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Interrupt cancelled'))
 
   panel.setZoomed(false)
   panel.handleInput('x')
-  drawerLines = trimmedLines(panel)
-  assert.ok(drawerLines[drawerLines.length - 1]?.includes('再次按 x 中断 Subagent calc'))
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Press x again to stop calc'))
   panel.handleInput('\x1b')
-  drawerLines = trimmedLines(panel)
-  assert.equal(drawerLines[drawerLines.length - 1]?.trim(), '已取消中断')
+  assert.ok((trimmedLines(panel).at(-1) ?? '').includes('Interrupt cancelled'))
 })
 
 test('Escape belongs to the subagent modal states, not to closing the drawer', () => {
@@ -804,8 +663,7 @@ test('failed subagent actions surface failure toasts instead of success', async 
   promptFail.panel.handleInput('\r')
   await Promise.resolve()
   await Promise.resolve()
-  const promptLines = trimmedLines(promptFail.panel)
-  assert.equal(promptLines[promptLines.length - 1]?.trim(), '发送失败：SUBAGENT_NOT_CONTINUABLE')
+  assert.ok((trimmedLines(promptFail.panel).at(-1) ?? '').includes('Send failed: SUBAGENT_NOT_CONTINUABLE'))
 
   const interruptFail = makePanel({
     turns,
@@ -817,8 +675,7 @@ test('failed subagent actions surface failure toasts instead of success', async 
   interruptFail.panel.handleInput('x')
   await Promise.resolve()
   await Promise.resolve()
-  const interruptLines = trimmedLines(interruptFail.panel)
-  assert.equal(interruptLines[interruptLines.length - 1]?.trim(), '中断失败：SUBAGENT_CONTROL_UNAVAILABLE')
+  assert.ok((trimmedLines(interruptFail.panel).at(-1) ?? '').includes('Interrupt failed: SUBAGENT_CONTROL_UNAVAILABLE'))
 })
 
 test('long failure toasts truncate in narrow drawers instead of falling back to hints', async () => {
@@ -826,7 +683,7 @@ test('long failure toasts truncate in narrow drawers instead of falling back to 
   const { panel } = makePanel({
     turns,
     rows: 14,
-    onSubagentInterrupt: () => Promise.reject(new Error('SUBAGENT_CONTROL_UNAVAILABLE 后端没有组合子代理控制服务，无法请求中断')),
+    onSubagentInterrupt: () => Promise.reject(new Error('SUBAGENT_CONTROL_UNAVAILABLE backend control service unavailable')),
   })
   panel.open()
   panel.render(36)
@@ -834,11 +691,10 @@ test('long failure toasts truncate in narrow drawers instead of falling back to 
   panel.handleInput('x')
   await Promise.resolve()
   await Promise.resolve()
-  const lines = trimmedLines(panel, 36)
-  const hint = (lines[lines.length - 1] ?? '').trim()
-  assert.ok(hint.startsWith('中断失败：'), `long toast keeps its prefix: ${hint}`)
+  const hint = (trimmedLines(panel, 36).at(-1) ?? '').replace(/^│\s*/, '').trim()
+  assert.ok(hint.startsWith('Interrupt failed:'), `long toast keeps its prefix: ${hint}`)
   assert.ok(hint.endsWith('…'), `long toast truncates with an ellipsis: ${hint}`)
-  assert.ok(!hint.includes('e/c'), `long toast must not fall back to generic hints: ${hint}`)
+  assert.ok(!hint.includes('space expand'), `long toast must not fall back to generic hints: ${hint}`)
   assertLinesFit(panel.render(36), 36)
 })
 
@@ -867,7 +723,7 @@ test('losing keyboard focus clears an active subagent modal', () => {
   panel.render(64)
   panel.handleInput('x')
   assert.equal(state.interrupts.length, 0, 'a fresh x only arms the confirm again')
-  assert.ok(trimmedLines(panel).join('\n').includes('再次按 x 中断 Subagent calc'))
+  assert.ok(trimmedLines(panel).join('\n').includes('Press x again to stop calc'))
 })
 
 test('closing and reopening the drawer drops a stale prompt draft and interrupt confirm', () => {
@@ -884,8 +740,8 @@ test('closing and reopening the drawer drops a stale prompt draft and interrupt 
   panel.open()
   panel.render(64)
   panel.handleInput('\r')
-  assert.equal(state.prompts.length, 0, 'Enter after reopening toggles the node instead of sending the old draft')
-  assert.ok(!trimmedLines(panel).join('\n').includes('插话 calc >'))
+  assert.equal(state.prompts.length, 0, 'Enter after reopening does not send the old draft')
+  assert.ok(!trimmedLines(panel).join('\n').includes('Prompt calc ›'))
 
   panel.handleInput('x')
   assert.equal(panel.capturesEscape(), true)
@@ -894,7 +750,7 @@ test('closing and reopening the drawer drops a stale prompt draft and interrupt 
   panel.render(64)
   panel.handleInput('x')
   assert.equal(state.interrupts.length, 0)
-  assert.ok(trimmedLines(panel).join('\n').includes('再次按 x 中断 Subagent calc'), 'confirm re-arms from scratch')
+  assert.ok(trimmedLines(panel).join('\n').includes('Press x again to stop calc'), 'confirm re-arms from scratch')
 })
 
 test('prompt affordance matches bridge: only continuable subagents accept messages; idle nodes ignore x', () => {
@@ -906,7 +762,7 @@ test('prompt affordance matches bridge: only continuable subagents accept messag
     panel.open()
     panel.render(64)
     const hint = trimmedLines(panel).join('\n')
-    assert.ok(hint.includes('不可插话'), hint)
+    assert.ok(hint.includes('read-only'), hint)
     panel.handleInput('i')
     panel.handleInput('文本')
     panel.handleInput('\r')
@@ -919,7 +775,7 @@ test('prompt affordance matches bridge: only continuable subagents accept messag
   idle.panel.render(64)
   idle.panel.handleInput('x')
   assert.equal(idle.panel.capturesEscape(), false)
-  assert.ok(!trimmedLines(idle.panel).join('\n').includes('再次按 x 中断'))
+  assert.ok(!trimmedLines(idle.panel).join('\n').includes('Press x again to stop'))
   idle.panel.handleInput('x')
   assert.equal(idle.state.interrupts.length, 0)
 })

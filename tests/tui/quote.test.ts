@@ -5,6 +5,7 @@ import { MockEngine, type MockTurnDriver } from '../../dist/protocol/mock-engine
 import type { HistoryTurn } from '../../dist/protocol/types.js'
 import { DshTuiApp } from '../../dist/tui/app.js'
 import { DrawerController, drawerWidthFor } from '../../dist/tui/sidebar.js'
+import { drawerSelectionBgAnsi } from '../../dist/tui/theme.js'
 import { DshAltScreenTui } from '../../dist/tui/alt-screen-tui.js'
 // @ts-expect-error TS5097: Node native test runner loads the .ts test helper directly
 import { MemoryTerminal } from './memory-terminal.ts'
@@ -158,7 +159,7 @@ test('DrawerController: Process-only overlay open/close shares AltScreen with pa
     assert.equal(openOutput.includes('\x1b[2J'), false)
     assert.equal(countOccurrences(openOutput, '\x1b[?2026h'), countOccurrences(openOutput, '\x1b[?2026l'))
     const openPlain = stripTerminalSequences(openOutput)
-    assert.ok(openPlain.includes('Proc') && openPlain.includes('Esc 关闭'), 'drawer header shows Process')
+    assert.ok(openPlain.includes('Process') && openPlain.includes('esc'), 'drawer header shows Process and esc hint')
     assert.equal(openPlain.includes('Quotes'), false, 'Quotes tab is archived')
 
     // Shift+Left handled by the focused panel closes the drawer and returns focus.
@@ -289,7 +290,7 @@ test('DshTuiApp: Shift+Right opens the Process drawer, Shift+Left closes it, and
     assert.equal(h.app.isSidebarOpen, true)
     h.app.tui.renderNow()
     const drawerScreen = stripTerminalSequences(h.mt.peekWrites())
-    assert.ok(drawerScreen.includes('Process') && drawerScreen.includes('Esc 关闭'), drawerScreen)
+    assert.ok(drawerScreen.includes('Process') && drawerScreen.includes('esc'), drawerScreen)
     assert.equal(drawerScreen.includes('Quotes'), false, 'drawer has no Quotes tab or quote list')
 
     // Shift+Left 返回主屏，保留内联引用草稿
@@ -378,20 +379,25 @@ test('DshTuiApp: dispose during active sidebar emits 1049l and restores mouse an
   }
 })
 
-test('DshTuiApp: drawer enables terminal color scheme notifications and repaints to the reported scheme', async () => {
-  const h = await createAppHarness({ cols: 100, rows: 24 })
+test('DshTuiApp: drawer enables terminal color scheme notifications and repaints selection highlight to the reported scheme', async () => {
+  const h = await createAppHarness({ cols: 100, rows: 24, driver: defaultDriver })
   try {
     assert.ok(h.startupAnsi.includes('\x1b[?2031h'), 'enables CSI ?997 color scheme reports')
+    await h.app.submitPrompt('scheme test')
+    await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 2500, 'turn done')
     h.mt.emitInput('\x1b[?997;2n')
     h.mt.emitInput('\x1b[1;2C')
     h.app.tui.renderNow()
+    const lightSel = drawerSelectionBgAnsi('light')
+    const darkSel = drawerSelectionBgAnsi('dark')
     const out = h.mt.peekWrites()
-    assert.ok(out.includes('\x1b[48;2;233;237;242m'), 'light report selects the light drawer surface token')
-    assert.ok(!out.includes('\x1b[48;2;35;39;46m'), 'dark token is not painted after a light report')
+    assert.ok(out.includes(lightSel), 'light report selects the light neutral blend highlight')
+    assert.ok(!out.includes(darkSel), 'dark highlight is not painted after a light report')
+    h.mt.consumeWrites()
     h.mt.emitInput('\x1b[?997;1n')
     h.app.tui.renderNow()
     const darkOut = h.mt.peekWrites()
-    assert.ok(darkOut.includes('\x1b[48;2;35;39;46m'), 'dark report switches the drawer surface token')
+    assert.ok(darkOut.includes(darkSel), 'dark report switches the neutral blend highlight')
   } finally {
     await h.app.dispose()
   }

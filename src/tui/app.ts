@@ -355,7 +355,9 @@ export class DshTuiApp {
       },
     })
     this.unsubscribeColorScheme = this.tui.onTerminalColorSchemeChange((scheme) => {
+      this.drawer.setSurfaceColors(undefined)
       this.applyTerminalAppearance(scheme)
+      this.probeTerminalAppearance()
     })
     this.appearance = detectAppearanceFromEnv() ?? 'dark'
     this.drawer = new DrawerController(this.tui, {
@@ -3221,9 +3223,23 @@ export class DshTuiApp {
   }
 
   private probeTerminalAppearance(): void {
-    const apply = (colors: { background?: { r: number; g: number; b: number } }): void => {
+    const apply = (colors: {
+      background?: { r: number; g: number; b: number }
+      foreground?: { r: number; g: number; b: number }
+    }): void => {
+      if (colors.background || colors.foreground) {
+        this.drawer.setSurfaceColors({
+          ...(colors.background !== undefined ? { background: colors.background } : {}),
+          ...(colors.foreground !== undefined ? { foreground: colors.foreground } : {}),
+        })
+      }
       const appearance = inferAppearanceFromBackground(colors.background)
-      if (appearance) this.applyTerminalAppearance(appearance)
+      if (appearance && appearance !== this.appearance) {
+        this.applyTerminalAppearance(appearance)
+      } else if (colors.background || colors.foreground) {
+        this.tui.invalidate()
+        this.tui.requestRender()
+      }
     }
     void this.tui
       .queryTerminalColors({ timeoutMs: 200, onLateReply: apply })

@@ -636,7 +636,7 @@ test('inline quotes: sidebar is Process-only, leaves the composer draft untouche
     ).drawer.panel
     const drawerLines = panel.render(30).map((line) => stripTerminalSequences(line))
     const drawerText = drawerLines.join('\n')
-    assert.ok(drawerText.includes('Proc') && drawerText.includes('Esc 关闭'), drawerText)
+    assert.ok(drawerText.includes('Process') && drawerText.includes('esc'), drawerText)
     assert.equal(drawerText.includes('Quotes'), false, 'Quotes tab and count badge are gone')
     assert.ok(!drawerText.includes('侧栏评论'), 'sidebar does not list inline quotes')
     assert.ok(
