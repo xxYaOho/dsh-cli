@@ -1342,9 +1342,9 @@ test('Full-window drawer (f): frame sequence, live main turn, focus/draft restor
 
     h.mt.emitInput('\x0c')
     await sleep(20)
-    assert.equal(h.app.isDrawerZoomed, true, 'Ctrl+L cannot stack quote mode on the drawer')
+    assert.equal(h.app.isDrawerZoomed, true, 'Ctrl+L is ignored while the drawer is open')
     assert.equal(h.app.isSidebarOpen, true, 'drawer remains open')
-    assert.equal(h.app.isQuoteModeActive, false)
+    assert.equal(h.app.editor.getText(), '无损草稿 M4', 'quote insertion leaves the draft untouched while the drawer owns input')
 
     h.mt.resize(100, 14)
     await sleep(20)

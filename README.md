@@ -31,7 +31,7 @@
 
 ### 引用与批注（Quote）
 
-当模型回复很长、你想同时对其中多处细节逐条提意见，又不想来回复制粘贴拼成一大段消息时，可以直接用 Quote 像做批注一样推进对话。在主屏拖选任意文字或复制片段后按 `Ctrl+L`（或 `Cmd+L`）即可在底部写评论，引用会以 `[quote-N]` 占位插入输入框，附带一行截断预览和紧随其后的独立评论；可连续添加多条后直接发送。模型会收到带 `[quote-map]` 原文与来源映射的消息，对话流默认折叠原文，按 `Ctrl+O` 可展开或收起；原文与来源查看都留在对话流里，`Shift+→` 打开的侧边栏只负责过程明细。`!` Shell 草稿不进入 Quote 模式，需要先发送命令或去掉 `!` 前缀。
+当模型回复很长、你想同时对其中多处细节逐条提意见，又不想来回复制粘贴拼成一大段消息时，可以直接用 Quote 像做批注一样推进对话。在主屏拖选任意文字或复制片段后按 `Ctrl+L`（或 `Cmd+L`），引用立即以 `[quote-N]` 占位追加到输入框，附带一行截断预览，光标落在随后的评论行；按 `Ctrl+P` / `Ctrl+N` 可直接拾取最近助手回复段落或切换段落，可连续添加多条后直接发送。模型会收到带 `[quote-map]` 原文与来源映射的消息，`[quote-N]` 编号每轮从 1 开始、同轮内插话顺延并在下一轮重置；对话流默认折叠原文，按 `Ctrl+O` 可展开或收起，草稿存在引用时也可展开原文与来源。原文与来源查看都留在对话流里，`Shift+→` 打开的侧边栏只负责过程明细。`!` Shell 草稿不接受引用，需要先发送命令或去掉 `!` 前缀。
 
 ### 本地 Shell 命令
 
@@ -140,7 +140,7 @@ dsc
 
 - [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`、默认 Provider 裁决顺序、`$DSH_HOME/config/dsh-cli/settings.json` 与凭据隔离
 - [项目与共享 MCP 配置](./documents/mcp.md) — DSH 原生 > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` 合并发现、零明文凭据编译与进程组回收边界
-- [终端交互参考](./documents/interactive.md) — 内置命令、`!` 本地 Shell 命令、Quote Mode 与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
+- [终端交互参考](./documents/interactive.md) — 内置命令、`!` 本地 Shell 命令、内联引用与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
 
 变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 

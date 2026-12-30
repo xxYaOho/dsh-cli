@@ -130,7 +130,6 @@ interface MockSessionRecord {
   status: StatusSnapshot
   history: HistoryTurn[]
   images: Map<number, string>
-  quotes: Map<number, QuoteReference>
 }
 
 function uniqueImageReferences(entries: readonly ImageReference[]): ImageReference[] {
@@ -172,10 +171,8 @@ function uniqueQuoteReferences(entries: readonly QuoteReference[]): QuoteReferen
 function normalizeStoredHistory(turns: readonly HistoryTurn[]): {
   turns: HistoryTurn[]
   images: Map<number, string>
-  quotes: Map<number, QuoteReference>
 } {
   const imageCatalog = new Map<number, string>()
-  const quoteCatalog = new Map<number, QuoteReference>()
   const normalized = turns.map((turn) => {
     const parsed = parsePromptMapBlocks(turn.userText)
     const turnImages = uniqueImageReferences(
@@ -185,9 +182,6 @@ function normalizeStoredHistory(turns: readonly HistoryTurn[]): {
       if (!imageCatalog.has(image.index)) imageCatalog.set(image.index, image.path)
     }
     const turnQuotes = uniqueQuoteReferences(turn.quotes ?? parsed.quotes)
-    for (const quote of turnQuotes) {
-      if (!quoteCatalog.has(quote.index)) quoteCatalog.set(quote.index, quote)
-    }
     return {
       ...turn,
       userText: parsed.text,
@@ -195,7 +189,7 @@ function normalizeStoredHistory(turns: readonly HistoryTurn[]): {
       ...(turnQuotes.length > 0 ? { quotes: turnQuotes } : {}),
     }
   })
-  return { turns: normalized, images: imageCatalog, quotes: quoteCatalog }
+  return { turns: normalized, images: imageCatalog }
 }
 
 interface ActiveTurnHistory {
@@ -352,7 +346,6 @@ export class MockEngine implements ClientEngine {
           status: { ...this.baseStatus },
           history: normalized.turns,
           images: normalized.images,
-          quotes: normalized.quotes,
         })
       }
     }
@@ -463,7 +456,7 @@ export class MockEngine implements ClientEngine {
       planMode: false,
       planPending: undefined,
     }
-    this.sessions.set(sessionId, { status, history: [], images: new Map(), quotes: new Map() })
+    this.sessions.set(sessionId, { status, history: [], images: new Map() })
     if (status.effort !== undefined) {
       this.effortPolicy.rememberSelection(sessionId, {
         provider: status.provider,
@@ -524,9 +517,6 @@ export class MockEngine implements ClientEngine {
     const images: ImageReference[] = [...record.images.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([index, imagePath]) => ({ index, path: imagePath }))
-    const quotes: QuoteReference[] = [...record.quotes.entries()]
-      .sort((a, b) => a[0] - b[0])
-      .map(([, quote]) => structuredClone(quote))
     return {
       sessionId: params.sessionId,
       status: { ...record.status },
@@ -535,7 +525,6 @@ export class MockEngine implements ClientEngine {
         omittedTurns,
         turns: structuredClone(turns),
         ...(images.length > 0 ? { images } : {}),
-        ...(quotes.length > 0 ? { quotes } : {}),
       },
     }
   }
@@ -579,9 +568,6 @@ export class MockEngine implements ClientEngine {
       }
     }
     const turnQuotes = uniqueQuoteReferences(parsedTurn.quotes)
-    for (const quote of turnQuotes) {
-      if (!record.quotes.has(quote.index)) record.quotes.set(quote.index, quote)
-    }
 
     const steps: HistoryStep[] = []
     const history: ActiveTurnHistory = {

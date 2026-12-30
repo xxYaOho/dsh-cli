@@ -369,6 +369,10 @@ export class HintBar implements Component {
     this.cachedKey = ''
   }
 
+  getHint(): string | null {
+    return this.hint
+  }
+
   setMaxRows(maxRows: number): void {
     const next = Math.max(0, Math.floor(Number.isFinite(maxRows) ? maxRows : 0))
     if (this.maxRows !== next) {

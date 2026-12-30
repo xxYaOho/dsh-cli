@@ -38,7 +38,7 @@ Inline 历史流严格 append-only，不允许回头改写或折叠已滚出视�
 实证发现：副屏打开期间若仅静音绘制但仍对已挂载的活动 `Markdown` 调用 `setText()`，后台延迟到达 Markdown 引用定义（`[id]: url`）会回头重算视口上方段落，导致返回主屏时触发 `2J/3J` 清屏。
 
 - **双缓冲分离**：`assistantTurnText` 保存完整连续正文供 `sessionHistory` 与过程详单使用（永不因冻结清零）；`activeAssistantSegmentText` 仅服务于当前主屏活跃 `Markdown` 块。
-- **冻结与延迟重放**：仅在进入 `/about` 全屏副屏（以及 Quote Mode 退出路径的既有处理）前冻结 `activeAssistantMd = null` 并清空 `activeAssistantSegmentText`；副屏期间后台事件正常更新内存态并刷新副屏，主屏新增块写入 `deferredMainOps`；退出副屏恢复终端后纯尾部 append-only 重放队列。`Shift+→` 抽屉是 overlay，打开期间不冻结主屏活跃 Markdown，流式增量与 `turn.stream-reset` 直接走实时渲染管线。
+- **冻结与延迟重放**：仅在进入 `/about` 全屏副屏前冻结 `activeAssistantMd = null` 并清空 `activeAssistantSegmentText`；副屏期间后台事件正常更新内存态并刷新副屏，主屏新增块写入 `deferredMainOps`；退出副屏恢复终端后纯尾部 append-only 重放队列。`Shift+→` 抽屉是 overlay，打开期间不冻结主屏活跃 Markdown，流式增量与 `turn.stream-reset` 直接走实时渲染管线。
 
 ## 连续相位拍岸浪花与 3 秒滞回缓冲
 

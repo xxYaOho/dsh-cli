@@ -137,15 +137,17 @@ test('overlay list components render within narrow widths (T9)', () => {
   }
 })
 
-test('DshEditor quote box renders within narrow widths (T9)', () => {
+test('DshEditor inline quote preview and shell box render within narrow widths (T9)', () => {
   const mt = new MemoryTerminal(80, 30)
   const tui = new TuiMainScreen(mt)
-  const ed = new DshEditor(tui, editorTheme, { paddingX: 1 })
-  ed.setQuoteMode({ quoteText: '一段引用文本', source: 'clipboard', nextId: 1, reusedLastClipboard: false })
+  const ed = new DshEditor(tui, editorTheme, {
+    paddingX: 1,
+    getQuoteText: (index) => (index === 1 ? '一段很长的引用文本用于检查窄宽度下的预览截断' : undefined),
+  })
+  ed.setText('[quote-1]\ncomment text')
   for (const w of NARROW_WIDTHS) {
-    assertLinesFit(ed.render(w), w, `quote box @${w}`)
+    assertLinesFit(ed.render(w), w, `inline quote editor @${w}`)
   }
-  ed.setQuoteMode(null)
   ed.setText('! echo 一段本地 Shell 命令')
   for (const w of [...NARROW_WIDTHS, 27, 28, 58]) {
     assertLinesFit(ed.render(w), w, `shell box @${w}`)

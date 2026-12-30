@@ -8,6 +8,8 @@
 > ~~~
 
 ## 2026-12-30
+- code | code/INDEX.md 与引用/过程详单/AltScreen 协同页 | 修复同 turn 插话引用撞号：`activeTurnQuoteIndexes` 在当前运行 turn 内避让编号、`turn.finished`/断连/会话切换清空，补齐初始消息+连续两条插话及 foldHistory 恢复展开回归；顺带统一 Shell 提示清除文档与历史绑定 200 条容量上限
+- code | code/INDEX.md 与引用/过程详单/AltScreen 协同页 | 移除独立 Quote Mode：Ctrl+L/Ctrl+P/Ctrl+N 直接追加 [quote-N] 块并定位评论行，编号按消息重置并在历史召回时恢复每轮映射，临时提示自动清理，`!` Shell 草稿阻止引用；同步测试、文档与 CHANGELOG，`raw/` 保持原样
 - code | code/INDEX.md 与引用/过程详单/AltScreen 协同页 | 归档侧栏 Quotes tab（抽屉仅保留 Process，移除 QuoteStore/引用篮/只读镜像/g 跳转与头部计数，引用统一输入框内联、原文来源走对话流 Ctrl+O 与 findQuoteLine 来源行），`!` Shell 草稿禁用 Ctrl+L 并给出本地化提示，同步测试与文档；`raw/` 保持原样
 
 ## 2026-12-28

@@ -24,7 +24,6 @@ import type {
   SessionResumeResult,
   HistoryStep,
   ImageReference,
-  QuoteReference,
   SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
@@ -442,27 +441,19 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
   }
   const recent = limit === 0 ? [] : ordered.slice(-limit)
   const catalog = new Map<number, string>()
-  const quoteCatalog = new Map<number, QuoteReference>()
   for (const turn of ordered) {
     for (const image of turn.images ?? []) {
       if (!catalog.has(image.index)) catalog.set(image.index, image.path)
-    }
-    for (const quote of turn.quotes ?? []) {
-      if (!quoteCatalog.has(quote.index)) quoteCatalog.set(quote.index, quote)
     }
   }
   const images: ImageReference[] = [...catalog.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([index, imagePath]) => ({ index, path: imagePath }))
-  const quotes: QuoteReference[] = [...quoteCatalog.entries()]
-    .sort((a, b) => a[0] - b[0])
-    .map(([, quote]) => quote)
   return {
     totalTurns,
     omittedTurns: Math.max(0, totalTurns - recent.length),
     turns: recent,
     ...(images.length > 0 ? { images } : {}),
-    ...(quotes.length > 0 ? { quotes } : {}),
   }
 }
 

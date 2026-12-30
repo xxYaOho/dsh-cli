@@ -410,8 +410,6 @@ export interface SessionResumeResult {
     turns: HistoryTurn[]
     /** Session-wide image catalog, including turns omitted from the recent window. */
     images?: ImageReference[]
-    /** Session-wide quote catalog, including turns omitted from the recent window. */
-    quotes?: QuoteReference[]
   }
 }
 
