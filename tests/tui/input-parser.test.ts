@@ -5,6 +5,7 @@ import {
   BUILTINS,
   isQuoteTriggerKey,
   isShellCommandDraft,
+  normalizeCapsLockedCtrl,
   normalizeFileToken,
   parseUserInput,
 } from '../../dist/tui/input-parser.js'
@@ -191,4 +192,17 @@ test('isQuoteTriggerKey matches Ctrl+L and Kitty Super/Ctrl+L with valid modifie
   assert.equal(isQuoteTriggerKey('\x1b[108;5m'), false)
   assert.equal(isQuoteTriggerKey('l'), false)
   assert.equal(isQuoteTriggerKey(''), false)
+})
+
+test('normalizeCapsLockedCtrl lowercases Caps Lock Kitty ctrl letters only', () => {
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;69u'), '\x1b[115;5u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;69:1u'), '\x1b[115;5:1u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;69:3u'), '\x1b[115;5:3u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;5u'), '\x1b[83;5u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;70u'), '\x1b[83;70u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[115;69u'), '\x1b[115;69u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[97;69u'), '\x1b[97;69u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[91;69u'), '\x1b[91;69u')
+  assert.equal(normalizeCapsLockedCtrl('\x1b[83;65u'), '\x1b[83;65u')
+  assert.equal(normalizeCapsLockedCtrl('hello'), 'hello')
 })

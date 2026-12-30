@@ -723,6 +723,39 @@ test('Message insert: Ctrl+S steers in raw and Kitty encodings, ignores key rele
   }
 })
 
+test('Message insert: Caps Lock Kitty Ctrl+S normalizes to Ctrl+S and ignores release', async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  const h = await createHarness(async (ctx) => {
+    if (ctx.params.text === '运行中任务') {
+      await firstGate
+      return
+    }
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '完成' })
+  })
+  try {
+    await h.app.submitPrompt('运行中任务')
+    h.app.editor.setText('CapsLock 插话')
+    // 83='S', modifier 69 = caps_lock(64) + ctrl(4) + 1；Rex/Ghostty 在 Caps Lock
+    // 开启时可产生这种变体，pi-tui 默认不会把它匹配为 ctrl+s。
+    h.mt.emitInput('\x1b[83;69u')
+    h.mt.emitInput('\x1b[83;69:3u')
+    await waitFor(() => h.engine.sentTurns.length === 2, 1000, 'Caps Lock Ctrl+S steer call')
+    assert.equal(h.engine.sentTurns[1]?.text, 'CapsLock 插话')
+    assert.equal(h.engine.sentTurns[1]?.mode, 'steer')
+    assert.equal(h.app.editor.getText(), '')
+    await sleep(30)
+    assert.equal(h.engine.sentTurns.length, 2, 'Caps Lock Ctrl+S release must not steer twice')
+    releaseFirst()
+    await waitFor(() => !h.app.isRunning, 2000, 'turn finished')
+  } finally {
+    releaseFirst()
+    await h.app.dispose()
+  }
+})
+
 test('Message insert: Ctrl+Enter and Ctrl+S are ignored while an approval card owns input', async () => {
   const h = await createHarness(async (ctx) => {
     await ctx.requestApproval({ toolName: 'bash', reason: '需要权限' }).catch(() => {})
