@@ -662,7 +662,68 @@ test('Message insert fallback: Ctrl+X then Ctrl+S steers, unrelated keys pass th
   }
 })
 
-test('Message insert: Ctrl+Enter is ignored while an approval card owns input', async () => {
+test('Message insert: Ctrl+S steers in raw and Kitty encodings, ignores key release, and submits when idle', async () => {
+  let releaseFirst!: () => void
+  const firstGate = new Promise<void>((resolve) => {
+    releaseFirst = resolve
+  })
+  let turnCount = 0
+  const h = await createHarness(async (ctx) => {
+    turnCount += 1
+    if (turnCount === 1) {
+      await firstGate
+      return
+    }
+    ctx.emit({ kind: 'text.delta', turnId: ctx.turnId, channel: 'assistant', text: '完成' })
+  })
+  try {
+    await h.app.submitPrompt('运行中任务')
+    await h.app.submitPrompt('排队一条')
+    assert.equal(h.app.queuedCount, 1)
+
+    // 空草稿按 Ctrl+S 不消费队列，Kitty 释放事件也不应触发第二次发送。
+    h.mt.emitInput('\x1b[115;5u')
+    h.mt.emitInput('\x1b[115;5:3u')
+    await sleep(30)
+    assert.equal(h.engine.sentTurns.length, 1)
+    assert.equal(h.app.queuedCount, 1)
+
+    h.app.editor.setText('Kitty 插话')
+    h.mt.emitInput('\x1b[115;5u')
+    h.mt.emitInput('\x1b[115;5:3u')
+    await waitFor(() => h.engine.sentTurns.length === 2, 1000, 'Kitty Ctrl+S steer call')
+    assert.equal(h.engine.sentTurns[1]?.text, 'Kitty 插话')
+    assert.equal(h.engine.sentTurns[1]?.mode, 'steer')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(h.app.queuedCount, 1, 'Ctrl+S steer must leave local follow-up queue intact')
+
+    h.app.editor.setText('raw 插话')
+    h.mt.emitInput('\x13')
+    await waitFor(() => h.engine.sentTurns.length === 3, 1000, 'raw Ctrl+S steer call')
+    assert.equal(h.engine.sentTurns[2]?.text, 'raw 插话')
+    assert.equal(h.engine.sentTurns[2]?.mode, 'steer')
+    assert.equal(h.app.queuedCount, 1)
+    await sleep(30)
+    assert.equal(h.engine.sentTurns.length, 3, 'Ctrl+S release event must not steer twice')
+
+    releaseFirst()
+    await waitFor(() => !h.app.isRunning && h.app.queuedCount === 0, 3000, 'turn and queue settle')
+    assert.equal(h.engine.sentTurns[3]?.text, '排队一条')
+
+    h.app.editor.setText('空闲 Ctrl+S 提交')
+    h.mt.emitInput('\x1b[115;5u')
+    await waitFor(() => h.engine.sentTurns.length === 5, 1000, 'idle Ctrl+S submit')
+    assert.equal(h.engine.sentTurns[4]?.text, '空闲 Ctrl+S 提交')
+    assert.equal(h.engine.sentTurns[4]?.mode, 'followup')
+    assert.equal(h.app.editor.getText(), '')
+    await waitFor(() => !h.app.isRunning, 2000, 'idle submit turn finished')
+  } finally {
+    releaseFirst()
+    await h.app.dispose()
+  }
+})
+
+test('Message insert: Ctrl+Enter and Ctrl+S are ignored while an approval card owns input', async () => {
   const h = await createHarness(async (ctx) => {
     await ctx.requestApproval({ toolName: 'bash', reason: '需要权限' }).catch(() => {})
   })
@@ -671,6 +732,8 @@ test('Message insert: Ctrl+Enter is ignored while an approval card owns input', 
     await waitFor(() => h.app.getActiveCardKind() === 'approval', 2000, 'approval card')
     h.app.editor.setText('不应插话')
     h.mt.emitInput('\x1b[13;5u')
+    h.mt.emitInput('\x1b[115;5u')
+    h.mt.emitInput('\x13')
     await sleep(30)
     assert.equal(h.engine.sentTurns.length, 1)
     assert.equal(h.app.editor.getText(), '不应插话')

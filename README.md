@@ -33,6 +33,10 @@
 
 当模型回复很长、你想同时对其中多处细节逐条提意见，又不想来回复制粘贴拼成一大段消息时，可以直接用 Quote 像做批注一样推进对话。在主屏拖选任意文字或复制片段后按 `Ctrl+L`（或 `Cmd+L`），引用立即以 `[quote-N]` 占位追加到输入框，附带一行截断预览，光标落在随后的评论行；按 `Ctrl+P` / `Ctrl+N` 可直接拾取最近助手回复段落或切换段落，可连续添加多条后直接发送。模型会收到带 `[quote-map]` 原文与来源映射的消息，`[quote-N]` 编号每轮从 1 开始、同轮内插话顺延并在下一轮重置；对话流默认折叠原文，按 `Ctrl+O` 可展开或收起，草稿存在引用时也可展开原文与来源。原文与来源查看都留在对话流里，`Shift+→` 打开的侧边栏只负责过程明细。`!` Shell 草稿不接受引用，需要先发送命令或去掉 `!` 前缀。
 
+### 运行中插话
+
+模型运行期间按 `Ctrl+Enter` 或 `Ctrl+S`，输入框草稿会立即插话到当前轮，在下一步边界读取，不打断正在进行的工具调用；`Enter` 则把消息排到当前轮结束之后。不支持扩展按键的终端可按 `Ctrl+X` 再按 `Ctrl+S`。空闲时这些都等同于 `Enter`。`dsc` 以 raw mode 运行并关闭终端流控；若异常环境中 `Ctrl+S` 导致画面冻结，按 `Ctrl+Q` 恢复。
+
 ### 本地 Shell 命令
 
 在输入框以 `!` 开头输入命令即可在当前会话工作目录本地执行，不发送给模型。输入 `!` 时输入框切换为洋红色 `Shell` 全包框提示，删除前缀或按 `Esc` 即可取消草稿恢复普通输入框。执行期间流式显示输出与状态，结束后展示退出码，长输出折叠并可用 `/shell` 全屏查看；输入焦点未被卡片或浮层占用时，`Esc` 或 `Ctrl+C` 可中断本地命令。完成后的命令与输出会以清晰标注进入下一条消息的上下文，方便继续让模型分析。
@@ -140,7 +144,7 @@ dsc
 
 - [CLI 参数、设置与提供商](./documents/cli-reference.md) — `dsc login` / `dsc logout` / `dsc setting` / `dsc update`、默认 Provider 裁决顺序、`$DSH_HOME/config/dsh-cli/settings.json` 与凭据隔离
 - [项目与共享 MCP 配置](./documents/mcp.md) — DSH 原生 > `.dsh/mcp.json` > `.agents/mcp*.json` > `.mcp.json` > `~/.agents/mcp*.json` 合并发现、零明文凭据编译与进程组回收边界
-- [终端交互参考](./documents/interactive.md) — 内置命令、`!` 本地 Shell 命令、内联引用与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
+- [终端交互参考](./documents/interactive.md) — 内置命令、运行中插话、`!` 本地 Shell 命令、内联引用与 Sidebar、`/mode`、`/plan`、技能与文件补全、自定义像素 Logo
 
 变更记录见 [CHANGELOG.md](./CHANGELOG.md)。
 

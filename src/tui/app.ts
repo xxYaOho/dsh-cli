@@ -1175,6 +1175,11 @@ export class DshTuiApp {
       return { consume: true }
     }
 
+    if (data === '\x13' || matchesKey(data, 'ctrl+s')) {
+      this.submitWithInsertShortcut()
+      return { consume: true }
+    }
+
     if (data === '\x18' || matchesKey(data, 'ctrl+x')) {
       this.insertChordArmedAt = Date.now()
       return { consume: true }
