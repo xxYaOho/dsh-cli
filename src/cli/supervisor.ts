@@ -112,12 +112,16 @@ function readLogTail(logPath: string, maxBytes = 4096): string {
   }
 }
 
-export function probeDshVersion(dshBin: string): { version: string; warning?: string } {
+export function probeDshVersion(
+  dshBin: string,
+  options: { env?: NodeJS.ProcessEnv } = {},
+): { version: string; warning?: string } {
   try {
     const out = execFileSync(dshBin, ['--version'], {
       encoding: 'utf8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'pipe'],
+      env: options.env ?? process.env,
     }).trim()
     const version = out.split(/\r?\n/)[0]?.trim() || 'unknown'
     const status = classifyDshVersion(version)
@@ -330,7 +334,7 @@ export class DshSupervisor {
     })
 
     if (!spawnSpec?.skipVersionCheck) {
-      const probed = probeDshVersion(config.dshBin)
+      const probed = probeDshVersion(config.dshBin, { env: this.options.env })
       if (probed.warning) warnings.push(probed.warning)
     }
 
@@ -376,7 +380,6 @@ export class DshSupervisor {
         stdio: ['ignore', logFd, logFd],
       })
     } catch (err) {
-      fs.closeSync(logFd)
       fs.rmSync(runDir, { recursive: true, force: true })
       throw new SupervisorError('SPAWN_FAILED', `Failed to spawn ${command}: ${(err as Error).message}`, {
         cause: err,
@@ -385,7 +388,7 @@ export class DshSupervisor {
       try {
         fs.closeSync(logFd)
       } catch {
-        // already closed
+        // Parent descriptor already closed or invalid; child owns its duplicate.
       }
     }
 
