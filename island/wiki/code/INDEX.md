@@ -1,6 +1,6 @@
 # Code Wiki INDEX
 
-- 验证快照：revision `abf9bf6`（working-tree: clean）
+- 验证快照：revision `a3502cd`（working-tree: clean）
 - 更新日期：2026-12-31
 - 覆盖范围：`bin/`, `src/`, `scripts/`, `tests/`, `install.sh`, `package.json`, `mise.toml`, `skills/`, `documents/`, `docs/upstream-follow-sop.md`（排除：`dist/`, `node_modules/`, `.tmp/`）
 
@@ -91,7 +91,7 @@
 ### repo-check-scripts
 
 - **覆盖路径**：`scripts/check-boundaries.mjs`, `scripts/check-changelog.mjs`, `scripts/check-integration.mjs`, `tests/setup-state-dir.mjs`, `tests/setup-state-dir.d.mts`, `CHANGELOG.md`, `tests/protocol/boundaries.test.ts`
-- **F（职责）**：机械拦截分层越界/禁包引用、主屏反向导入 setting/onboarding、手写 `interpolate(`、小写 `dst` 残留（word-boundary 判定）、`CHANGELOG.md` ASD-STE100 规范，提供测试环境隔离预加载（`tests/setup-state-dir.mjs`）与真实 `dsh` 集成测试入口。
+- **F（职责）**：机械拦截分层越界/禁包引用、主屏反向导入 setting/onboarding、手写 `interpolate(`、`src/tui/` 无拒错处理的 `void Promise.resolve(...)`、小写 `dst` 残留（word-boundary 判定）、`CHANGELOG.md` ASD-STE100 规范，提供测试环境隔离预加载（`tests/setup-state-dir.mjs`）与真实 `dsh` 集成测试入口。
 - **R（关系）**：由 `mise.toml` 与 `package.json` 的 `check`/`check:static`/`check:integration` 统一触发（含 `sync-dsh-metadata.mjs --check`）；`tests/setup-state-dir.mjs` 由单元测试预加载；`tests/protocol/boundaries.test.ts` 与 `tests/e2e/`、`tests/smoke/` 共同守护。
 - **A（动作与入口）**：`checkBoundaries()`、`mise run check`、`mise run check:static`、`mise run check:integration`、`node scripts/check-integration.mjs --probe-only`。
 - **S（约束与状态）**：`tests/setup-state-dir.mjs` 强制隔离 `DSH_HOME`/`DSH_CLI_CONFIG_DIR`/`DSH_AGENTS_HOME`/`DSC_BACKEND_STATE_DIR` 并默认 `LANG=C`（仅 `DSC_TEST_PRESERVE_LOCALE=1` 保留宿主 locale），防止测试污染宿主 `~/.dsh`；`check-integration.mjs` 未设 `DSH_CLI_DSH_BIN` 时依次探测 `/opt/homebrew/bin/dsh` 与 `PATH`，缺二进制或 `--version` 为空必须显式失败；`check-changelog.mjs` 以 `/^##\s+(?:\[|v?\d)/` 界定 Unreleased 段并逐条校验 ≤50 字、无括号、分号 <2、含汉字且动作动词开头。
