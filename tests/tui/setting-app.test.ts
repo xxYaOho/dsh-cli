@@ -13,13 +13,15 @@ import {
 } from '../../dist/cli/settings-store.js'
 import { runCli } from '../../dist/index.js'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
+import { PI_AI_PROTOCOL_OPTIONS } from '../../dist/protocol/shared-types.js'
+import type {
+  AuxiliarySettings,
+  DshCliSettings,
+  SettingsDefaults,
+  SettingsProviderConfig,
+} from '../../dist/protocol/config-types.js'
 import {
-  PI_AI_PROTOCOL_OPTIONS,
   type AccountStateResult,
-  type AuxiliarySettings,
-  type DshCliSettings,
-  type SettingsDefaults,
-  type SettingsProviderConfig,
 } from '../../dist/protocol/types.js'
 import {
   CustomProviderWizard,
@@ -85,7 +87,7 @@ function makeSettingContext(opts: {
   onExit?: () => void
   initialSettings?: DshCliSettings
   locale?: 'zh' | 'en'
-  onUpsert?: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => DshCliSettings
+  onUpsert?: (id: string, spec: import('../../dist/protocol/config-types.js').SettingsProviderConfig) => DshCliSettings
 }) {
   const { tmp, mt, engine, initResult } = opts
   const configDir = path.join(tmp, 'config', 'dsh-cli')
@@ -147,7 +149,7 @@ function makeSettingContext(opts: {
         saveUserSettings(configDir, next)
         return next
       },
-      onUpsertProvider: (id: string, spec: import('../../dist/protocol/types.js').SettingsProviderConfig) => {
+      onUpsertProvider: (id: string, spec: import('../../dist/protocol/config-types.js').SettingsProviderConfig) => {
         return opts.onUpsert
           ? opts.onUpsert(id, spec)
           : upsertUserProvider(configDir, id, spec)

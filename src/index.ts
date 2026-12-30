@@ -60,20 +60,21 @@ import {
   resolveFinalAuxiliaryRows,
 } from './cli/auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './cli/auxiliary-patch-file.js'
-import {
-  type AccountStateResult,
-  type AuxiliaryRowConfig,
-  type AuxiliarySettings,
-  type ClientEngine,
-  type DshCliSettings,
-  type LaunchConfig,
-  type ModelSelectionOverride,
-  type ProviderCatalogEntry,
-  type RuntimeApplyAuxiliaryResult,
-  type SessionCreateResult,
-  type SessionResumeResult,
-  type SettingsDefaults,
-  type SettingsProviderConfig,
+import type { AuxiliaryRowConfig, ModelSelectionOverride } from './protocol/shared-types.js'
+import type {
+  AuxiliarySettings,
+  DshCliSettings,
+  LaunchConfig,
+  SettingsDefaults,
+  SettingsProviderConfig,
+} from './protocol/config-types.js'
+import type {
+  AccountStateResult,
+  ClientEngine,
+  ProviderCatalogEntry,
+  RuntimeApplyAuxiliaryResult,
+  SessionCreateResult,
+  SessionResumeResult,
 } from './protocol/types.js'
 import { DshTuiApp } from './tui/app.js'
 import {

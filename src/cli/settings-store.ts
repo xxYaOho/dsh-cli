@@ -13,15 +13,17 @@ import crypto from 'node:crypto'
 import { parseLanguagePreference, type LanguagePreference } from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
-  type AuxiliaryModelTarget,
-  type AuxiliarySettings,
-  type DshCliSettings,
   type ModelInputModality,
   type PiAiThinkingLevel,
-  type SettingsDefaults,
-  type SettingsModelEntry,
-  type SettingsProviderConfig,
-} from '../protocol/types.js'
+} from '../protocol/shared-types.js'
+import type {
+  AuxiliaryModelTarget,
+  AuxiliarySettings,
+  DshCliSettings,
+  SettingsDefaults,
+  SettingsModelEntry,
+  SettingsProviderConfig,
+} from '../protocol/config-types.js'
 import { parseAuxiliaryTarget } from './auxiliary-config.js'
 
 export class SettingsStoreError extends Error {

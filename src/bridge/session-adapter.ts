@@ -4,6 +4,7 @@ import { parsePromptMapBlocks } from '../protocol/prompt-maps.js'
 import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import { admitTurnImages } from './image-attachments.js'
 import { getOptionalService } from './dsh-types.js'
+import type { ModelSelectionOverride } from '../protocol/shared-types.js'
 import type {
   AgentInterruptParams,
   AgentInterruptResult,
@@ -13,7 +14,6 @@ import type {
   FileDiff,
   HistoryToolEntry,
   HistoryTurn,
-  ModelSelectionOverride,
   SessionCompactParams,
   SessionCompactResult,
   SessionCreateParams,

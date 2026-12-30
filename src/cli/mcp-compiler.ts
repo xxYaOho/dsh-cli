@@ -18,7 +18,7 @@ import type {
   McpConfigLayer,
   McpReconnectOptions,
   McpServerSpec,
-} from '../protocol/types.js'
+} from '../protocol/config-types.js'
 import { findProjectRoot, resolveAgentsHome } from './settings-store.js'
 
 export { findProjectRoot }

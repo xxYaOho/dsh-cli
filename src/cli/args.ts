@@ -23,18 +23,20 @@ import {
 import {
   PI_AI_THINKING_LEVELS,
   type AuxiliaryRowConfig,
-  type AuxiliarySettings,
-  type CompletionCommandOptions,
-  type CustomRouteConfig,
-  type LaunchConfig,
   type ModelInputModality,
   type ModelSelectionOverride,
   type PiAiThinkingLevel,
-  type SettingSection,
-  type SettingsDefaults,
-  type SettingsProviderConfig,
-  type UpdateCommandOptions,
-} from '../protocol/types.js'
+} from '../protocol/shared-types.js'
+import type {
+  AuxiliarySettings,
+  CompletionCommandOptions,
+  CustomRouteConfig,
+  LaunchConfig,
+  SettingSection,
+  SettingsDefaults,
+  SettingsProviderConfig,
+  UpdateCommandOptions,
+} from '../protocol/config-types.js'
 import {
   SettingsStoreError,
   loadProjectConfig,

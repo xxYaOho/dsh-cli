@@ -8,7 +8,7 @@
 
 import path from 'node:path'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
-import type { CompletionShell } from '../protocol/types.js'
+import type { CompletionShell } from '../protocol/config-types.js'
 import { formatHelpRows } from './args.js'
 import { createCliCopy, type CliCopy } from './cli-copy.js'
 import {

@@ -10,14 +10,13 @@
 import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import type { AuxiliaryRowConfig, PiAiThinkingLevel } from '../protocol/shared-types.js'
 import type {
-  AuxiliaryRowConfig,
   LaunchConfig,
   McpServerSpec,
-  PiAiThinkingLevel,
   SettingsModelEntry,
   SettingsProviderConfig,
-} from '../protocol/types.js'
+} from '../protocol/config-types.js'
 import { mergeAuxiliaryRowsIntoPatchDocument } from './auxiliary-config.js'
 import { modalitiesForMultimodal } from './multimodal.js'
 

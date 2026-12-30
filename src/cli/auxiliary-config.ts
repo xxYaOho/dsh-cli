@@ -1,4 +1,5 @@
-import type { AuxiliaryRowConfig, AuxiliarySettings } from '../protocol/types.js'
+import type { AuxiliaryRowConfig } from '../protocol/shared-types.js'
+import type { AuxiliarySettings } from '../protocol/config-types.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import { createCliCopy, type CliCopy } from './cli-copy.js'
 

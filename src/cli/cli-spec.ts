@@ -7,7 +7,8 @@
  * and Tab completion cannot drift apart.
  */
 
-import { PI_AI_THINKING_LEVELS, type SettingSection } from '../protocol/types.js'
+import { PI_AI_THINKING_LEVELS } from '../protocol/shared-types.js'
+import type { SettingSection } from '../protocol/config-types.js'
 import type { CliCopyKey } from './cli-copy.js'
 
 export type CliCommandId =

@@ -20,19 +20,21 @@ import {
 } from '../cli/i18n.js'
 import { deriveProviderApiKeyEnv } from '../cli/settings-store.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import type {
+  AuxiliarySettings,
+  DshCliSettings,
+  McpConfigLayer,
+  SettingSection,
+  SettingsDefaults,
+  SettingsProviderConfig,
+} from '../protocol/config-types.js'
 import {
   type AccountStateResult,
-  type AuxiliarySettings,
   type ClientEngine,
   type CredentialDescribeItem,
-  type DshCliSettings,
-  type McpConfigLayer,
   type McpServerStatus,
   type ProviderCatalogEntry,
   type RuntimeInitResult,
-  type SettingSection,
-  type SettingsDefaults,
-  type SettingsProviderConfig,
 } from '../protocol/types.js'
 import {
   startAccountSignInFlow,

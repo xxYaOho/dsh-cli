@@ -11,7 +11,7 @@
  * one-line change.
  */
 
-import type { ModelInputModality } from '../protocol/types.js'
+import type { ModelInputModality } from '../protocol/shared-types.js'
 
 /** Accepted environment variable names for the boolean multimodal switch, in lookup order. */
 export const MULTIMODAL_ENV_VARS = ['DSH_CLI_MULTIMODAL', 'DSC_MULTIMODAL'] as const

@@ -11,7 +11,7 @@ import {
   resolveFinalAuxiliaryRows,
 } from '../../dist/cli/auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from '../../dist/cli/auxiliary-patch-file.js'
-import type { AuxiliaryRowConfig } from '../../dist/protocol/types.js'
+import type { AuxiliaryRowConfig } from '../../dist/protocol/shared-types.js'
 
 const TITLE = 'auxiliary-model-session-title'
 const TIMELINE = 'auxiliary-model-timeline-report'

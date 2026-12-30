@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { applyAuxiliaryRows } from '../../dist/bridge/auxiliary-adapter.js'
 import type { DshContext, DshLoaderEntry } from '../../dist/bridge/dsh-types.js'
-import type { AuxiliaryRowConfig } from '../../dist/protocol/types.js'
+import type { AuxiliaryRowConfig } from '../../dist/protocol/shared-types.js'
 
 const VOLATILE_WRITE = Symbol.for('cosmokit.volatile.write')
 const SHARED_NAME = '@deepseek-ai/dsh-auxiliary-model'

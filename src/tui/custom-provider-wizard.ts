@@ -3,12 +3,16 @@ import { deriveProviderApiKeyEnv } from '../cli/settings-store.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import {
   PI_AI_PROTOCOL_OPTIONS,
+  type PiAiThinkingLevel,
+} from '../protocol/shared-types.js'
+import type {
+  DshCliSettings,
+  SettingsModelEntry,
+  SettingsProviderConfig,
+} from '../protocol/config-types.js'
+import {
   type ClientEngine,
   type DiscoveredModelEntry,
-  type DshCliSettings,
-  type PiAiThinkingLevel,
-  type SettingsModelEntry,
-  type SettingsProviderConfig,
 } from '../protocol/types.js'
 import { formatInlineErrorMessage, type NoticeKind, type TextInputPromptState } from './inline-screen-view.js'
 import { createSettingCopy, type SettingCopy } from './setting-copy.js'

@@ -14,6 +14,7 @@ import {
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import { clampModelEffort, resolveModelDefaultEffort } from '../protocol/model-effort.js'
+import { listBuiltinModes } from '../protocol/mode-metadata.js'
 import {
   ProtocolError,
   type AgentModeEntry,
@@ -2158,12 +2159,7 @@ export class DshTuiApp {
     if (this.initResult.modes && this.initResult.modes.length > 0) {
       return this.initResult.modes.filter((m) => m.id !== 'cordis')
     }
-    return [
-      { id: 'standard', name: this.t('builtinMode.standard.name'), description: this.t('builtinMode.standard.description'), supportsPlan: true },
-      { id: 'chat', name: this.t('builtinMode.chat.name'), description: this.t('builtinMode.chat.description'), supportsPlan: false },
-      { id: 'ptc', name: this.t('builtinMode.ptc.name'), description: this.t('builtinMode.ptc.description'), supportsPlan: true },
-      { id: 'minimal', name: this.t('builtinMode.minimal.name'), description: this.t('builtinMode.minimal.description'), supportsPlan: false },
-    ]
+    return listBuiltinModes(this.locale)
   }
 
   async cyclePermissionPreset(): Promise<void> {

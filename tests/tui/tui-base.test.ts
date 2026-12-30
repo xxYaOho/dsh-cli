@@ -4,8 +4,8 @@ import { stripTerminalSequences, visibleWidth } from '@earendil-works/pi-tui'
 import type { FileDiff } from '../../dist/protocol/types.js'
 import { formatFullDiffLines } from '../../dist/tui/diff-lines.js'
 import { formatHomePath, joinLeftRight, padFullLine, padVisibleRight } from '../../dist/tui/layout-utils.js'
+import { BUILTIN_MODE_IDS, resolveBuiltinModeCopy } from '../../dist/protocol/mode-metadata.js'
 import {
-  BUILTIN_MODE_IDS,
   TUI_COPY,
   createTuiCopy,
   interpolateCopy,
@@ -67,12 +67,18 @@ test('tui-copy: builtin mode mapping covers full builtin set in both locales and
     assert.equal(en.supportsPlan, upstream.supportsPlan)
     assert.doesNotMatch(en.name, han)
     assert.ok(en.description && !han.test(en.description), `en description must be localized for ${id}`)
-    assert.equal(typeof TUI_COPY.zh[`builtinMode.${id}.name`], 'string')
+    const enCopy = resolveBuiltinModeCopy(id, 'en')
+    assert.ok(enCopy)
+    assert.doesNotMatch(enCopy.name, han)
+    const zhCopy = resolveBuiltinModeCopy(id, 'zh')
+    assert.ok(zhCopy)
+    assert.match(zhCopy.name, han)
 
     const zh = resolveBuiltinModeDisplay(upstream, 'zh')
     assert.match(zh.name, han)
     assert.equal(zh.id, id)
   }
+  assert.equal(resolveBuiltinModeCopy('unknown-mode', 'en'), undefined)
 
   const custom = { id: 'my-custom-preset', name: '自定义预设', description: '我的描述', supportsPlan: false }
   assert.deepEqual(resolveBuiltinModeDisplay(custom, 'en'), custom)

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { stripTerminalSequences, type Terminal } from '@earendil-works/pi-tui'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
-import type { DshCliSettings } from '../../dist/protocol/types.js'
+import type { DshCliSettings } from '../../dist/protocol/config-types.js'
 import {
   AboutScreenController,
   createAboutAuthAdapter,

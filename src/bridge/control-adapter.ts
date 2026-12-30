@@ -5,6 +5,12 @@ import { randomUUID } from 'node:crypto'
 import { getOptionalService } from './dsh-types.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import { ModelEffortPolicy } from '../protocol/model-effort-policy.js'
+import type { ModelInputModality } from '../protocol/shared-types.js'
+import {
+  resolveBuiltinModeCopy,
+  resolveBuiltinModeEntry,
+  resolveBuiltinModeMetadata,
+} from '../protocol/mode-metadata.js'
 import {
   APPROVAL_OUTCOMES,
   ProtocolError,
@@ -39,7 +45,6 @@ import {
   type McpServerStatus,
   type McpStatusParams,
   type McpStatusResult,
-  type ModelInputModality,
   type PermissionCatalogEntry,
   type ProviderCatalogEntry,
   type ProviderDiscoverModelsParams,
@@ -406,35 +411,35 @@ export function createControlAdapter(ctx: DshContext, deps: ControlAdapterDeps):
     ?? getOptionalService<DshCompaction>(ctx, 'compaction')
   const worktreeService = (): DshWorktrees | undefined => getOptionalService<DshWorktrees>(ctx, 'worktrees')
 
-  const MODE_METADATA: Record<string, { name: string; description: string; supportsPlan: boolean }> = {
-    standard: { name: '标准模式', description: '默认完整编码套件（文件、终端、技能、Plan）', supportsPlan: true },
-    chat: { name: '聊天模式', description: '纯对话与联网搜索，不读写本地文件', supportsPlan: false },
-    ptc: { name: 'PTC 模式', description: '标准能力 + 批量工具代码编排', supportsPlan: true },
-    minimal: { name: '极简模式', description: '持久终端与读图基础套件', supportsPlan: false },
+  const standardModeEntry = (): AgentModeEntry => {
+    const entry = resolveBuiltinModeEntry('standard', 'zh')
+    if (entry === undefined) throw new Error('Missing built-in standard mode metadata')
+    return entry
   }
 
   const modes = async (): Promise<AgentModeEntry[]> => {
     const presets = agentPresetsService()
     if (presets === undefined) {
-      return [{ id: 'standard', ...MODE_METADATA.standard! }]
+      return [standardModeEntry()]
     }
     try {
       const listed = await presets.list()
       const items: AgentModeEntry[] = []
       for (const preset of listed) {
         if (preset.id === 'cordis' || preset.broken !== undefined) continue
-        const meta = MODE_METADATA[preset.id]
-        const description = meta?.description ?? preset.description
+        const meta = resolveBuiltinModeMetadata(preset.id)
+        const copy = resolveBuiltinModeCopy(preset.id, 'zh')
+        const description = copy?.description ?? preset.description
         items.push({
           id: preset.id,
-          name: meta?.name ?? preset.name ?? preset.id,
+          name: copy?.name ?? preset.name ?? preset.id,
           ...(description ? { description } : {}),
           supportsPlan: meta?.supportsPlan ?? false,
         })
       }
-      return items.length > 0 ? items : [{ id: 'standard', ...MODE_METADATA.standard! }]
+      return items.length > 0 ? items : [standardModeEntry()]
     } catch {
-      return [{ id: 'standard', ...MODE_METADATA.standard! }]
+      return [standardModeEntry()]
     }
   }
 

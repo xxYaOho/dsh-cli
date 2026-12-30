@@ -15,10 +15,9 @@ import { createSocketClientEngine } from '../protocol/socket-engine.js'
 import {
   ProtocolError,
   type ClientEngine,
-  type LaunchConfig,
-  type McpServerSpec,
   type RuntimeInitResult,
 } from '../protocol/types.js'
+import type { LaunchConfig, McpServerSpec } from '../protocol/config-types.js'
 import { buildRuntimePatch } from './patch-builder.js'
 import {
   DSH_COMPAT_MAX_EXCLUSIVE,

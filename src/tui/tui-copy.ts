@@ -15,6 +15,7 @@ import {
   type CopyTranslator,
 } from '../cli/i18n.js'
 import type { UiLocale } from '../protocol/locale.js'
+import { resolveBuiltinModeCopy } from '../protocol/mode-metadata.js'
 
 export { interpolateCopy }
 
@@ -22,15 +23,6 @@ const TUI_EN = {
   ...COMMON_COPY.en,
 
   'settings.mutationFailed': 'Failed to save settings: {message}',
-
-  'builtinMode.standard.name': 'Standard',
-  'builtinMode.standard.description': 'Default full coding toolkit (files, terminal, skills, Plan)',
-  'builtinMode.chat.name': 'Chat',
-  'builtinMode.chat.description': 'Chat and web search only; no local file access',
-  'builtinMode.ptc.name': 'PTC',
-  'builtinMode.ptc.description': 'Standard capabilities + batch tool orchestration',
-  'builtinMode.minimal.name': 'Minimal',
-  'builtinMode.minimal.description': 'Persistent terminal and image input basics',
 
   'about.loginLabel': 'Login DeepSeek Account',
   'about.logoutLabel': 'Logout',
@@ -190,15 +182,6 @@ const TUI_ZH: Record<TuiCopyKey, string> = {
 
   'settings.mutationFailed': '保存设置失败：{message}',
 
-  'builtinMode.standard.name': '标准模式',
-  'builtinMode.standard.description': '默认完整编码套件（文件、终端、技能、Plan）',
-  'builtinMode.chat.name': '聊天模式',
-  'builtinMode.chat.description': '纯对话与联网搜索，不读写本地文件',
-  'builtinMode.ptc.name': 'PTC 模式',
-  'builtinMode.ptc.description': '标准能力 + 批量工具代码编排',
-  'builtinMode.minimal.name': '极简模式',
-  'builtinMode.minimal.description': '持久终端与读图基础套件',
-
   'about.loginLabel': '登录 DeepSeek 账号',
   'about.logoutLabel': '登出',
   'about.closeLabel': '关闭',
@@ -357,22 +340,15 @@ export function createTuiCopy(locale: UiLocale): TuiCopy {
   return createCopyTranslator<TuiCopyKey>(TUI_COPY, locale)
 }
 
-export const BUILTIN_MODE_IDS = ['standard', 'chat', 'ptc', 'minimal'] as const
-export type BuiltinModeId = (typeof BUILTIN_MODE_IDS)[number]
-
-function isBuiltinModeId(id: string): id is BuiltinModeId {
-  return (BUILTIN_MODE_IDS as readonly string[]).includes(id)
-}
-
 export function resolveBuiltinModeDisplay<T extends { id: string; name: string; description?: string }>(
   mode: T,
   locale: UiLocale,
 ): T {
-  if (!isBuiltinModeId(mode.id)) return { ...mode }
-  const t = createTuiCopy(locale)
+  const copy = resolveBuiltinModeCopy(mode.id, locale)
+  if (copy === undefined) return { ...mode }
   return {
     ...mode,
-    name: t(`builtinMode.${mode.id}.name`),
-    description: t(`builtinMode.${mode.id}.description`),
+    name: copy.name,
+    description: copy.description,
   }
 }

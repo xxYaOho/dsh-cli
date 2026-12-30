@@ -13,7 +13,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
-import type { UpdateCommandOptions } from '../protocol/types.js'
+import type { UpdateCommandOptions } from '../protocol/config-types.js'
 import { resolveUpdateProxy } from './proxy.js'
 
 export const DEFAULT_INSTALL_REPO_RAW_BASE =

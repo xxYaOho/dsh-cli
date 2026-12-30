@@ -6,11 +6,11 @@ import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import { createSocketClientEngine } from '../../dist/protocol/socket-engine.js'
 import {
   BRIDGE_METHODS,
-  PI_AI_PROTOCOL_OPTIONS,
   ProtocolError,
   type AccountStateResult,
   type BridgeEvent,
 } from '../../dist/protocol/types.js'
+import { PI_AI_PROTOCOL_OPTIONS } from '../../dist/protocol/shared-types.js'
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms))

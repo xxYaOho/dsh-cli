@@ -5,7 +5,7 @@ import path from 'node:path'
 import test from 'node:test'
 import { stripTerminalSequences, TuiAltScreen, TuiMainScreen, visibleWidth } from '@earendil-works/pi-tui'
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
-import type { DshCliSettings, SettingsDefaults } from '../../dist/protocol/types.js'
+import type { DshCliSettings, SettingsDefaults } from '../../dist/protocol/config-types.js'
 import {
   loadUserSettings,
   removeUserProvider,

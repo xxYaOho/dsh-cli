@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util'
+import type { AuxiliaryRowConfig } from '../protocol/shared-types.js'
 import type {
-  AuxiliaryRowConfig,
   RuntimeApplyAuxiliaryParams,
   RuntimeApplyAuxiliaryResult,
 } from '../protocol/types.js'

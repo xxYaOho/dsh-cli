@@ -10,7 +10,7 @@ import {
   parseSettingsDocument,
   saveUserSettings,
 } from '../../dist/cli/settings-store.js'
-import type { AuxiliarySettings } from '../../dist/protocol/types.js'
+import type { AuxiliarySettings } from '../../dist/protocol/config-types.js'
 
 function withTempDir(fn: (dir: string) => void): void {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsc-settings-auxiliary-'))

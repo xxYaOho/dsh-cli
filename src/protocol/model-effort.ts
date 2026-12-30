@@ -4,7 +4,7 @@
  * desired level still lands on a legal, predictable level.
  */
 
-import { PI_AI_THINKING_LEVELS } from './types.js'
+import { PI_AI_THINKING_LEVELS } from './shared-types.js'
 
 export const FALLBACK_MODEL_EFFORT = 'low' as const
 

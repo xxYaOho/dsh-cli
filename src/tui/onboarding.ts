@@ -16,11 +16,10 @@ import { openUrlInBrowser } from '../cli/browser-open.js'
 import { formatAccountPhaseLabel } from '../cli/i18n.js'
 import { upsertUserProvider } from '../cli/settings-store.js'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import type { DshCliSettings, SettingsProviderConfig } from '../protocol/config-types.js'
 import type {
   AccountStateResult,
   ClientEngine,
-  DshCliSettings,
-  SettingsProviderConfig,
 } from '../protocol/types.js'
 import {
   startAccountSignInFlow,

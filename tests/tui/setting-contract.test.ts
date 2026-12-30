@@ -11,10 +11,12 @@ import {
 import { MockEngine } from '../../dist/protocol/mock-engine.js'
 import type {
   AuxiliarySettings,
-  CredentialsSetResult,
   DshCliSettings,
   SettingsDefaults,
   SettingsProviderConfig,
+} from '../../dist/protocol/config-types.js'
+import type {
+  CredentialsSetResult,
 } from '../../dist/protocol/types.js'
 import * as flowModule from '../../dist/tui/account-signin-flow.js'
 import * as wizardModule from '../../dist/tui/custom-provider-wizard.js'
