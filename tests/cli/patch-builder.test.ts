@@ -4,7 +4,11 @@ import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
 import { parseCliArgs } from '../../dist/cli/args.js'
-import { buildRuntimePatch } from '../../dist/cli/patch-builder.js'
+import {
+  buildRuntimePatch,
+  updateRuntimePatchAuxiliaryRows,
+  writeRuntimePatchDocument,
+} from '../../dist/cli/patch-builder.js'
 import { ensureBaseProfile } from '../../dist/cli/profile-bootstrap.js'
 
 function makeTempDir(prefix: string): string {
@@ -525,6 +529,64 @@ test('buildRuntimePatch custom route omits contextWindow/maxTokens unless specif
       assert.equal(m.contextWindow, 1_048_576)
       assert.equal(m.maxTokens, 65_536)
     }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('runtime patch helpers atomically update auxiliary rows while preserving private permissions', () => {
+  const tmp = makeTempDir('dsh-patch-runtime-')
+  try {
+    const runDir = path.join(tmp, 'run-runtime')
+    const cfg = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    const built = buildRuntimePatch({
+      runDir,
+      socketPath: path.join(runDir, 'b.sock'),
+      bridgeModulePath: '/abs/dist/bridge/index.js',
+      config: cfg,
+      mcpServers: {},
+    })
+
+    const managedIds = new Set(['auxiliary-model-session-title', 'auxiliary-model-timeline-report'])
+    const updated = updateRuntimePatchAuxiliaryRows(
+      built.patchPath,
+      [
+        {
+          id: 'auxiliary-model-session-title',
+          config: { model: { provider: 'provider-a', model: 'model-x' } },
+        },
+        { id: 'auxiliary-model-timeline-report', config: { model: 'primary' } },
+      ],
+      managedIds,
+    )
+    assert.equal(updated, true)
+    assert.equal(fs.statSync(built.patchPath).mode & 0o777, 0o600)
+    assert.deepEqual(
+      fs.readdirSync(runDir).filter((name) => name.endsWith('.tmp')),
+      [],
+      'temporary patch files must be cleaned up',
+    )
+    const doc = JSON.parse(fs.readFileSync(built.patchPath, 'utf8')) as Array<Record<string, unknown>>
+    const titleRows = doc.filter((row) => row.id === 'auxiliary-model-session-title')
+    assert.equal(titleRows.length, 1)
+    assert.deepEqual(titleRows[0], {
+      id: 'auxiliary-model-session-title',
+      config: { model: { provider: 'provider-a', model: 'model-x' } },
+    })
+    assert.ok(doc.some((row) => row.id === 'auxiliary-model-timeline-report'))
+    const insertRows = doc
+      .filter((row) => Array.isArray(row.insert))
+      .flatMap((row) => row.insert as Array<Record<string, unknown>>)
+    assert.ok(insertRows.some((row) => row.id === 'dsh-cli-bridge'))
+
+    const nonArrayPath = path.join(runDir, 'not-array.json')
+    fs.writeFileSync(nonArrayPath, '{"id":"x"}\n', { mode: 0o600 })
+    assert.equal(updateRuntimePatchAuxiliaryRows(nonArrayPath, [], new Set()), false)
+    assert.equal(fs.readFileSync(nonArrayPath, 'utf8'), '{"id":"x"}\n')
+
+    writeRuntimePatchDocument(nonArrayPath, [{ ok: true }])
+    assert.deepEqual(JSON.parse(fs.readFileSync(nonArrayPath, 'utf8')), [{ ok: true }])
+    assert.equal(fs.statSync(nonArrayPath).mode & 0o777, 0o600)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
   }

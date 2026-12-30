@@ -159,6 +159,45 @@ const CLI_COPY_EN = {
     'Task follows the shared auxiliary model, but no usable shared auxiliary model is configured; fell back to the primary model (primary)',
   'auxiliary.warning.reasoningEffortUnsupported':
     'reasoningEffort is not supported by this model and was ignored ({model}: {effort})',
+  'auxiliary.warning.applyIncomplete':
+    'Some auxiliary model settings could not be applied in this runtime; existing settings were kept',
+  'auxiliary.warning.patchSyncFailed':
+    'Failed to sync the temporary auxiliary model patch file; hot reload may restore initial values',
+
+  'error.completion.detectShell':
+    'Could not detect shell from $SHELL; specify explicitly: dsc completion zsh | bash | fish',
+  'onboarding.noProvider':
+    'No usable model provider is configured yet. Get started:\n  1. Sign in to DeepSeek: dsc login\n  2. Or add a custom provider: dsc setting provider',
+
+  'auth.logout.success':
+    'Signed out of DeepSeek: local credentials were removed and the platform revocation request was sent.',
+  'auth.alreadySignedIn': 'Already signed in to DeepSeek. Run "dsc logout" to sign out.',
+  'auth.alreadySignedInWithContact':
+    'Already signed in to DeepSeek ({contact}). Run "dsc logout" to sign out.',
+  'auth.starting': 'Starting DeepSeek sign-in authorization...',
+  'auth.progress': 'Sign-in progress: {label} ({phase})',
+  'auth.authorizeLink':
+    'Authorization link: {url}\nIf the browser did not open, copy the link above and complete sign-in in your browser.',
+  'auth.success':
+    'Signed in to DeepSeek; credentials were saved to the local credential store.',
+  'auth.incomplete': 'Sign-in did not complete: {reason}',
+  'auth.commandFailed': 'dsc {command} failed: {message}',
+  'auth.failure.cancelled':
+    'Authorization was cancelled. Run "dsc login" to try again.',
+  'auth.failure.expired':
+    'The authorization link expired or sign-in timed out. Run "dsc login" to try again.',
+  'auth.failure.failed':
+    'Authorization failed (error code: {code}). Run "dsc login" to try again.',
+  'auth.failure.signedOut':
+    'No valid sign-in credentials were found. Run "dsc login" to try again.',
+  'auth.failure.notCompleted': 'Sign-in did not complete ({state}).',
+  'auth.failure.unknownErrorCode': 'unknown',
+  'auth.failure.noActiveAuthorization': 'no active authorization',
+
+  'fatal.error': 'dsc fatal error: {message}',
+  'fatal.settingError': 'dsc setting fatal error: {message}',
+  'fatal.authError': 'dsc auth fatal error: {message}',
+  'fatal.aboutError': 'dsc about fatal error: {message}',
 } as const
 
 export type CliCopyKey = keyof typeof CLI_COPY_EN
@@ -309,6 +348,41 @@ const CLI_COPY_ZH: Readonly<Record<CliCopyKey, string>> = {
     '任务指定跟随共享辅助模型，但共享辅助模型未指定可用模型，已回退主模型 (primary)',
   'auxiliary.warning.reasoningEffortUnsupported':
     'reasoningEffort 不被该模型支持，已忽略 ({model}: {effort})',
+  'auxiliary.warning.applyIncomplete':
+    '部分辅助模型配置未能在当前运行环境生效，已保留原有设置',
+  'auxiliary.warning.patchSyncFailed':
+    '辅助模型临时补丁文件同步失败，配置热重载时可能恢复初始值',
+
+  'error.completion.detectShell':
+    '无法从 $SHELL 自动识别终端类型，请显式指定：dsc completion zsh | bash | fish',
+  'onboarding.noProvider':
+    '当前尚未配置可用的模型服务，请先完成初始化：\n  1. 登录 DeepSeek 账号：dsc login\n  2. 或添加自定义模型服务商：dsc setting provider',
+
+  'auth.logout.success':
+    '已退出 DeepSeek 账号登录：本机账号凭据已清除，并已尽力通知平台撤销。',
+  'auth.alreadySignedIn':
+    '当前已登录 DeepSeek 账号，无需重复登录。使用 dsc logout 可退出登录。',
+  'auth.alreadySignedInWithContact':
+    '当前已登录 DeepSeek 账号（{contact}），无需重复登录。使用 dsc logout 可退出登录。',
+  'auth.starting': '正在发起 DeepSeek 账号登录授权…',
+  'auth.progress': '登录进度：{label} ({phase})',
+  'auth.authorizeLink':
+    '授权链接：{url}\n若浏览器未自动打开，请复制上方链接在浏览器中完成授权。',
+  'auth.success': 'DeepSeek 账号登录成功，凭据已写入本机凭据库。',
+  'auth.incomplete': '登录未完成：{reason}',
+  'auth.commandFailed': 'dsc {command} 失败：{message}',
+  'auth.failure.cancelled': '本次授权已取消，可重新执行 dsc login 重试。',
+  'auth.failure.expired': '授权链接已过期或登录超时，可重新执行 dsc login 重试。',
+  'auth.failure.failed': '授权失败（错误码：{code}），请重新执行 dsc login 重试。',
+  'auth.failure.signedOut': '未获取到有效登录凭据，请重新执行 dsc login 重试。',
+  'auth.failure.notCompleted': '登录未处于成功状态（{state}）。',
+  'auth.failure.unknownErrorCode': '未知',
+  'auth.failure.noActiveAuthorization': '无进行中授权',
+
+  'fatal.error': 'dsc 致命错误：{message}',
+  'fatal.settingError': 'dsc setting 致命错误：{message}',
+  'fatal.authError': 'dsc auth 致命错误：{message}',
+  'fatal.aboutError': 'dsc about 致命错误：{message}',
 }
 
 export const CLI_COPY: CopyTable<CliCopyKey> = {
