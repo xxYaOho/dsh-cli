@@ -80,6 +80,7 @@ test('DshOnboardingApp: home has exactly 2 options and q exits cancelled with ze
   const engine = new MockEngine()
   const subs = trackEventSubscriptions(engine)
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     configDir: path.join(tmp, 'cfg'),
     openUrl: async () => true,
@@ -112,6 +113,7 @@ test('DshOnboardingApp: normal async DeepSeek login opens injected URL, shows pr
   const subs = trackEventSubscriptions(engine)
   const openUrls: string[] = []
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     onUpsertProvider: () => ({ version: 1 }),
     openUrl: async (url) => {
@@ -145,6 +147,7 @@ test('DshOnboardingApp: immediate terminal succeeded converges without hanging; 
   const mtOk = new MemoryTerminal(110, 30)
   const engineOk = new MockEngine({ signInMode: 'immediate', signInTerminalPhase: 'succeeded' })
   const appOk = new DshOnboardingApp({
+    locale: 'zh',
     engine: engineOk,
     openUrl: async () => true,
     terminal: mtOk,
@@ -168,6 +171,7 @@ test('DshOnboardingApp: immediate terminal succeeded converges without hanging; 
     signInErrorCode: 'OAUTH_ACCESS_DENIED',
   })
   const appFail = new DshOnboardingApp({
+    locale: 'zh',
     engine: engineFail,
     openUrl: async () => true,
     terminal: mtFail,
@@ -213,6 +217,7 @@ test('DshOnboardingApp: failed attempt can retry to success via 重试登录 men
     return origSignIn(params)
   }
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     openUrl: async () => true,
     terminal: mt,
@@ -282,6 +287,7 @@ test('DshOnboardingApp: MAJOR-R2-1 stale old-attempt terminal buffered/post-retu
 
   const openUrls: string[] = []
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     openUrl: async (url) => {
       openUrls.push(url)
@@ -327,6 +333,7 @@ test('DshOnboardingApp: Esc / Ctrl+C during login calls accountCancelSignIn BEFO
       return origCancel(params)
     }
     const app = new DshOnboardingApp({
+    locale: 'zh',
       engine,
       openUrl: async () => true,
       terminal: mt,
@@ -365,6 +372,7 @@ test('DshOnboardingApp: 4-protocol custom wizard writes settings.json + credenti
   })
   const openUrls: string[] = []
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     configDir,
     openUrl: async (url) => {
@@ -446,6 +454,7 @@ test('DshOnboardingApp: Esc in custom wizard step 1 returns home with zero side 
   const mt = new MemoryTerminal(110, 30)
   const engine = new MockEngine()
   const app = new DshOnboardingApp({
+    locale: 'zh',
     engine,
     configDir,
     openUrl: async () => true,
@@ -477,6 +486,7 @@ test('DshOnboardingApp: Esc in custom wizard step 1 returns home with zero side 
   const mt2 = new MemoryTerminal(110, 30)
   const engine2 = new MockEngine({ signInMode: 'immediate' })
   const runPromise = runOnboarding({
+    locale: 'zh',
     engine: engine2,
     openUrl: async () => true,
     terminal: mt2,

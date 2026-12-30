@@ -13,21 +13,23 @@ import {
   type Terminal,
 } from '@earendil-works/pi-tui'
 import { openUrlInBrowser } from '../cli/browser-open.js'
+import { formatAccountPhaseLabel } from '../cli/i18n.js'
 import { upsertUserProvider } from '../cli/settings-store.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type {
   AccountStateResult,
   ClientEngine,
   DshCliSettings,
   SettingsProviderConfig,
 } from '../protocol/types.js'
-import { semantic } from './theme.js'
 import {
-  CustomProviderWizard,
-  formatAccountPhaseLabel,
-  SettingScreenView,
   startAccountSignInFlow,
   type AccountSignInFlowHandle,
-} from './setting-app.js'
+} from './account-signin-flow.js'
+import { CustomProviderWizard } from './custom-provider-wizard.js'
+import { SettingScreenView } from './inline-screen-view.js'
+import { createTuiCopy, type TuiCopy } from './tui-copy.js'
+import { semantic } from './theme.js'
 
 export type OnboardingResult =
   | { outcome: 'deepseek-account' }
@@ -43,7 +45,7 @@ export interface OnboardingOptions {
   ) => Promise<DshCliSettings | void> | DshCliSettings | void
   openUrl?: (url: string) => Promise<boolean>
   terminal?: Terminal
-  locale?: 'zh' | 'en'
+  locale?: UiLocale
   version?: string
 }
 
@@ -59,6 +61,8 @@ export class DshOnboardingApp {
 
   private readonly view: SettingScreenView
   private readonly options: OnboardingOptions
+  private readonly locale: UiLocale
+  private readonly copy: TuiCopy
   private readonly openUrl: (url: string) => Promise<boolean>
   private current: OnboardingView = { kind: 'home' }
   private signInState: AccountStateResult | null = null
@@ -71,6 +75,8 @@ export class DshOnboardingApp {
 
   constructor(options: OnboardingOptions) {
     this.options = options
+    this.locale = options.locale ?? detectTerminalLocale()
+    this.copy = createTuiCopy(this.locale)
     this.openUrl = options.openUrl ?? openUrlInBrowser
     this.done = new Promise<OnboardingResult>((resolve) => {
       this.resolveDone = resolve
@@ -78,11 +84,14 @@ export class DshOnboardingApp {
 
     const terminal = options.terminal ?? new ProcessTerminal()
     this.tui = new TuiMainScreen(terminal)
-    this.view = new SettingScreenView()
+    this.view = new SettingScreenView(this.locale)
     this.view.setHandlers({
       onBack: () => this.handleBack(),
       onQuit: () => {
         void this.finish({ outcome: 'cancelled' })
+      },
+      onRequestRender: () => {
+        if (!this.disposed && !this.finished) this.tui.requestRender()
       },
     })
     this.tui.addChild(this.view)
@@ -162,21 +171,21 @@ export class DshOnboardingApp {
     const items: SelectItem[] = [
       {
         value: 'deepseek-login',
-        label: '登录 DeepSeek 账号',
-        description: '推荐 · 通过 DeepSeek 官方 OAuth 授权登录，自动获取模型目录',
+        label: this.copy('onboarding.homeLoginLabel'),
+        description: this.copy('onboarding.homeLoginDesc'),
       },
       {
         value: 'custom-provider',
-        label: '添加模型服务商',
-        description: '配置自定义 API 网关（4 种协议 · 自动派生密钥引用 · 自动发现模型）',
+        label: this.copy('onboarding.homeCustomLabel'),
+        description: this.copy('onboarding.homeCustomDesc'),
       },
     ]
     this.view.showMenu({
-      title: `dsc 首次启动引导${this.options.version ? ` (v${this.options.version})` : ''}`,
-      subtitle: '当前尚未配置可用模型服务，请选择一种方式完成初始化（也可 Esc 稍后配置）',
+      title: `${this.copy('onboarding.homeTitle')}${this.options.version ? ` (v${this.options.version})` : ''}`,
+      subtitle: this.copy('onboarding.homeSubtitle'),
       items,
       maxVisible: 6,
-      footerHint: '↑↓ 选择 · Enter 确认 · Esc / q / Ctrl+C 退出',
+      footerHint: this.copy('onboarding.homeHint'),
       onSelect: (item) => {
         this.view.clearNotice()
         if (item.value === 'deepseek-login') this.beginDeepSeekSignIn()
@@ -191,21 +200,24 @@ export class DshOnboardingApp {
     const attempt = state?.attempt
     const phase = attempt?.phase
     const lines = [
-      `当前阶段：${semantic.bold(formatAccountPhaseLabel(phase))}${phase ? semantic.muted(` (${phase})`) : ''}`,
-      semantic.muted('阶段流转：initializing → waiting-browser → exchanging → committing → succeeded'),
+      this.copy('onboarding.signInStage', {
+        label: semantic.bold(formatAccountPhaseLabel(phase, this.locale)),
+        phase: phase ? semantic.muted(` (${phase})`) : '',
+      }),
+      semantic.muted(this.copy('onboarding.signInFlowStages')),
     ]
     if (attempt?.authorizeUrl) {
-      lines.push(`授权链接：${attempt.authorizeUrl}`)
-      lines.push(semantic.muted('若浏览器未自动打开，请复制上方链接在浏览器中完成授权'))
+      lines.push(this.copy('onboarding.signInLink', { url: attempt.authorizeUrl }))
+      lines.push(semantic.muted(this.copy('onboarding.signInLinkHint')))
     }
     if (attempt?.expiresAt) {
-      lines.push(semantic.muted(`授权链接有效期至：${new Date(attempt.expiresAt).toLocaleTimeString()}`))
+      lines.push(semantic.muted(this.copy('onboarding.signInExpires', { time: new Date(attempt.expiresAt).toLocaleTimeString() })))
     }
     this.view.showStatic({
-      title: 'dsc 首次引导 · 登录 DeepSeek 账号',
-      subtitle: '正在等待 OAuth 授权结果，进度将实时刷新',
+      title: this.copy('onboarding.signInTitle'),
+      subtitle: this.copy('onboarding.signInSubtitle'),
       lines: lines.map((l) => truncateToWidth(l, Math.max(40, this.tui.terminal.columns || 80), '…')),
-      footerHint: 'Esc / q / Ctrl+C 取消当前尝试并退出',
+      footerHint: this.copy('onboarding.signInHint'),
     })
     this.tui.requestRender()
   }
@@ -219,7 +231,7 @@ export class DshOnboardingApp {
 
     const flow = startAccountSignInFlow(engine, {
       openUrl: this.openUrl,
-      ...(this.options.locale ? { locale: this.options.locale } : {}),
+      locale: this.locale,
       onUpdate: (state) => {
         if (this.finished || this.disposed || this.activeSignInFlow !== flow) return
         this.signInState = state
@@ -239,16 +251,22 @@ export class DshOnboardingApp {
         }
         const reason =
           phase === 'cancelled'
-            ? '本次登录已取消，可重试或返回首页'
+            ? this.copy('onboarding.loginCancelled')
             : phase === 'expired'
-              ? '授权链接已过期，请重试或返回首页'
-              : `登录失败：${finalState.attempt?.errorCode ?? '未知错误'}，可重试或返回首页`
+              ? this.copy('onboarding.loginExpired')
+              : this.copy('onboarding.loginFailedReason', {
+                  reason: finalState.attempt?.errorCode ?? this.copy('onboarding.unknownError'),
+                })
         this.showLoginFailure(reason)
       })
       .catch((err: unknown) => {
         if (this.finished || this.disposed || this.activeSignInFlow !== flow) return
         this.activeSignInFlow = null
-        this.showLoginFailure(`登录失败：${err instanceof Error ? err.message : String(err)}，可重试或返回首页`)
+        this.showLoginFailure(
+          this.copy('onboarding.loginFailedReason', {
+            reason: err instanceof Error ? err.message : String(err),
+          }),
+        )
       })
   }
 
@@ -256,15 +274,15 @@ export class DshOnboardingApp {
     if (this.finished || this.disposed) return
     this.current = { kind: 'login-failed', reason }
     const items: SelectItem[] = [
-      { value: 'retry', label: '重试登录', description: '重新发起 DeepSeek OAuth 授权登录' },
-      { value: 'home', label: '返回首页', description: '返回选择登录或添加自定义服务商' },
+      { value: 'retry', label: this.copy('onboarding.retryLabel'), description: this.copy('onboarding.retryDesc') },
+      { value: 'home', label: this.copy('onboarding.backHomeLabel'), description: this.copy('onboarding.backHomeDesc') },
     ]
     this.view.setNotice('error', reason)
     this.view.showMenu({
-      title: 'dsc 首次引导 · DeepSeek 账号登录未完成',
+      title: this.copy('onboarding.loginFailedTitle'),
       subtitle: reason,
       items,
-      footerHint: '↑↓ 选择 · Enter 确认 · Esc 返回首页 · Ctrl+C 退出',
+      footerHint: this.copy('onboarding.loginFailedHint'),
       onSelect: (item) => {
         this.view.clearNotice()
         if (item.value === 'retry') this.beginDeepSeekSignIn()
@@ -278,7 +296,8 @@ export class DshOnboardingApp {
     this.current = { kind: 'custom-wizard' }
     const wizard = new CustomProviderWizard({
       engine: this.options.engine,
-      titlePrefix: 'dsc 首次引导',
+      locale: this.locale,
+      titlePrefix: this.copy('onboarding.wizardTitlePrefix'),
       view: this.view,
       render: () => {
         if (!this.disposed && !this.finished) this.tui.requestRender()
@@ -298,7 +317,7 @@ export class DshOnboardingApp {
         if (this.options.configDir) {
           return upsertUserProvider(this.options.configDir, providerId, config)
         }
-        throw new Error('缺少 settings.json 持久化方式（需提供 onUpsertProvider 或 configDir）')
+        throw new Error(this.copy('onboarding.missingPersistence'))
       },
     })
     this.activeWizard = wizard
