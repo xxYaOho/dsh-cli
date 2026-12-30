@@ -582,6 +582,13 @@ export function createCatalogAdapter(ctx: DshContext, deps: CatalogAdapterDeps):
   }
 
   const setCredential = async (params: CredentialsSetParams): Promise<CredentialsSetResult> => {
+    const rawSecret = typeof params.value === 'string' && params.value !== '' ? params.value : undefined
+    const trimmedSecret = typeof params.value === 'string' && params.value.trim().length > 0
+      ? params.value.trim()
+      : undefined
+    const redactSecrets = [rawSecret, trimmedSecret].filter(
+      (value, index, list): value is string => value !== undefined && list.indexOf(value) === index,
+    )
     try {
       const creds = ctx.credentials
       const ref = params.ref.trim()
@@ -597,14 +604,13 @@ export function createCatalogAdapter(ctx: DshContext, deps: CatalogAdapterDeps):
         }
         await creds.unset(ref)
       } else {
-        const trimmed = params.value.trim()
-        if (trimmed.length === 0) {
+        if (trimmedSecret === undefined) {
           throw new ProtocolError('INVALID_CREDENTIAL_VALUE', 'Credential value must be non-empty (pass null to unset)')
         }
         if (typeof creds.set !== 'function') {
           throw new ProtocolError('CREDENTIALS_UNAVAILABLE', 'credentials.set is not available')
         }
-        await creds.set(ref, trimmed)
+        await creds.set(ref, trimmedSecret)
       }
       const info = await creds.describe(ref)
       return {
@@ -617,9 +623,8 @@ export function createCatalogAdapter(ctx: DshContext, deps: CatalogAdapterDeps):
         },
       }
     } catch (error) {
-      const secret = typeof params.value === 'string' && params.value !== '' ? params.value : undefined
       throw mapBridgeError(error, 'CREDENTIALS_SET_FAILED', {
-        ...(secret === undefined ? {} : { redactSecrets: [secret] }),
+        ...(redactSecrets.length === 0 ? {} : { redactSecrets }),
       })
     }
   }

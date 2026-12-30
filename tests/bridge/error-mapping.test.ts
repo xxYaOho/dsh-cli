@@ -247,31 +247,35 @@ test('describeCredentials wraps unknown failures as CREDENTIALS_DESCRIBE_FAILED'
   }
 })
 
-test('setCredential wraps unknown failures as CREDENTIALS_SET_FAILED and redacts the secret value', async () => {
-  const secret = 'sk-live-secret-value-123'
-  const cause = new Error(`cannot store ${secret} (repeated ${secret})`)
-  const h = createControlHarness({
-    credentials: {
-      describe: async () => ({ configured: true, writable: true }),
-      set: async () => {
-        throw cause
+test('setCredential wraps unknown failures as CREDENTIALS_SET_FAILED and redacts both raw and trimmed secrets', async () => {
+  for (const inputValue of ['sk-live-secret-value-123', '  sk-live-secret-value-123  ']) {
+    const normalized = inputValue.trim()
+    let thrownCause: Error | undefined
+    const h = createControlHarness({
+      credentials: {
+        describe: async () => ({ configured: true, writable: true }),
+        set: async (_ref: string, receivedValue: string) => {
+          thrownCause = new Error(`cannot store ${receivedValue} (raw ${inputValue})`)
+          throw thrownCause
+        },
       },
-    },
-  })
-  try {
-    await assert.rejects(
-      h.control.setCredential({ ref: 'API_KEY', value: secret }),
-      (error: unknown) => {
-        assert.ok(error instanceof ProtocolError)
-        assert.equal(error.code, 'CREDENTIALS_SET_FAILED')
-        assert.equal(error.cause, cause)
-        assert.equal(error.message.includes(secret), false)
-        assert.ok(error.message.includes('[redacted]'))
-        return true
-      },
-    )
-  } finally {
-    h.control.dispose()
+    })
+    try {
+      await assert.rejects(
+        h.control.setCredential({ ref: 'API_KEY', value: inputValue }),
+        (error: unknown) => {
+          assert.ok(error instanceof ProtocolError)
+          assert.equal(error.code, 'CREDENTIALS_SET_FAILED')
+          assert.equal(error.cause, thrownCause)
+          assert.equal(error.message.includes(normalized), false)
+          assert.equal(error.message.includes(inputValue), false)
+          assert.ok(error.message.includes('[redacted]'))
+          return true
+        },
+      )
+    } finally {
+      h.control.dispose()
+    }
   }
 })
 
