@@ -171,6 +171,47 @@ export function checkBoundaries(rootDir) {
     }
   }
 
+  // 2c. Main-screen TUI modules must not import standalone Inline apps (setting-app / onboarding)
+  // and src/tui/ must not re-implement handwritten `function interpolate(`.
+  const STANDALONE_TUI_TARGETS = new Set([
+    'src/tui/setting-app.ts',
+    'src/tui/setting-app.js',
+    'src/tui/onboarding.ts',
+    'src/tui/onboarding.js',
+  ])
+  const STANDALONE_TUI_SOURCES = new Set(['src/tui/setting-app.ts', 'src/tui/onboarding.ts'])
+  for (const filePath of collectFiles(path.join(rootDir, 'src', 'tui'))) {
+    const relSource = path.relative(rootDir, filePath).split(path.sep).join('/')
+    const raw = fs.readFileSync(filePath, 'utf8')
+    const cleaned = stripComments(raw)
+    if (!STANDALONE_TUI_SOURCES.has(relSource)) {
+      for (const pattern of SPECIFIER_PATTERNS) {
+        pattern.lastIndex = 0
+        let match
+        while ((match = pattern.exec(cleaned)) !== null) {
+          const specifier = match[1]
+          if (!specifier || !specifier.startsWith('.')) continue
+          const targetRel = resolveRelativeTarget(filePath, specifier, rootDir)
+          if (targetRel && STANDALONE_TUI_TARGETS.has(targetRel)) {
+            violations.push({
+              file: path.relative(rootDir, filePath),
+              line: lineNumberAt(cleaned, match.index),
+              reason: `Forbidden main-TUI import "${specifier}" of standalone Inline app (extract shared helper instead)`,
+            })
+          }
+        }
+      }
+    }
+    const interpMatch = /\bfunction\s+interpolate\s*\(/.exec(cleaned)
+    if (interpMatch) {
+      violations.push({
+        file: path.relative(rootDir, filePath),
+        line: lineNumberAt(cleaned, interpMatch.index),
+        reason: 'Forbidden handwritten "function interpolate(" in src/tui/ (use createCopyTranslator/interpolateCopy from src/cli/i18n.ts)',
+      })
+    }
+  }
+
   // 3. Reject lowercase legacy command name `dst` word remnants in src/ and bin/ (case-sensitive; DST_* env names exempt)
   const LEGACY_DST_RE = /(?<![A-Za-z0-9_])dst(?![A-Za-z0-9_])/g
   for (const target of [path.join(rootDir, 'src'), path.join(rootDir, 'bin')]) {

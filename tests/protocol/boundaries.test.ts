@@ -232,3 +232,26 @@ test('check-boundaries enforces downward layering for protocol/bridge and uses w
     fs.rmSync(badDir, { recursive: true, force: true })
   }
 })
+
+test('check-boundaries blocks main-TUI imports of setting-app/onboarding and handwritten interpolate()', () => {
+  const badDir = makeFixture({
+    'package.json': JSON.stringify({ name: 'bad-tui' }),
+    'src/tui/about-screen.ts': "import { x } from './setting-app.js'\nexport { x }\n",
+    'src/tui/copy-helper.ts': 'function interpolate(s: string) { return s }\nexport { interpolate }\n',
+  })
+  try {
+    let failed = false
+    let stderr = ''
+    try {
+      execFileSync(process.execPath, [SCRIPT, badDir], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] })
+    } catch (err) {
+      failed = true
+      stderr = String((err as { stderr?: string }).stderr ?? '')
+    }
+    assert.equal(failed, true)
+    assert.match(stderr, /src\/tui\/about-screen\.ts:1/)
+    assert.match(stderr, /src\/tui\/copy-helper\.ts:1/)
+  } finally {
+    fs.rmSync(badDir, { recursive: true, force: true })
+  }
+})
