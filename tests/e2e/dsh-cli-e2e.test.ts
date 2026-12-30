@@ -1205,7 +1205,10 @@ test('auxiliary env fallback warning, valid override routing and handwritten pat
           .render(400)
           .map((line) => stripTerminalSequences(line))
           .join('\n')
-        assert.ok(transcriptText.includes('回退'), `expected fallback notice in transcript, got: ${transcriptText.slice(0, 600)}`)
+        assert.ok(
+          transcriptText.includes('回退') || /fell back to the primary model/i.test(transcriptText),
+          `expected fallback notice in transcript, got: ${transcriptText.slice(0, 600)}`,
+        )
         assert.ok(transcriptText.includes('primary'), `expected primary keyword in fallback notice: ${transcriptText.slice(0, 600)}`)
         assert.ok(transcriptText.includes('nonexistent/model-does-not-exist'), 'fallback notice names invalid model target')
 
@@ -1245,7 +1248,11 @@ test('auxiliary env fallback warning, valid override routing and handwritten pat
           .render(400)
           .map((line) => stripTerminalSequences(line))
           .join('\n')
-        assert.ok(!transcriptText.includes('已回退为主模型'), `unexpected fallback warning: ${transcriptText}`)
+        assert.equal(
+          /已回退为主模型|fell back to the primary model/i.test(transcriptText),
+          false,
+          `unexpected fallback warning: ${transcriptText}`,
+        )
 
         const patchPath = path.join(run.backend.runDir, 'runtime.patch.json')
         const patchDoc = JSON.parse(fs.readFileSync(patchPath, 'utf8')) as Array<{ id?: string; config?: { model?: unknown } }>
@@ -1327,7 +1334,11 @@ test('auxiliary env fallback warning, valid override routing and handwritten pat
           .render(400)
           .map((line) => stripTerminalSequences(line))
           .join('\n')
-        assert.ok(!transcriptText.includes('已回退为主模型'), `unexpected auxiliary warning: ${transcriptText}`)
+        assert.equal(
+          /已回退为主模型|fell back to the primary model/i.test(transcriptText),
+          false,
+          `unexpected auxiliary warning: ${transcriptText}`,
+        )
       } finally {
         await run.close()
       }

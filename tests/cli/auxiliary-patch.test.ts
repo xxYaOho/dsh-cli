@@ -109,6 +109,7 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows,
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(fixed.warnings, [])
@@ -123,6 +124,7 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows,
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   for (const key of [TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW]) {
@@ -137,6 +139,7 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows: planAuxiliaryRows({ settings: { title: 'shared-m' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.deepEqual(byId(noPrimary.rows, TITLE), { model: 'primary' })
   assert.ok(
@@ -148,6 +151,7 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(taskMissNotInheritShared.rows, TITLE), { model: 'primary' })
@@ -160,6 +164,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   for (const key of [TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW]) {
@@ -173,6 +178,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(auxInheritsFixed.rows, TITLE), { model: { provider: 'p2', model: 'm2' } })
@@ -183,6 +189,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: planAuxiliaryRows({ settings: { title: 'auxiliary', autoReview: 'auxiliary' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(orphanAux.rows, TITLE), { model: 'primary' })
@@ -197,6 +204,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: planAuxiliaryRows({ settings: { model: 'primary' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.equal(byId(primaryShared.rows, SHARED), undefined)
   assert.equal(byId(primaryShared.rows, TITLE)?.model, 'primary')
@@ -208,6 +216,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set([TITLE, TIMELINE]),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(handwritten.rows, [])
@@ -219,6 +228,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [{ id: TIMELINE, config: { model: 'primary' } }],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.deepEqual(byId(partialInheritance.rows, TIMELINE), { model: 'primary' })
   assert.equal(byId(partialInheritance.rows, TRANSLATION), undefined)
@@ -230,6 +240,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set([TITLE, TIMELINE]),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(explicitSharedOverridesHandwritten.rows, TITLE), { model: { provider: 'p2', model: 'm2' } })
@@ -246,6 +257,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(effort.rows, TITLE), {
@@ -262,6 +274,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.ok(!byId(explicitPrimaryShared.rows, SHARED))
 })
