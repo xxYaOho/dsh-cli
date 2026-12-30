@@ -1,4 +1,6 @@
 import type { AuxiliaryRowConfig, AuxiliarySettings } from '../protocol/types.js'
+import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { createCliCopy, type CliCopy } from './cli-copy.js'
 
 export const AUXILIARY_ENV_KEYS = {
   shared: 'DSH_CLI_AUXILIARY_MODEL',
@@ -25,21 +27,23 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
 export function parseAuxiliaryTarget(
   raw: unknown,
   scope: 'shared' | 'task',
+  locale: UiLocale = detectTerminalLocale(),
 ): { value: ResolvedAuxiliaryValue } | { error: string } {
+  const t = createCliCopy(locale)
   if (typeof raw === 'string') {
     const text = raw.trim()
-    if (!text) return { error: '辅助模型设置不能为空字符串' }
+    if (!text) return { error: t('auxiliary.error.empty') }
 
     if (text === 'primary') return { value: { kind: 'primary' } }
     if (text === 'auxiliary') {
       return scope === 'task'
         ? { value: { kind: 'auxiliary' } }
-        : { error: "'auxiliary' 仅可用于任务级辅助模型设置，共享级不支持" }
+        : { error: t('auxiliary.error.auxiliaryTaskOnly') }
     }
     if (text === 'auto') {
       return scope === 'shared'
         ? { value: { kind: 'auto' } }
-        : { error: "'auto' 仅可用于共享辅助模型设置，任务级请使用 'auxiliary'" }
+        : { error: t('auxiliary.error.autoSharedOnly') }
     }
 
     const slashIdx = text.indexOf('/')
@@ -49,18 +53,18 @@ export function parseAuxiliaryTarget(
 
     const modelPart = text.slice(slashIdx + 1).trim()
     if (!modelPart) {
-      return { error: `无效的模型写法 "${text}"：缺少 model id` }
+      return { error: t('auxiliary.error.missingModel', { raw: text }) }
     }
     if (slashIdx === 0) {
       if (text.startsWith('//')) {
-        return { error: `无效的模型写法 "${text}"：不允许多个前导斜杠` }
+        return { error: t('auxiliary.error.multipleLeadingSlash', { raw: text }) }
       }
       return { value: { kind: 'model', model: modelPart } }
     }
 
     const providerPart = text.slice(0, slashIdx).trim()
     if (!providerPart) {
-      return { error: `无效的模型写法 "${text}"：缺少 provider` }
+      return { error: t('auxiliary.error.missingProvider', { raw: text }) }
     }
     return { value: { kind: 'model', provider: providerPart, model: modelPart } }
   }
@@ -73,7 +77,7 @@ export function parseAuxiliaryTarget(
     }
   }
 
-  return { error: '辅助模型设置必须是 model-id、provider/model-id、合法关键字或 {provider, model} 对象' }
+  return { error: t('auxiliary.error.invalidTarget') }
 }
 
 function readEnvValue(
@@ -93,6 +97,7 @@ function shouldWarnSettings(raw: unknown): boolean {
 export function resolveAuxiliaryValues(input: {
   settings?: AuxiliarySettings
   env?: Record<string, string | undefined>
+  locale?: UiLocale
 }): {
   shared: { value: ResolvedAuxiliaryValue; fromEnv: boolean; warnings: string[] }
   sharedExplicit: boolean
@@ -105,6 +110,7 @@ export function resolveAuxiliaryValues(input: {
 } {
   const settings = input.settings
   const env = input.env
+  const locale = input.locale ?? detectTerminalLocale()
 
   const sharedEnvRaw = readEnvValue(env, AUXILIARY_ENV_KEYS.shared)
   const sharedExplicit = sharedEnvRaw !== undefined || settings?.model !== undefined
@@ -113,7 +119,7 @@ export function resolveAuxiliaryValues(input: {
   let sharedFromEnv = false
 
   if (sharedEnvRaw !== undefined) {
-    const parsedEnv = parseAuxiliaryTarget(sharedEnvRaw, 'shared')
+    const parsedEnv = parseAuxiliaryTarget(sharedEnvRaw, 'shared', locale)
     if ('value' in parsedEnv) {
       sharedValue = parsedEnv.value
       sharedFromEnv = true
@@ -123,7 +129,7 @@ export function resolveAuxiliaryValues(input: {
   }
 
   if (!sharedFromEnv && settings?.model !== undefined) {
-    const parsedSettings = parseAuxiliaryTarget(settings.model, 'shared')
+    const parsedSettings = parseAuxiliaryTarget(settings.model, 'shared', locale)
     if ('value' in parsedSettings) {
       sharedValue = parsedSettings.value
     } else {
@@ -149,7 +155,7 @@ export function resolveAuxiliaryValues(input: {
     const warnings: string[] = []
 
     if (taskEnvRaw !== undefined) {
-      const parsedEnv = parseAuxiliaryTarget(taskEnvRaw, 'task')
+      const parsedEnv = parseAuxiliaryTarget(taskEnvRaw, 'task', locale)
       if ('value' in parsedEnv) {
         tasks[key] = { value: parsedEnv.value, source: 'env', warnings }
         continue
@@ -158,7 +164,7 @@ export function resolveAuxiliaryValues(input: {
     }
 
     if (settingsRaw !== undefined) {
-      const parsedSettings = parseAuxiliaryTarget(settingsRaw, 'task')
+      const parsedSettings = parseAuxiliaryTarget(settingsRaw, 'task', locale)
       if ('value' in parsedSettings) {
         tasks[key] = { value: parsedSettings.value, source: 'settings', warnings }
         continue
@@ -216,16 +222,21 @@ function findCatalogModel(
   return entry?.models.find((item) => item.id === model)
 }
 
-function modelNotFoundWarning(label: string): string {
-  return `辅助模型设置 "${label}" 不在可用模型目录中或 provider 缺失，已回退为主模型 (primary)`
+function modelNotFoundWarning(label: string, t: CliCopy): string {
+  return t('auxiliary.warning.modelNotFound', { label })
 }
 
 export function planAuxiliaryRows(input: {
   settings?: AuxiliarySettings
   env?: Record<string, string | undefined>
+  locale?: UiLocale
   userPatchRowIds: ReadonlySet<string>
 }): Array<{ id: string; config: AuxiliaryRowConfig }> {
-  const resolved = resolveAuxiliaryValues({ settings: input.settings, env: input.env })
+  const resolved = resolveAuxiliaryValues({
+    ...(input.settings !== undefined ? { settings: input.settings } : {}),
+    ...(input.env !== undefined ? { env: input.env } : {}),
+    ...(input.locale !== undefined ? { locale: input.locale } : {}),
+  })
   const rows: Array<{ id: string; config: AuxiliaryRowConfig }> = []
 
   if (
@@ -248,12 +259,19 @@ export function planAuxiliaryRows(input: {
 export function resolveFinalAuxiliaryRows(input: {
   settings?: AuxiliarySettings
   env?: Record<string, string | undefined>
+  locale?: UiLocale
   initialRows: ReadonlyArray<{ id: string; config: AuxiliaryRowConfig }>
   userPatchRowIds: ReadonlySet<string>
   catalogProviders: ReadonlyArray<AuxiliaryCatalogProvider>
   primaryProvider?: string
 }): { rows: Array<{ id: string; config: AuxiliaryRowConfig }>; warnings: string[] } {
-  const resolved = resolveAuxiliaryValues({ settings: input.settings, env: input.env })
+  const locale = input.locale ?? detectTerminalLocale()
+  const t = createCliCopy(locale)
+  const resolved = resolveAuxiliaryValues({
+    ...(input.settings !== undefined ? { settings: input.settings } : {}),
+    ...(input.env !== undefined ? { env: input.env } : {}),
+    locale,
+  })
   const warnings: string[] = []
   const addWarning = (message: string): void => {
     if (!warnings.includes(message)) warnings.push(message)
@@ -271,7 +289,7 @@ export function resolveFinalAuxiliaryRows(input: {
     if (provider && findCatalogModel(input.catalogProviders, provider, value.model)) {
       sharedFixed = { provider, model: value.model }
     } else {
-      addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model))
+      addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model, t))
     }
   } else if (resolved.shared.value.kind === 'auto') {
     sharedAuto = true
@@ -296,7 +314,7 @@ export function resolveFinalAuxiliaryRows(input: {
         if (provider && findCatalogModel(input.catalogProviders, provider, value.model)) {
           model = { provider, model: value.model }
         } else {
-          addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model))
+          addWarning(modelNotFoundWarning(provider ? `${provider}/${value.model}` : value.model, t))
           model = 'primary'
         }
       } else if (value.kind === 'primary') {
@@ -306,7 +324,7 @@ export function resolveFinalAuxiliaryRows(input: {
       } else if (sharedAuto) {
         model = 'auxiliary'
       } else {
-        addWarning('任务指定跟随共享辅助模型，但共享辅助模型未指定可用模型，已回退主模型 (primary)')
+        addWarning(t('auxiliary.warning.sharedUnavailable'))
         model = 'primary'
       }
     } else if (sharedFixed) {
@@ -332,7 +350,10 @@ export function resolveFinalAuxiliaryRows(input: {
         config.reasoningEffort = resolved.reasoningEffort
       } else {
         addWarning(
-          `reasoningEffort 不被该模型支持，已忽略 (${model.provider}/${model.model}: ${resolved.reasoningEffort})`,
+          t('auxiliary.warning.reasoningEffortUnsupported', {
+            model: `${model.provider}/${model.model}`,
+            effort: resolved.reasoningEffort,
+          }),
         )
       }
     }

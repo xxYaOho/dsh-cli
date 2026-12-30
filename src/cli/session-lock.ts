@@ -18,7 +18,6 @@ import { ProtocolError, type ClientEngine, type SessionResumeParams, type Sessio
 import {
   cleanupBackendRunDir,
   findBackendRecordByPid,
-  isProcessAlive,
   isProcessIdentityAlive,
   isZombieState,
   killProcessGroup,
@@ -26,6 +25,7 @@ import {
   readProcessInfo,
   recordMatchesProcess,
   removeBackendRecord,
+  type ProcessInfo,
   type StoredBackendRecord,
 } from './process-lifecycle.js'
 
@@ -207,8 +207,29 @@ function linuxLockTarget(lockPath: string): ProcLockTarget | null {
   }
 }
 
+type ProcessInfoCache = Map<number, ProcessInfo | null>
+
+function readCachedProcessInfo(pid: number, cache: ProcessInfoCache): ProcessInfo | null {
+  if (cache.has(pid)) return cache.get(pid) ?? null
+  const info = readProcessInfo(pid)
+  cache.set(pid, info)
+  return info
+}
+
+function isProcessAliveWithCache(pid: number, cache: ProcessInfoCache): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false
+  try {
+    process.kill(pid, 0)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'EPERM') return false
+  }
+  const info = readCachedProcessInfo(pid, cache)
+  if (!info) return true
+  return !isZombieState(info.state)
+}
+
 /** Exact flock holder PIDs on Linux; null when lock metadata is unavailable. */
-export function findFlockHolderPids(lockPath: string): number[] | null {
+function findFlockHolderPidsInternal(lockPath: string, cache: ProcessInfoCache): number[] | null {
   if (process.platform !== 'linux') return null
   const target = linuxLockTarget(lockPath)
   if (!target) return null
@@ -218,22 +239,26 @@ export function findFlockHolderPids(lockPath: string): number[] | null {
   } catch {
     return null
   }
-  return parseProcLocksFlockHolders(content, target).filter((pid) => isProcessAlive(pid))
+  return parseProcLocksFlockHolders(content, target).filter((pid) => isProcessAliveWithCache(pid, cache))
 }
 
-function parsePidLines(output: string): number[] {
+export function findFlockHolderPids(lockPath: string): number[] | null {
+  return findFlockHolderPidsInternal(lockPath, new Map())
+}
+
+function parsePidLines(output: string, cache: ProcessInfoCache): number[] {
   const pids = new Set<number>()
   for (const line of output.split(/\r?\n/)) {
     const trimmed = line.trim()
     if (!/^\d+$/.test(trimmed)) continue
     const pid = Number.parseInt(trimmed, 10)
-    if (Number.isInteger(pid) && pid > 0 && isProcessAlive(pid)) pids.add(pid)
+    if (Number.isInteger(pid) && pid > 0 && isProcessAliveWithCache(pid, cache)) pids.add(pid)
   }
   return [...pids]
 }
 
 /** PIDs with an open descriptor on the lock file (not necessarily holding the flock). */
-export function findLockFileOpeners(lockPath: string): number[] | null {
+function findLockFileOpenersInternal(lockPath: string, cache: ProcessInfoCache): number[] | null {
   const resolved = realpathOrSelf(lockPath)
   if (process.platform === 'linux') {
     const pids = new Set<number>()
@@ -264,7 +289,7 @@ export function findLockFileOpeners(lockPath: string): number[] | null {
         }
       }
     }
-    return [...pids].filter((pid) => isProcessAlive(pid))
+    return [...pids].filter((pid) => isProcessAliveWithCache(pid, cache))
   }
   try {
     const out = execFileSync('lsof', ['-t', lockPath], {
@@ -272,29 +297,36 @@ export function findLockFileOpeners(lockPath: string): number[] | null {
       stdio: ['ignore', 'pipe', 'ignore'],
       timeout: 3000,
     })
-    return parsePidLines(out)
+    return parsePidLines(out, cache)
   } catch (err) {
     const failure = err as { code?: string; status?: number; stdout?: string }
     if (failure.code === 'ENOENT') return null
     if (typeof failure.stdout === 'string' && failure.stdout.trim() !== '') {
-      return parsePidLines(failure.stdout)
+      return parsePidLines(failure.stdout, cache)
     }
     if (failure.status === 1) return []
     return null
   }
 }
 
-function inspectLockSource(lockPath: string): { source: LockInspectionSource; pids: number[] } | null {
-  const flockPids = findFlockHolderPids(lockPath)
+export function findLockFileOpeners(lockPath: string): number[] | null {
+  return findLockFileOpenersInternal(lockPath, new Map())
+}
+
+function inspectLockSource(
+  lockPath: string,
+  cache: ProcessInfoCache,
+): { source: LockInspectionSource; pids: number[] } | null {
+  const flockPids = findFlockHolderPidsInternal(lockPath, cache)
   if (flockPids !== null) return { source: 'flock', pids: flockPids }
-  const openerPids = findLockFileOpeners(lockPath)
+  const openerPids = findLockFileOpenersInternal(lockPath, cache)
   if (openerPids === null) return null
   return { source: 'open-files', pids: openerPids }
 }
 
 /** Backwards-compatible alias returning the best-known holder/candidate PIDs. */
 export function findLockHolderPids(lockPath: string): number[] | null {
-  const inspected = inspectLockSource(lockPath)
+  const inspected = inspectLockSource(lockPath, new Map())
   return inspected ? inspected.pids : null
 }
 
@@ -326,11 +358,14 @@ function looksLikeAnyDsh(args: string): boolean {
   return args.includes('@deepseek-ai/dsh')
 }
 
-function classifyHolder(pid: number, stateDir?: string): HolderClass {
-  const info = readProcessInfo(pid)
+function classifyHolder(
+  pid: number,
+  stateDir?: string,
+  cache: ProcessInfoCache = new Map(),
+): HolderClass {
+  const info = readCachedProcessInfo(pid, cache)
   if (!info) {
-    if (!isProcessAlive(pid)) return { kind: 'gone' }
-    return { kind: 'unknown' }
+    return isProcessAliveWithCache(pid, cache) ? { kind: 'unknown' } : { kind: 'gone' }
   }
   if (isZombieState(info.state)) return { kind: 'gone' }
 
@@ -367,7 +402,8 @@ interface InternalLockState {
 }
 
 function inspectInternal(lockPath: string, stateDir?: string): InternalLockState {
-  const sourceInfo = inspectLockSource(lockPath)
+  const infoCache: ProcessInfoCache = new Map()
+  const sourceInfo = inspectLockSource(lockPath, infoCache)
   if (sourceInfo === null) {
     return { status: 'unknown', lockPath, inspectionFailed: true, orphans: [] }
   }
@@ -380,7 +416,7 @@ function inspectInternal(lockPath: string, stateDir?: string): InternalLockState
   const activeHolders: Array<{ pid: number; holderKind: ActiveLockHolderKind }> = []
   let unresolved = false
   for (const pid of pids) {
-    const classified = classifyHolder(pid, stateDir)
+    const classified = classifyHolder(pid, stateDir, infoCache)
     if (classified.kind === 'gone' || classified.kind === 'unrelated') continue
     if (classified.kind === 'orphan') {
       orphans.push({ pid: classified.pid, pgid: classified.pgid, stored: classified.stored })

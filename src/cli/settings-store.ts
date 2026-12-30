@@ -9,6 +9,7 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import crypto from 'node:crypto'
 import { parseLanguagePreference, type LanguagePreference } from '../protocol/locale.js'
 import {
   PI_AI_THINKING_LEVELS,
@@ -21,6 +22,7 @@ import {
   type SettingsModelEntry,
   type SettingsProviderConfig,
 } from '../protocol/types.js'
+import { parseAuxiliaryTarget } from './auxiliary-config.js'
 
 export class SettingsStoreError extends Error {
   readonly code: string
@@ -442,30 +444,56 @@ function isPlainObject(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
-function parseAuxiliaryTargetLenient(raw: unknown): AuxiliaryModelTarget | undefined {
-  if (typeof raw === 'string') {
-    const trimmed = raw.trim()
-    return trimmed ? trimmed : undefined
+function parseStrictAuxiliaryTarget(
+  raw: unknown,
+  scope: 'shared' | 'task',
+  filePath: string,
+  field: string,
+): AuxiliaryModelTarget {
+  const parsed = parseAuxiliaryTarget(raw, scope, 'en')
+  if ('error' in parsed) {
+    throw new SettingsStoreError(
+      'INVALID_CONFIG',
+      `${filePath}: auxiliary.${field} is invalid: ${parsed.error}`,
+      filePath,
+    )
   }
-  if (isPlainObject(raw)) {
-    const provider = raw.provider
-    const model = raw.model
-    if (typeof provider === 'string' && provider.trim() && typeof model === 'string' && model.trim()) {
-      return { provider: provider.trim(), model: model.trim() }
-    }
+  if (typeof raw === 'string') return raw.trim()
+  if (parsed.value.kind !== 'model' || !parsed.value.provider) {
+    throw new SettingsStoreError(
+      'INVALID_CONFIG',
+      `${filePath}: auxiliary.${field} must be a model id, keyword, or {provider, model} object`,
+      filePath,
+    )
   }
-  return undefined
+  return { provider: parsed.value.provider, model: parsed.value.model }
 }
 
-function parseAuxiliarySettingsLenient(raw: unknown): AuxiliarySettings | undefined {
-  if (!isPlainObject(raw)) return undefined
+function parseAuxiliarySettingsStrict(raw: unknown, filePath: string): AuxiliarySettings | undefined {
+  if (raw === undefined) return undefined
+  if (!isPlainObject(raw)) {
+    throw new SettingsStoreError('INVALID_CONFIG', `${filePath}: "auxiliary" must be an object`, filePath)
+  }
   const out: Record<string, unknown> = omitKnownKeys(raw, AUXILIARY_KNOWN_KEYS)
   for (const key of AUXILIARY_TARGET_KEYS) {
-    const target = parseAuxiliaryTargetLenient(raw[key])
-    if (target !== undefined) out[key] = target
+    if (!(key in raw)) continue
+    out[key] = parseStrictAuxiliaryTarget(
+      raw[key],
+      key === 'model' ? 'shared' : 'task',
+      filePath,
+      key,
+    )
   }
-  if (typeof raw.reasoningEffort === 'string' && raw.reasoningEffort.trim()) {
-    out.reasoningEffort = raw.reasoningEffort.trim()
+  if ('reasoningEffort' in raw) {
+    const effort = raw.reasoningEffort
+    if (typeof effort !== 'string' || !effort.trim()) {
+      throw new SettingsStoreError(
+        'INVALID_CONFIG',
+        `${filePath}: auxiliary.reasoningEffort must be a non-empty string`,
+        filePath,
+      )
+    }
+    out.reasoningEffort = effort.trim()
   }
   return Object.keys(out).length > 0 ? (out as AuxiliarySettings) : undefined
 }
@@ -503,7 +531,7 @@ export function parseSettingsDocument(
     }
   }
 
-  const auxiliary = parseAuxiliarySettingsLenient(raw.auxiliary)
+  const auxiliary = parseAuxiliarySettingsStrict(raw.auxiliary, filePath)
 
   let language: LanguagePreference | undefined
   if (raw.language !== undefined) {
@@ -596,10 +624,19 @@ export function saveUserSettings(configDir: string, settings: DshCliSettings): s
   if (!settings.defaults || Object.keys(settings.defaults).length === 0) delete payload.defaults
   if (!settings.providers || Object.keys(settings.providers).length === 0) delete payload.providers
   if (!settings.auxiliary || Object.keys(settings.auxiliary).length === 0) delete payload.auxiliary
-  const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}`
-  fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
-  fs.chmodSync(tmpPath, 0o600)
-  fs.renameSync(tmpPath, settingsPath)
+  const tmpPath = `${settingsPath}.tmp-${process.pid}-${Date.now()}-${crypto.randomBytes(6).toString('hex')}`
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(payload, null, 2)}\n`, { mode: 0o600 })
+    fs.chmodSync(tmpPath, 0o600)
+    fs.renameSync(tmpPath, settingsPath)
+  } catch (err) {
+    try {
+      fs.unlinkSync(tmpPath)
+    } catch {
+      // Best-effort cleanup of a partially written temp file.
+    }
+    throw err
+  }
   return settingsPath
 }
 
@@ -632,6 +669,58 @@ export function saveUserDefaults(
     defaults: mergedDefaults,
   })
   return true
+}
+
+export function patchUserDefaults(
+  configDir: string,
+  patch: SettingsDefaults,
+  options: { legacyPrefsPath?: string } = {},
+): DshCliSettings {
+  const loaded = loadUserSettings(configDir, options)
+  const mergedDefaults: SettingsDefaults = {
+    ...(loaded.settings.defaults ?? {}),
+    ...patch,
+  }
+  const next: DshCliSettings = { ...loaded.settings, version: 1 }
+  if (Object.keys(mergedDefaults).length > 0) next.defaults = mergedDefaults
+  else delete next.defaults
+  saveUserSettings(configDir, next)
+  return next
+}
+
+export function patchUserAuxiliary(
+  configDir: string,
+  patch: Partial<AuxiliarySettings>,
+  options: { legacyPrefsPath?: string } = {},
+): DshCliSettings {
+  const loaded = loadUserSettings(configDir, options)
+  const merged: Record<string, unknown> = { ...(loaded.settings.auxiliary ?? {}) }
+  for (const [key, value] of Object.entries(patch)) {
+    if (value !== undefined) merged[key] = value
+  }
+  const validated = parseAuxiliarySettingsStrict(
+    merged,
+    path.join(configDir, SETTINGS_FILENAME),
+  )
+  const next: DshCliSettings = { ...loaded.settings, version: 1 }
+  if (validated && Object.keys(validated).length > 0) next.auxiliary = validated
+  else delete next.auxiliary
+  saveUserSettings(configDir, next)
+  return next
+}
+
+export function resetUserAuxiliaryModel(
+  configDir: string,
+  options: { legacyPrefsPath?: string } = {},
+): DshCliSettings {
+  const loaded = loadUserSettings(configDir, options)
+  const auxiliary: AuxiliarySettings = { ...(loaded.settings.auxiliary ?? {}) }
+  delete auxiliary.model
+  const next: DshCliSettings = { ...loaded.settings, version: 1 }
+  if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
+  else delete next.auxiliary
+  saveUserSettings(configDir, next)
+  return next
 }
 
 export function upsertUserProvider(

@@ -3,6 +3,7 @@
  * `dsc login`, `dsc logout`, `dsc completion`, `dsc update`, `dsc about`),
  * 5-level priority resolver, and ephemeral preference guard.
  *
+ * Option recognition, help text and completion are driven by cli-spec.ts.
  * Priority:
  *   CLI args > DSH_CLI_* env > project config (.dsh/cli.json > .agents/dsh-cli.json > .dsh-cli.json)
  *   > user settings ($DSH_HOME/config/dsh-cli/settings.json, fallback ~/.config/dsh-cli/prefs.json)
@@ -23,6 +24,7 @@ import {
   PI_AI_THINKING_LEVELS,
   type AuxiliaryRowConfig,
   type AuxiliarySettings,
+  type CompletionCommandOptions,
   type CustomRouteConfig,
   type LaunchConfig,
   type ModelInputModality,
@@ -47,6 +49,19 @@ import { AUXILIARY_ENV_KEYS, planAuxiliaryRows } from './auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './auxiliary-patch-file.js'
 import { MULTIMODAL_ENV_VARS, modalitiesForMultimodal } from './multimodal.js'
 import { normalizeProxyUrl } from './proxy.js'
+import { createCliCopy, type CliCopyKey } from './cli-copy.js'
+import {
+  SETTING_SECTION_ALIASES,
+  SETTING_SECTION_VALUES,
+  cliOptionHelpRows,
+  cliOptionsForCommand,
+  findCliCommandByInvocation,
+  findCliInlineEqualsOption,
+  findCliOptionForToken,
+  getCliCommandSpec,
+  type CliCommandId,
+  type CliOptionSpec,
+} from './cli-spec.js'
 
 export class CliArgError extends Error {
   readonly code: string
@@ -63,24 +78,18 @@ export type StoredUserPrefs = SettingsDefaults
 export const DEFAULT_STARTUP_TIMEOUT_MS = 25_000
 const THINKING_LEVEL_SET = new Set<string>(PI_AI_THINKING_LEVELS)
 
-const SETTING_SECTION_ALIASES: Record<string, SettingSection> = {
-  provider: 'provider',
-  providers: 'provider',
-  default: 'default',
-  defaults: 'default',
-  mcp: 'mcp',
-  path: 'path',
-  paths: 'path',
-}
+let cachedCliVersion: string | undefined
 
 export function readCliVersion(): string {
+  if (cachedCliVersion !== undefined) return cachedCliVersion
   const here = path.dirname(fileURLToPath(import.meta.url))
   const pkgPath = path.resolve(here, '../../package.json')
   const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8')) as { version?: string }
   if (!pkg.version) {
     throw new Error(`Missing version in ${pkgPath}`)
   }
-  return pkg.version
+  cachedCliVersion = pkg.version
+  return cachedCliVersion
 }
 
 export interface HelpRow {
@@ -98,245 +107,153 @@ export function formatHelpRows(rows: readonly HelpRow[], indent = '  '): string[
   })
 }
 
-interface LocalizedHelpRow {
-  label: string
-  en: string
-  zh: string
-}
+type CliCopyFn = ReturnType<typeof createCliCopy>
 
-interface LocalizedHelpGroup {
-  en: string
-  zh: string
-  rows: readonly LocalizedHelpRow[]
-}
-
-function pickText(locale: UiLocale, en: string, zh: string): string {
-  return locale === 'zh' ? zh : en
-}
-
-function localizedRows(rows: readonly LocalizedHelpRow[], locale: UiLocale, indent = '  '): string[] {
-  return formatHelpRows(
-    rows.map((row) => ({ label: row.label, description: pickText(locale, row.en, row.zh) })),
-    indent,
+function helpRowsForOptions(commandId: CliCommandId, locale: UiLocale): HelpRow[] {
+  const t = createCliCopy(locale)
+  return cliOptionsForCommand(commandId).flatMap((option) =>
+    cliOptionHelpRows(option).map((row) => ({
+      label: row.label,
+      description: t(row.descriptionKey),
+    })),
   )
 }
 
-const COMMON_COMMANDS: readonly LocalizedHelpRow[] = [
-  { label: 'dsc', en: 'Start an interactive session', zh: '启动交互会话' },
-  { label: 'dsc -c', en: 'Continue the latest session', zh: '继续最近一次会话' },
-  { label: 'dsc setting [section]', en: 'Open the settings manager', zh: '打开设置面板' },
-  { label: 'dsc login', en: 'Sign in to DeepSeek', zh: '登录 DeepSeek 账号' },
-]
-
-const OTHER_COMMAND_GROUPS: readonly LocalizedHelpGroup[] = [
-  {
-    en: 'Account',
-    zh: '账号',
-    rows: [
-      { label: 'dsc logout', en: 'Sign out of DeepSeek', zh: '退出 DeepSeek 账号' },
-    ],
-  },
-  {
-    en: 'Settings',
-    zh: '设置',
-    rows: [
-      { label: 'dsc setting provider', en: 'Manage model providers and credentials', zh: '管理模型服务商与凭据' },
-      { label: 'dsc setting default', en: 'Set default model, effort, permission, and mode', zh: '设置默认模型、推理强度、权限与模式' },
-      { label: 'dsc setting mcp', en: 'Inspect or restart MCP servers', zh: '查看或重启 MCP 服务' },
-      { label: 'dsc setting path', en: 'Inspect config, MCP, and DSH paths', zh: '检查配置、MCP 与 DSH 路径' },
-      { label: 'dsc language [mode]', en: 'Show or change the language (Auto/Chinese/English)', zh: '查看或切换界面语言（Auto/Chinese/English）' },
-    ],
-  },
-  {
-    en: 'Maintenance',
-    zh: '维护',
-    rows: [
-      { label: 'dsc update [options]', en: 'Update dsh-cli from the latest release', zh: '更新 dsh-cli' },
-      { label: 'dsc completion [shell]', en: 'Generate shell completion (zsh, bash, fish)', zh: '生成 Shell 补全脚本（zsh、bash、fish）' },
-    ],
-  },
-  {
-    en: 'Info',
-    zh: '信息',
-    rows: [
-      { label: 'dsc about', en: 'Show version and about information', zh: '查看版本与关于信息' },
-    ],
-  },
-]
-
-const ROOT_OPTIONS: readonly LocalizedHelpRow[] = [
-  { label: '--provider <id>', en: 'Provider ID for this run (default: saved)', zh: '本次运行的 Provider ID（默认：已保存）' },
-  { label: '-m, --model <id>', en: 'Model ID for this run (default: saved)', zh: '本次运行的模型 ID（默认：已保存）' },
-  { label: '-e, --effort <level>', en: 'Reasoning effort for this run (default: saved)', zh: '本次运行的推理强度（默认：已保存）' },
-  { label: '--permission <preset>', en: 'Permission preset: read-only, workspace-write, auto, danger-full-access', zh: '权限预设：read-only、workspace-write、auto、danger-full-access' },
-  { label: '--auto', en: 'Shorthand for --permission auto', zh: '--permission auto 的简写' },
-  { label: '-c, --continue', en: 'Continue the latest session', zh: '继续最近一次会话' },
-  { label: '-r, --resume <sessionId>', en: 'Resume a session by ID', zh: '按会话 ID 恢复会话' },
-  { label: '--worktree [name]', en: 'Start in a new or existing Git worktree', zh: '在新建或已有 Git worktree 中启动' },
-  { label: '--cwd <dir>', en: 'Working directory for session and project config (default: .)', zh: '会话工作目录及项目配置目录（默认：.）' },
-  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
-  { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
-  { label: '--dsh-home <path>', en: 'DSH data root for this run (default: DSH_HOME or ~/.dsh)', zh: '本次运行的 DSH 数据根目录（默认：DSH_HOME 或 ~/.dsh）' },
-  { label: '--startup-timeout-ms <n>', en: 'Startup timeout in milliseconds (default: 25000)', zh: '启动超时毫秒数（默认：25000）' },
-  { label: '--api-key-env <ENV_NAME>', en: 'Env var holding the API key for a custom route', zh: '自定义路由读取 API Key 的环境变量名' },
-  { label: '--base-url <url>', en: 'Base URL for a custom route', zh: '自定义路由的基础 URL' },
-  { label: '--api <protocol>', en: 'API protocol for a custom route (default: openai-completions)', zh: '自定义路由的 API 协议（默认：openai-completions）' },
-  { label: '--models <csv>', en: 'Extra model IDs for a custom route', zh: '自定义路由的额外模型 ID' },
-  { label: '--multimodal', en: 'Enable image input for the current model (text+image)', zh: '开启当前模型的图片输入（text+image）' },
-  { label: '--no-multimodal', en: 'Disable image input for the current model (text only)', zh: '关闭当前模型的图片输入（仅 text）' },
-  { label: '--input <csv>', en: 'Advanced: explicit input types for custom route models: text, image', zh: '高级用法：自定义路由模型的显式输入类型：text、image' },
-  { label: '--default-input <csv>', en: 'Advanced: default input types when a model declares none: text, image', zh: '高级用法：模型未声明输入类型时的默认值：text、image' },
-  { label: '--reasoning-efforts <csv>', en: 'Allowed reasoning levels: off, minimal, low, medium, high, xhigh, max', zh: '允许的推理档位：off、minimal、low、medium、high、xhigh、max' },
-  { label: '--no-reasoning', en: 'Disable reasoning for a custom route', zh: '禁用自定义路由的推理能力' },
-  { label: '--context-window <n>', en: 'Context window size for a custom route', zh: '自定义路由的上下文窗口大小' },
-  { label: '--max-tokens <n>', en: 'Max output tokens for a custom route', zh: '自定义路由的最大输出 Token 数' },
-  { label: '--env-credentials', en: 'Use environment credentials only (ignore ~/.dsh/.credentials.yaml)', zh: '仅使用环境变量凭据（忽略 ~/.dsh/.credentials.yaml）' },
-  { label: '-v, --version', en: 'Print version and exit', zh: '显示版本号并退出' },
-  { label: '-h, --help', en: 'Show help and exit', zh: '显示帮助信息并退出' },
-]
-
-const UPDATE_OPTIONS: readonly LocalizedHelpRow[] = [
-  { label: '-y, --yes', en: 'Non-interactive mode; auto-confirm installing missing dsh', zh: '非交互模式，自动确认安装缺失的 dsh' },
-  { label: '--upgrade-dsh', en: 'Switch an incompatible dsh to the recommended version', zh: 'dsh 不兼容时切换到推荐版本' },
-  { label: '--skip-dsh', en: 'Skip dsh presence and version checks', zh: '跳过 dsh 检查与版本校验' },
-  { label: '--nightly', en: 'Update to the latest main branch development build (cannot be combined with --ref)', zh: '更新到 main 分支最新开发版（不能与 --ref 同时使用）' },
-  { label: '--ref <branch|tag>', en: 'Git tag or branch to update to (default: latest release tag)', zh: '更新的 Git 标签或分支（默认：最新正式 tag）' },
-  { label: '--proxy <url>', en: 'Proxy URL for update downloads (http/https; overrides proxy env; falls back to direct on failure)', zh: '更新下载使用的代理地址（http/https，优先于代理环境变量，失败时回退直连）' },
-  { label: '--dir <path>', en: 'Override install directory', zh: '指定安装目录' },
-  { label: '--bin-dir <dir>', en: 'Override dsc symlink directory', zh: '指定 dsc 软链目录' },
-  { label: '--repo <url>', en: 'Override Git repository URL', zh: '覆盖 Git 仓库地址' },
-  { label: '--script-url <url>', en: 'Override online install.sh URL', zh: '覆盖在线安装脚本地址' },
-  { label: '--force', en: 'Allow updating the managed install from a custom checkout', zh: '允许从非托管开发目录更新托管安装' },
-  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
-  { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
-]
-
-const SETTING_SECTION_ROWS: readonly LocalizedHelpRow[] = [
-  { label: 'provider', en: 'Manage model providers and credentials', zh: '管理模型服务商与凭据' },
-  { label: 'default', en: 'Set default model, effort, permission, and mode', zh: '设置默认模型、推理强度、权限与模式' },
-  { label: 'mcp', en: 'Inspect and restart MCP servers', zh: '查看并重启 MCP 服务' },
-  { label: 'path', en: 'Inspect config, MCP, and DSH paths', zh: '检查配置、MCP 与 DSH 路径' },
-]
-
-const COMMAND_COMMON_OPTIONS: readonly LocalizedHelpRow[] = [
-  { label: '--cwd <dir>', en: 'Working directory for session and project config (default: .)', zh: '会话工作目录及项目配置目录（默认：.）' },
-  { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
-  { label: '--startup-timeout-ms <n>', en: 'Startup timeout in milliseconds (default: 25000)', zh: '启动超时毫秒数（默认：25000）' },
-  { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
-  { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
-]
+function helpRow(label: string, key: CliCopyKey, t: CliCopyFn): HelpRow {
+  return { label, description: t(key) }
+}
 
 export function formatHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
+  const t = createCliCopy(locale)
+  const otherGroup = (
+    headingKey: CliCopyKey,
+    rows: readonly HelpRow[],
+  ): string[] => [`  ${t(headingKey)}`, ...formatHelpRows(rows, '    ')]
   return [
-    `dsc v${version} — ${pickText(locale, 'Minimalist terminal client for DeepSeek Harness', '面向 DeepSeek Harness 的极简终端客户端')}`,
+    `dsc v${version} — ${t('help.root.description')}`,
     '',
-    pickText(locale, 'Usage:', '用法:'),
+    t('heading.usage'),
     '  dsc [options]',
     '  dsc <command> [options]',
     '',
-    pickText(locale, 'Examples:', '示例:'),
+    t('heading.examples'),
     '  dsc',
     '  dsc -c',
     '  dsc setting provider',
     '  dsc language chinese',
     '  dsc update --nightly',
     '',
-    pickText(locale, 'Common Commands:', '常用命令:'),
-    ...localizedRows(COMMON_COMMANDS, locale),
-    '',
-    pickText(locale, 'Other Commands:', '其它命令:'),
-    ...OTHER_COMMAND_GROUPS.flatMap((group) => [
-      `  ${pickText(locale, group.en, group.zh)}:`,
-      ...localizedRows(group.rows, locale, '    '),
+    t('heading.commonCommands'),
+    ...formatHelpRows([
+      helpRow('dsc', 'help.root.command.chat', t),
+      helpRow('dsc -c', 'help.root.command.continue', t),
+      helpRow('dsc setting [section]', 'help.root.command.setting', t),
+      helpRow('dsc login', 'help.root.command.login', t),
     ]),
     '',
-    pickText(locale, 'Options:', '选项:'),
-    ...localizedRows(ROOT_OPTIONS, locale),
+    t('heading.otherCommands'),
+    ...otherGroup('heading.account', [
+      helpRow('dsc logout', 'help.root.command.logout', t),
+    ]),
+    ...otherGroup('heading.settings', [
+      helpRow('dsc setting provider', 'help.root.command.settingProvider', t),
+      helpRow('dsc setting default', 'help.root.command.settingDefault', t),
+      helpRow('dsc setting mcp', 'help.root.command.settingMcp', t),
+      helpRow('dsc setting path', 'help.root.command.settingPath', t),
+      helpRow('dsc language [mode]', 'help.root.command.language', t),
+    ]),
+    ...otherGroup('heading.maintenance', [
+      helpRow('dsc update [options]', 'help.root.command.update', t),
+      helpRow('dsc completion [shell]', 'help.root.command.completion', t),
+    ]),
+    ...otherGroup('heading.info', [
+      helpRow('dsc about', 'help.root.command.about', t),
+    ]),
+    '',
+    t('heading.options'),
+    ...formatHelpRows(helpRowsForOptions('chat', locale)),
   ].join('\n')
 }
 
 export function formatUpdateHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
+  const t = createCliCopy(locale)
   return [
-    locale === 'zh'
-      ? `dsc update (v${version}) — 拉取在线安装脚本并更新 dsh-cli`
-      : `dsc update (v${version}) — Fetch the latest installer and update dsh-cli`,
+    t('help.title.update', { version }),
     '',
-    pickText(locale, 'Usage:', '用法:'),
+    t('heading.usage'),
     '  dsc update [options]',
     '',
-    pickText(locale, 'Examples:', '示例:'),
+    t('heading.examples'),
     '  dsc update',
     '  dsc update --yes --upgrade-dsh',
     '  dsc update --nightly --force',
     '',
-    pickText(locale, 'Options:', '选项:'),
-    ...localizedRows(UPDATE_OPTIONS, locale),
+    t('heading.options'),
+    ...formatHelpRows(helpRowsForOptions('update', locale)),
   ].join('\n')
 }
 
 export function formatSettingHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
+  const t = createCliCopy(locale)
+  const positional = getCliCommandSpec('setting').positionals?.[0]
+  const sectionRows: HelpRow[] = (positional?.allowedValues ?? []).flatMap((value) => {
+    const key = positional?.valueDescriptionKeys?.[value]
+    return key ? [{ label: value, description: t(key) }] : []
+  })
   return [
-    locale === 'zh'
-      ? `dsc setting (v${version}) — 打开设置面板`
-      : `dsc setting (v${version}) — Open the settings manager`,
+    t('help.title.setting', { version }),
     '',
-    pickText(locale, 'Usage:', '用法:'),
+    t('heading.usage'),
     '  dsc setting [section] [options]',
     '',
-    pickText(locale, 'Examples:', '示例:'),
+    t('heading.examples'),
     '  dsc setting',
     '  dsc setting provider',
     '  dsc setting path',
     '',
-    pickText(locale, 'Sections:', '分区:'),
-    ...localizedRows(SETTING_SECTION_ROWS, locale),
+    t('heading.sections'),
+    ...formatHelpRows(sectionRows),
     '',
-    pickText(locale, 'Options:', '选项:'),
-    ...localizedRows(COMMAND_COMMON_OPTIONS, locale),
+    t('heading.options'),
+    ...formatHelpRows(helpRowsForOptions('setting', locale)),
   ].join('\n')
 }
 
 export function formatAuthHelpText(command: 'login' | 'logout', locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
-  const title = command === 'login'
-    ? pickText(locale, `dsc login (v${version}) — Sign in to DeepSeek`, `dsc login (v${version}) — 登录 DeepSeek 账号`)
-    : pickText(locale, `dsc logout (v${version}) — Sign out of DeepSeek`, `dsc logout (v${version}) — 退出 DeepSeek 账号`)
+  const t = createCliCopy(locale)
+  const titleKey: CliCopyKey = command === 'login' ? 'help.title.login' : 'help.title.logout'
   return [
-    title,
+    t(titleKey, { version }),
     '',
-    pickText(locale, 'Usage:', '用法:'),
+    t('heading.usage'),
     `  dsc ${command} [options]`,
     '',
-    pickText(locale, 'Examples:', '示例:'),
+    t('heading.examples'),
     `  dsc ${command}`,
     '',
-    pickText(locale, 'Options:', '选项:'),
-    ...localizedRows(COMMAND_COMMON_OPTIONS, locale),
+    t('heading.options'),
+    ...formatHelpRows(helpRowsForOptions(command, locale)),
   ].join('\n')
 }
 
 export function formatAboutHelpText(locale: UiLocale = detectTerminalLocale()): string {
   const version = readCliVersion()
+  const t = createCliCopy(locale)
   return [
-    locale === 'zh'
-      ? `dsc about (v${version}) — 查看版本与关于信息`
-      : `dsc about (v${version}) — Show version and about information`,
+    t('help.title.about', { version }),
     '',
-    pickText(locale, 'Usage:', '用法:'),
+    t('heading.usage'),
     '  dsc about [options]',
     '',
-    pickText(locale, 'Examples:', '示例:'),
+    t('heading.examples'),
     '  dsc about',
     '',
-    pickText(locale, 'Options:', '选项:'),
-    ...localizedRows([
-      { label: '--dsh-bin <path>', en: 'Path to the dsh binary (default: dsh)', zh: 'dsh 可执行文件路径（默认：dsh）' },
-      { label: '--language <mode>', en: 'Temporary language override: auto, chinese, english', zh: '临时覆盖语言：auto、chinese、english' },
-      { label: '-h, --help', en: 'Show this help and exit', zh: '显示此帮助信息并退出' },
-    ], locale),
+    t('heading.options'),
+    ...formatHelpRows(helpRowsForOptions('about', locale)),
   ].join('\n')
 }
 
@@ -381,6 +298,17 @@ function parsePositiveInt(raw: string, flag: string): number {
   return num
 }
 
+function parseLanguageOption(raw: string): LanguagePreference {
+  const parsed = parseLanguagePreference(raw)
+  if (!parsed) {
+    throw new CliArgError(
+      'INVALID_ARG',
+      `Unsupported language "${raw}"; expected one of: auto, chinese, english`,
+    )
+  }
+  return parsed
+}
+
 function parseThinkingLevelsCsv(raw: string, sourceLabel: string): PiAiThinkingLevel[] {
   const items = raw
     .split(',')
@@ -416,7 +344,7 @@ function parseInputModalitiesCsv(raw: string, sourceLabel: string): ModelInputMo
     if (item !== 'text' && item !== 'image') {
       throw new CliArgError(
         'INVALID_ARG',
-        `Invalid input modality \"${item}\" in ${sourceLabel}; allowed: text, image`,
+        `Invalid input modality "${item}" in ${sourceLabel}; allowed: text, image`,
       )
     }
     if (!unique.includes(item)) unique.push(item)
@@ -453,52 +381,179 @@ export interface ParseArgsOptions {
   homedir?: string
 }
 
+export type CliSelectionOverride = ModelSelectionOverride
+
+export interface ParsedCliArgsWithSelection {
+  config: LaunchConfig
+  /** Effective CLI/env provider/model/effort override without rescanning argv. */
+  cliSelectionOverride: CliSelectionOverride
+}
+
+interface LaunchConfigBaseInput {
+  resolvedCwd: string
+  dshBin: string
+  dshHome: string
+  agentsHome: string
+  configDir: string
+  settingsPath: string
+  legacyPrefsPath?: string
+  projectConfigPath?: string
+  startupTimeoutMs?: number
+  routeSource?: string
+  ephemeral?: boolean
+  useEphemeralCredentials?: boolean
+  selection?: ModelSelectionOverride
+  providers?: Record<string, SettingsProviderConfig>
+  providerSources?: Record<string, 'user' | 'project'>
+  customRoute?: CustomRouteConfig
+  permission?: string
+  mode?: string
+  continueLatest?: boolean
+  resumeSessionId?: string
+  worktreeName?: string | true
+  settingCommand?: { section: SettingSection }
+  authCommand?: 'login' | 'logout'
+  aboutCommand?: true
+  updateCommand?: UpdateCommandOptions
+  completionCommand?: CompletionCommandOptions
+  auxiliaryEnv?: Record<string, string>
+  auxiliarySettings?: AuxiliarySettings
+  auxiliaryInitialRows?: Array<{ id: string; config: AuxiliaryRowConfig }>
+  language?: LanguagePreference
+  languageCommand?: { preference?: LanguagePreference }
+  showHelp?: boolean
+  showVersion?: boolean
+}
+
+function buildBaseLaunchConfig(input: LaunchConfigBaseInput): LaunchConfig {
+  const {
+    resolvedCwd,
+    dshBin,
+    dshHome,
+    agentsHome,
+    configDir,
+    settingsPath,
+    ...rest
+  } = input
+  const extras: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(rest)) {
+    if (value !== undefined) extras[key] = value
+  }
+  return {
+    resolvedCwd,
+    dshBin,
+    dshHome,
+    agentsHome,
+    configDir,
+    settingsPath,
+    startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
+    routeSource: 'dsh default',
+    ephemeral: false,
+    useEphemeralCredentials: false,
+    selection: {},
+    providers: {},
+    providerSources: {},
+    continueLatest: false,
+    showHelp: false,
+    showVersion: false,
+    ...extras,
+  } as LaunchConfig
+}
+
+interface ScannedOptionArg {
+  option: CliOptionSpec
+  token: string
+  negated: boolean
+  value?: string
+  hasValue: boolean
+  nextIndex: number
+}
+
+function scanOptionArg(
+  commandId: CliCommandId,
+  argv: readonly string[],
+  index: number,
+): ScannedOptionArg | undefined {
+  const token = argv[index]!
+  const inline = findCliInlineEqualsOption(commandId, token)
+  if (inline) {
+    return {
+      option: inline.option,
+      token,
+      negated: false,
+      value: inline.value,
+      hasValue: true,
+      nextIndex: index,
+    }
+  }
+  const option = findCliOptionForToken(commandId, token)
+  if (!option) return undefined
+  if (option.valueKind === 'flag') {
+    return {
+      option,
+      token,
+      negated: option.negatedLong !== undefined && token === option.negatedLong,
+      hasValue: false,
+      nextIndex: index,
+    }
+  }
+  if (option.valueKind === 'tri-bool') {
+    if (option.negatedLong !== undefined && token === option.negatedLong) {
+      return { option, token, negated: true, hasValue: false, nextIndex: index }
+    }
+    return { option, token, negated: false, hasValue: false, nextIndex: index }
+  }
+  if (option.valueKind === 'optional-string') {
+    const next = argv[index + 1]
+    if (next !== undefined && !next.startsWith('-')) {
+      return { option, token, negated: false, value: next, hasValue: true, nextIndex: index + 1 }
+    }
+    return { option, token, negated: false, hasValue: false, nextIndex: index }
+  }
+  if (option.long === '--resume') {
+    const next = argv[index + 1]
+    if (next === undefined || next.startsWith('-')) {
+      throw new CliArgError(
+        'MISSING_SESSION_ID',
+        'Option -r/--resume requires <sessionId> (use -c to continue latest session, or /resume inside dsc)',
+      )
+    }
+    return { option, token, negated: false, value: next, hasValue: true, nextIndex: index + 1 }
+  }
+  const next = argv[index + 1]
+  if (next === undefined || next.startsWith('-')) {
+    throw new CliArgError('MISSING_VALUE', `Option ${token} requires a value`)
+  }
+  return { option, token, negated: false, value: next, hasValue: true, nextIndex: index + 1 }
+}
+
+function buildSelectionOverride(
+  cli: { provider?: string; model?: string; effort?: string },
+  env: NodeJS.ProcessEnv,
+): CliSelectionOverride {
+  const provider = cli.provider ?? (env.DSH_CLI_PROVIDER?.trim() || undefined)
+  const model = cli.model ?? (env.DSH_CLI_MODEL?.trim() || undefined)
+  const effort = cli.effort ?? (env.DSH_CLI_EFFORT?.trim() || undefined)
+  return {
+    ...(provider !== undefined ? { provider } : {}),
+    ...(model !== undefined ? { model } : {}),
+    ...(effort !== undefined ? { effort } : {}),
+  }
+}
+
 export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions = {}): LaunchConfig {
+  return parseCliArgsWithSelection(argv, options).config
+}
+
+export function parseCliArgsWithSelection(
+  argv: readonly string[],
+  options: ParseArgsOptions = {},
+): ParsedCliArgsWithSelection {
   const env = options.env ?? process.env
   const home = options.homedir ?? os.homedir()
   const baseCwd = options.cwd ?? process.cwd()
 
-  let showHelp = false
-  let showVersion = false
-  let settingCommand: { section: SettingSection } | undefined
-  let authCommand: 'login' | 'logout' | undefined
-  let languageCommand: { preference?: LanguagePreference } | undefined
   let cliLanguage: LanguagePreference | undefined
-  let cliProvider: string | undefined
-  let cliModel: string | undefined
-  let cliEffort: string | undefined
-  let cliApiKeyEnv: string | undefined
-  let cliBaseUrl: string | undefined
-  let cliApi: string | undefined
-  let cliModelsCsv: string | undefined
-  let cliMultimodal: boolean | undefined
-  let cliInputCsv: string | undefined
-  let cliDefaultInputCsv: string | undefined
-  let cliReasoningEffortsCsv: string | undefined
-  let cliNoReasoning = false
-  let cliContextWindow: number | undefined
-  let cliMaxTokens: number | undefined
-  let cliEnvCredentials = false
-  let cliPermission: string | undefined
-  let continueLatest = false
-  let resumeSessionId: string | undefined
-  let worktreeName: string | true | undefined
-  let cliCwd: string | undefined
-  let cliDshBin: string | undefined
-  let cliDshHome: string | undefined
-  let cliStartupTimeoutMs: number | undefined
-
-  const parseLanguageOption = (raw: string): LanguagePreference => {
-    const parsed = parseLanguagePreference(raw)
-    if (!parsed) {
-      throw new CliArgError(
-        'INVALID_ARG',
-        `Unsupported language "${raw}"; expected one of: auto, chinese, english`,
-      )
-    }
-    return parsed
-  }
-
   let parseArgv = argv
   while (parseArgv[0] === '--language') {
     const val = parseArgv[1]
@@ -509,29 +564,25 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     parseArgv = parseArgv.slice(2)
   }
 
-  const takeSubValue = (idx: number, flag: string): string => {
-    const val = parseArgv[idx + 1]
-    if (val === undefined || val.startsWith('-')) {
-      throw new CliArgError('MISSING_VALUE', `Option ${flag} requires a value`)
-    }
-    return val
-  }
+  const invokedCommand = findCliCommandByInvocation(parseArgv[0])
+  const commandId = invokedCommand && invokedCommand.id !== 'chat' ? invokedCommand.id : undefined
 
-  let startIdx = 0
-  const firstArg = parseArgv[0]
-  if (firstArg === 'about') {
+  if (commandId === 'about') {
     let aboutHelp = false
     let aboutDshBin: string | undefined
     for (let i = 1; i < parseArgv.length; i += 1) {
       const arg = parseArgv[i]!
-      if (arg === '-h' || arg === '--help') {
+      const scanned = scanOptionArg('about', parseArgv, i)
+      if (!scanned) {
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for about: ${arg}`)
+      }
+      i = scanned.nextIndex
+      if (scanned.option.long === '--help') {
         aboutHelp = true
-      } else if (arg === '--dsh-bin') {
-        aboutDshBin = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-        i += 1
+      } else if (scanned.option.long === '--dsh-bin') {
+        aboutDshBin = scanned.value
+      } else if (scanned.option.long === '--language') {
+        cliLanguage = parseLanguageOption(scanned.value!)
       } else {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for about: ${arg}`)
       }
@@ -542,49 +593,51 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const { configDir } = resolveCliConfigDir(dshHome, env, home)
     const settingsPath = path.join(configDir, 'settings.json')
     const dshBin = aboutDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
       agentsHome,
       configDir,
       settingsPath,
-      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
-      providers: {},
-      providerSources: {},
-      continueLatest: false,
       aboutCommand: true,
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: aboutHelp,
       showVersion: false,
-    }
+    })
+    return { config, cliSelectionOverride: {} }
   }
-  if (firstArg === 'completion') {
+
+  if (commandId === 'completion') {
     let completionHelp = false
     let shell: 'zsh' | 'bash' | 'fish' | undefined
+    const allowedShells = getCliCommandSpec('completion').positionals?.[0]?.allowedValues ?? []
     for (let i = 1; i < parseArgv.length; i += 1) {
       const arg = parseArgv[i]!
-      if (arg === '-h' || arg === '--help') {
-        completionHelp = true
-      } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-        i += 1
-      } else if (!arg.startsWith('-') && shell === undefined) {
+      const scanned = scanOptionArg('completion', parseArgv, i)
+      if (scanned) {
+        i = scanned.nextIndex
+        if (scanned.option.long === '--help') {
+          completionHelp = true
+        } else if (scanned.option.long === '--language') {
+          cliLanguage = parseLanguageOption(scanned.value!)
+        } else {
+          throw new CliArgError('UNKNOWN_ARG', `Unknown argument for completion: ${arg}`)
+        }
+        continue
+      }
+      if (!arg.startsWith('-') && shell === undefined) {
         const norm = arg.trim().toLowerCase()
-        if (norm !== 'zsh' && norm !== 'bash' && norm !== 'fish') {
+        if (!allowedShells.includes(norm)) {
           throw new CliArgError(
             'INVALID_ARG',
-            `Unsupported completion shell "${arg}"; expected one of: zsh, bash, fish`,
+            `Unsupported completion shell "${arg}"; expected one of: ${allowedShells.join(', ')}`,
           )
         }
-        shell = norm
-      } else {
-        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for completion: ${arg}`)
+        shell = norm as 'zsh' | 'bash' | 'fish'
+        continue
       }
+      throw new CliArgError('UNKNOWN_ARG', `Unknown argument for completion: ${arg}`)
     }
     const resolvedCwd = path.resolve(baseCwd, '.')
     const dshHome = resolveDshHome(env, home)
@@ -592,77 +645,84 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const { configDir } = resolveCliConfigDir(dshHome, env, home)
     const settingsPath = path.join(configDir, 'settings.json')
     const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
       agentsHome,
       configDir,
       settingsPath,
-      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
-      providers: {},
-      providerSources: {},
-      continueLatest: false,
       completionCommand: { ...(shell !== undefined ? { shell } : {}) },
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: completionHelp,
       showVersion: false,
-    }
+    })
+    return { config, cliSelectionOverride: {} }
   }
-  if (firstArg === 'update') {
+
+  if (commandId === 'update') {
     const updateOpts: UpdateCommandOptions = {}
     let updateHelp = false
     let updateRefGiven = false
     for (let i = 1; i < parseArgv.length; i += 1) {
       const arg = parseArgv[i]!
-      if (arg === '-h' || arg === '--help') {
-        updateHelp = true
-      } else if (arg === '-y' || arg === '--yes') {
-        updateOpts.yes = true
-      } else if (arg === '--upgrade-dsh') {
-        updateOpts.upgradeDsh = true
-      } else if (arg === '--skip-dsh') {
-        updateOpts.skipDsh = true
-      } else if (arg === '--force') {
-        updateOpts.force = true
-      } else if (arg === '--nightly') {
-        updateOpts.nightly = true
-      } else if (arg === '--ref') {
-        updateOpts.ref = takeSubValue(i, arg)
-        updateRefGiven = true
-        i += 1
-      } else if (arg === '--proxy') {
-        const rawProxy = takeSubValue(i, arg)
-        const normalized = normalizeProxyUrl(rawProxy)
-        if (!normalized) {
-          throw new CliArgError(
-            'INVALID_ARG',
-            'Invalid proxy URL for --proxy; expected an http:// or https:// URL',
-          )
-        }
-        updateOpts.proxy = normalized
-        i += 1
-      } else if (arg === '--dir') {
-        updateOpts.dir = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--bin-dir') {
-        updateOpts.binDir = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--repo') {
-        updateOpts.repo = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--script-url') {
-        updateOpts.scriptUrl = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-        i += 1
-      } else {
+      const scanned = scanOptionArg('update', parseArgv, i)
+      if (!scanned) {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
+      }
+      i = scanned.nextIndex
+      const value = scanned.value
+      switch (scanned.option.long) {
+        case '--help':
+          updateHelp = true
+          break
+        case '--yes':
+          updateOpts.yes = true
+          break
+        case '--upgrade-dsh':
+          updateOpts.upgradeDsh = true
+          break
+        case '--skip-dsh':
+          updateOpts.skipDsh = true
+          break
+        case '--force':
+          updateOpts.force = true
+          break
+        case '--nightly':
+          updateOpts.nightly = true
+          break
+        case '--ref':
+          updateOpts.ref = value!
+          updateRefGiven = true
+          break
+        case '--proxy': {
+          const normalized = normalizeProxyUrl(value!)
+          if (!normalized) {
+            throw new CliArgError(
+              'INVALID_ARG',
+              'Invalid proxy URL for --proxy; expected an http:// or https:// URL',
+            )
+          }
+          updateOpts.proxy = normalized
+          break
+        }
+        case '--dir':
+          updateOpts.dir = value!
+          break
+        case '--bin-dir':
+          updateOpts.binDir = value!
+          break
+        case '--repo':
+          updateOpts.repo = value!
+          break
+        case '--script-url':
+          updateOpts.scriptUrl = value!
+          break
+        case '--language':
+          cliLanguage = parseLanguageOption(value!)
+          break
+        default:
+          throw new CliArgError('UNKNOWN_ARG', `Unknown argument for update: ${arg}`)
       }
     }
     if (updateOpts.nightly && updateRefGiven) {
@@ -677,42 +737,43 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const { configDir } = resolveCliConfigDir(dshHome, env, home)
     const settingsPath = path.join(configDir, 'settings.json')
     const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
       agentsHome,
       configDir,
       settingsPath,
-      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
-      providers: {},
-      providerSources: {},
-      continueLatest: false,
       updateCommand: updateOpts,
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: updateHelp,
       showVersion: false,
-    }
+    })
+    return { config, cliSelectionOverride: {} }
   }
-  if (firstArg === 'language') {
+
+  if (commandId === 'language') {
     let languageHelp = false
     let preference: LanguagePreference | undefined
     for (let i = 1; i < parseArgv.length; i += 1) {
       const arg = parseArgv[i]!
-      if (arg === '-h' || arg === '--help') {
-        languageHelp = true
-      } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-        i += 1
-      } else if (!arg.startsWith('-') && preference === undefined) {
-        preference = parseLanguageOption(arg)
-      } else {
-        throw new CliArgError('UNKNOWN_ARG', `Unknown argument for language: ${arg}`)
+      const scanned = scanOptionArg('language', parseArgv, i)
+      if (scanned) {
+        i = scanned.nextIndex
+        if (scanned.option.long === '--help') {
+          languageHelp = true
+        } else if (scanned.option.long === '--language') {
+          cliLanguage = parseLanguageOption(scanned.value!)
+        } else {
+          throw new CliArgError('UNKNOWN_ARG', `Unknown argument for language: ${arg}`)
+        }
+        continue
       }
+      if (!arg.startsWith('-') && preference === undefined) {
+        preference = parseLanguageOption(arg)
+        continue
+      }
+      throw new CliArgError('UNKNOWN_ARG', `Unknown argument for language: ${arg}`)
     }
     const resolvedCwd = path.resolve(baseCwd, '.')
     const dshHome = resolveDshHome(env, home)
@@ -720,33 +781,28 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const { configDir } = resolveCliConfigDir(dshHome, env, home)
     const settingsPath = path.join(configDir, 'settings.json')
     const dshBin = env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
       agentsHome,
       configDir,
       settingsPath,
-      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
-      providers: {},
-      providerSources: {},
-      continueLatest: false,
       languageCommand: { ...(preference !== undefined ? { preference } : {}) },
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: languageHelp,
       showVersion: false,
-    }
+    })
+    return { config, cliSelectionOverride: {} }
   }
-  if (firstArg === 'login' || firstArg === 'logout' || firstArg === 'setting' || firstArg === 'settings') {
-    if (firstArg === 'login' || firstArg === 'logout') {
-      authCommand = firstArg
-      startIdx = 1
+
+  if (commandId === 'login' || commandId === 'logout' || commandId === 'setting') {
+    let settingCommand: { section: SettingSection } | undefined
+    let authCommand: 'login' | 'logout' | undefined
+    let startIdx = 1
+    if (commandId === 'login' || commandId === 'logout') {
+      authCommand = commandId
     } else {
-      startIdx = 1
       let section: SettingSection = 'home'
       const secondArg = parseArgv[1]
       if (secondArg !== undefined && !secondArg.startsWith('-')) {
@@ -754,7 +810,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
         if (!normalized) {
           throw new CliArgError(
             'UNKNOWN_SETTING_SECTION',
-            `Unknown setting section "${secondArg}"; expected one of: provider, default, mcp, path`,
+            `Unknown setting section "${secondArg}"; expected one of: ${SETTING_SECTION_VALUES.join(', ')}`,
           )
         }
         section = normalized
@@ -763,26 +819,39 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       settingCommand = { section }
     }
 
+    let showHelp = false
+    let showVersion = false
+    let cliCwd: string | undefined
+    let cliDshBin: string | undefined
+    let cliStartupTimeoutMs: number | undefined
     for (let i = startIdx; i < parseArgv.length; i += 1) {
       const arg = parseArgv[i]!
-      if (arg === '-h' || arg === '--help') {
-        showHelp = true
-      } else if (arg === '-v' || arg === '--version') {
-        showVersion = true
-      } else if (arg === '--cwd') {
-        cliCwd = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--dsh-bin') {
-        cliDshBin = takeSubValue(i, arg)
-        i += 1
-      } else if (arg === '--language') {
-        cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-        i += 1
-      } else if (arg === '--startup-timeout-ms') {
-        cliStartupTimeoutMs = parsePositiveInt(takeSubValue(i, arg), arg)
-        i += 1
-      } else {
+      const scanned = scanOptionArg(commandId, parseArgv, i)
+      if (!scanned) {
         throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
+      }
+      i = scanned.nextIndex
+      switch (scanned.option.long) {
+        case '--help':
+          showHelp = true
+          break
+        case '--version':
+          showVersion = true
+          break
+        case '--cwd':
+          cliCwd = scanned.value
+          break
+        case '--dsh-bin':
+          cliDshBin = scanned.value
+          break
+        case '--language':
+          cliLanguage = parseLanguageOption(scanned.value!)
+          break
+        case '--startup-timeout-ms':
+          cliStartupTimeoutMs = parsePositiveInt(scanned.value!, scanned.token)
+          break
+        default:
+          throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
       }
     }
 
@@ -795,27 +864,20 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     const dshBin = cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
 
     if (showHelp || showVersion) {
-      return {
+      const config = buildBaseLaunchConfig({
         resolvedCwd,
         dshBin,
         dshHome,
         agentsHome,
         configDir,
         settingsPath,
-        startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-        routeSource: 'dsh default',
-        ephemeral: false,
-        useEphemeralCredentials: false,
-        selection: {},
-        providers: {},
-        providerSources: {},
-        continueLatest: false,
         ...(settingCommand ? { settingCommand } : {}),
         ...(authCommand ? { authCommand } : {}),
         ...(cliLanguage ? { language: cliLanguage } : {}),
         showHelp,
         showVersion,
-      }
+      })
+      return { config, cliSelectionOverride: {} }
     }
 
     const envStartupTimeout = env.DSH_CLI_STARTUP_TIMEOUT_MS?.trim()
@@ -844,7 +906,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       }
     }
 
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
@@ -854,123 +916,148 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       ...(legacyPrefsPath ? { legacyPrefsPath } : {}),
       ...(projectConfigPath ? { projectConfigPath } : {}),
       startupTimeoutMs,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
       providers,
       providerSources,
-      continueLatest: false,
       ...(settingCommand ? { settingCommand } : {}),
       ...(authCommand ? { authCommand } : {}),
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp: false,
       showVersion: false,
-    }
+    })
+    return { config, cliSelectionOverride: {} }
   }
 
-  for (let i = startIdx; i < parseArgv.length; i += 1) {
+  let showHelp = false
+  let showVersion = false
+  let cliProvider: string | undefined
+  let cliModel: string | undefined
+  let cliEffort: string | undefined
+  let cliApiKeyEnv: string | undefined
+  let cliBaseUrl: string | undefined
+  let cliApi: string | undefined
+  let cliModelsCsv: string | undefined
+  let cliMultimodal: boolean | undefined
+  let cliInputCsv: string | undefined
+  let cliDefaultInputCsv: string | undefined
+  let cliReasoningEffortsCsv: string | undefined
+  let cliNoReasoning = false
+  let cliContextWindow: number | undefined
+  let cliMaxTokens: number | undefined
+  let cliEnvCredentials = false
+  let cliPermission: string | undefined
+  let continueLatest = false
+  let resumeSessionId: string | undefined
+  let worktreeName: string | true | undefined
+  let cliCwd: string | undefined
+  let cliDshBin: string | undefined
+  let cliDshHome: string | undefined
+  let cliStartupTimeoutMs: number | undefined
+
+  for (let i = 0; i < parseArgv.length; i += 1) {
     const arg = parseArgv[i]!
-    if (arg === '-h' || arg === '--help') {
-      showHelp = true
-    } else if (arg === '-v' || arg === '--version') {
-      showVersion = true
-    } else if (arg === '--provider') {
-      cliProvider = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '-m' || arg === '--model') {
-      cliModel = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '-e' || arg === '--effort') {
-      cliEffort = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--api-key-env') {
-      cliApiKeyEnv = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--base-url') {
-      cliBaseUrl = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--api') {
-      cliApi = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--models') {
-      cliModelsCsv = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--multimodal' || arg === '--no-multimodal' || arg.startsWith('--multimodal=')) {
-      const next = arg === '--multimodal'
-        ? true
-        : arg === '--no-multimodal'
-          ? false
-          : parseStrictBoolValue(arg.slice('--multimodal='.length), '--multimodal')
-      if (cliMultimodal !== undefined && cliMultimodal !== next) {
-        throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine conflicting --multimodal / --no-multimodal values')
-      }
-      cliMultimodal = next
-    } else if (arg === '--input') {
-      cliInputCsv = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--default-input') {
-      cliDefaultInputCsv = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--reasoning-efforts') {
-      cliReasoningEffortsCsv = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--no-reasoning') {
-      cliNoReasoning = true
-    } else if (arg === '--context-window') {
-      cliContextWindow = parsePositiveInt(takeSubValue(i, arg), arg)
-      i += 1
-    } else if (arg === '--max-tokens') {
-      cliMaxTokens = parsePositiveInt(takeSubValue(i, arg), arg)
-      i += 1
-    } else if (arg === '--env-credentials') {
-      cliEnvCredentials = true
-    } else if (arg === '--permission') {
-      cliPermission = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--auto') {
-      cliPermission = 'auto'
-    } else if (arg === '-c' || arg === '--continue') {
-      continueLatest = true
-    } else if (arg === '-r' || arg === '--resume') {
-      const next = parseArgv[i + 1]
-      if (next === undefined || next.startsWith('-')) {
-        throw new CliArgError(
-          'MISSING_SESSION_ID',
-          'Option -r/--resume requires <sessionId> (use -c to continue latest session, or /resume inside dsc)',
-        )
-      }
-      resumeSessionId = next
-      i += 1
-    } else if (arg === '--worktree') {
-      const next = parseArgv[i + 1]
-      if (next !== undefined && !next.startsWith('-')) {
-        worktreeName = next
-        i += 1
-      } else {
-        worktreeName = true
-      }
-    } else if (arg === '--cwd') {
-      cliCwd = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--dsh-bin') {
-      cliDshBin = takeSubValue(i, arg)
-      i += 1
-    } else if (arg === '--language') {
-      cliLanguage = parseLanguageOption(takeSubValue(i, arg))
-      i += 1
-    } else if (arg === '--dsh-home') {
-      const value = takeSubValue(i, arg).trim()
-      if (value.length === 0) {
-        throw new CliArgError('MISSING_VALUE', 'Option --dsh-home requires a non-empty value')
-      }
-      cliDshHome = value
-      i += 1
-    } else if (arg === '--startup-timeout-ms') {
-      cliStartupTimeoutMs = parsePositiveInt(takeSubValue(i, arg), arg)
-      i += 1
-    } else {
+    const scanned = scanOptionArg('chat', parseArgv, i)
+    if (!scanned) {
       throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
+    }
+    i = scanned.nextIndex
+    const value = scanned.value
+    switch (scanned.option.long) {
+      case '--help':
+        showHelp = true
+        break
+      case '--version':
+        showVersion = true
+        break
+      case '--provider':
+        cliProvider = value
+        break
+      case '--model':
+        cliModel = value
+        break
+      case '--effort':
+        cliEffort = value
+        break
+      case '--api-key-env':
+        cliApiKeyEnv = value
+        break
+      case '--base-url':
+        cliBaseUrl = value
+        break
+      case '--api':
+        cliApi = value
+        break
+      case '--models':
+        cliModelsCsv = value
+        break
+      case '--multimodal': {
+        let next: boolean
+        if (scanned.negated) next = false
+        else if (scanned.hasValue) next = parseStrictBoolValue(value!, '--multimodal')
+        else next = true
+        if (cliMultimodal !== undefined && cliMultimodal !== next) {
+          throw new CliArgError('CONFLICTING_ARGS', 'Cannot combine conflicting --multimodal / --no-multimodal values')
+        }
+        cliMultimodal = next
+        break
+      }
+      case '--input':
+        cliInputCsv = value
+        break
+      case '--default-input':
+        cliDefaultInputCsv = value
+        break
+      case '--reasoning-efforts':
+        cliReasoningEffortsCsv = value
+        break
+      case '--no-reasoning':
+        cliNoReasoning = true
+        break
+      case '--context-window':
+        cliContextWindow = parsePositiveInt(value!, scanned.token)
+        break
+      case '--max-tokens':
+        cliMaxTokens = parsePositiveInt(value!, scanned.token)
+        break
+      case '--env-credentials':
+        cliEnvCredentials = true
+        break
+      case '--permission':
+        cliPermission = value
+        break
+      case '--auto':
+        cliPermission = 'auto'
+        break
+      case '--continue':
+        continueLatest = true
+        break
+      case '--resume':
+        resumeSessionId = value
+        break
+      case '--worktree':
+        worktreeName = scanned.hasValue ? value : true
+        break
+      case '--cwd':
+        cliCwd = value
+        break
+      case '--dsh-bin':
+        cliDshBin = value
+        break
+      case '--language':
+        cliLanguage = parseLanguageOption(value!)
+        break
+      case '--dsh-home': {
+        const trimmed = value!.trim()
+        if (trimmed.length === 0) {
+          throw new CliArgError('MISSING_VALUE', 'Option --dsh-home requires a non-empty value')
+        }
+        cliDshHome = trimmed
+        break
+      }
+      case '--startup-timeout-ms':
+        cliStartupTimeoutMs = parsePositiveInt(value!, scanned.token)
+        break
+      default:
+        throw new CliArgError('UNKNOWN_ARG', `Unknown argument: ${arg}`)
     }
   }
 
@@ -984,29 +1071,24 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   const legacyPrefsCandidate = explicitConfigDir ? undefined : resolveLegacyPrefsPath(home)
   const settingsPath = path.join(configDir, 'settings.json')
   const dshBin = cliDshBin ?? env.DSH_CLI_DSH_BIN?.trim() ?? 'dsh'
+  const cliSelectionOverride = buildSelectionOverride(
+    { provider: cliProvider, model: cliModel, effort: cliEffort },
+    env,
+  )
 
   if (showHelp || showVersion) {
-    return {
+    const config = buildBaseLaunchConfig({
       resolvedCwd,
       dshBin,
       dshHome,
       agentsHome,
       configDir,
       settingsPath,
-      startupTimeoutMs: DEFAULT_STARTUP_TIMEOUT_MS,
-      routeSource: 'dsh default',
-      ephemeral: false,
-      useEphemeralCredentials: false,
-      selection: {},
-      providers: {},
-      providerSources: {},
-      continueLatest: false,
-      ...(settingCommand ? { settingCommand } : {}),
-      ...(authCommand ? { authCommand } : {}),
       ...(cliLanguage ? { language: cliLanguage } : {}),
       showHelp,
       showVersion,
-    }
+    })
+    return { config, cliSelectionOverride }
   }
 
   if (continueLatest && resumeSessionId !== undefined) {
@@ -1190,7 +1272,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       if (currentProvider.models === undefined || currentProvider.models.length === 0) {
         throw new CliArgError(
           'INVALID_ARG',
-          `Option --input requires provider \"${provider}\" to list models in settings.json; add models or use --default-input`,
+          `Option --input requires provider "${provider}" to list models in settings.json; add models or use --default-input`,
         )
       }
       nextProvider.models = currentProvider.models.map((entry) => {
@@ -1209,7 +1291,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       if (currentProvider.models === undefined || currentProvider.models.length === 0) {
         throw new CliArgError(
           'INVALID_ARG',
-          `${multimodalSource ?? 'multimodal'} requires provider \"${provider}\" to list models in settings.json; add models or use models[].multimodal`,
+          `${multimodalSource ?? 'multimodal'} requires provider "${provider}" to list models in settings.json; add models or use models[].multimodal`,
         )
       }
       const targetModel = model
@@ -1226,7 +1308,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
       if (!matched) {
         throw new CliArgError(
           'INVALID_ARG',
-          `Model \"${targetModel}\" is not listed under provider \"${provider}\" in settings.json; add it or use --input/--default-input`,
+          `Model "${targetModel}" is not listed under provider "${provider}" in settings.json; add it or use --input/--default-input`,
         )
       }
     }
@@ -1287,11 +1369,10 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
   if (model !== undefined) selection.model = model
   if (effort !== undefined) selection.effort = effort
 
-  const isChatBranch = !settingCommand && !authCommand
   let auxiliaryEnv: Record<string, string> | undefined
   let auxiliarySettings: AuxiliarySettings | undefined
   let auxiliaryInitialRows: Array<{ id: string; config: AuxiliaryRowConfig }> | undefined
-  if (isChatBranch) {
+  {
     auxiliaryEnv = {}
     for (const key of Object.values(AUXILIARY_ENV_KEYS)) {
       const trimmed = env[key]?.trim()
@@ -1305,7 +1386,7 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     })
   }
 
-  return {
+  const config = buildBaseLaunchConfig({
     resolvedCwd,
     dshBin,
     dshHome,
@@ -1327,13 +1408,12 @@ export function parseCliArgs(argv: readonly string[], options: ParseArgsOptions 
     continueLatest,
     resumeSessionId,
     worktreeName,
-    ...(settingCommand ? { settingCommand } : {}),
-    ...(authCommand ? { authCommand } : {}),
     ...(auxiliaryEnv !== undefined ? { auxiliaryEnv } : {}),
     ...(auxiliarySettings !== undefined ? { auxiliarySettings } : {}),
     ...(auxiliaryInitialRows !== undefined ? { auxiliaryInitialRows } : {}),
     ...(cliLanguage ? { language: cliLanguage } : {}),
     showHelp,
     showVersion,
-  }
+  })
+  return { config, cliSelectionOverride }
 }

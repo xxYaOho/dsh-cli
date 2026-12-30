@@ -7,15 +7,18 @@
  *   DSH global/profile providers remain completely intact.
  */
 
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type {
+  AuxiliaryRowConfig,
   LaunchConfig,
   McpServerSpec,
   PiAiThinkingLevel,
   SettingsModelEntry,
   SettingsProviderConfig,
 } from '../protocol/types.js'
+import { mergeAuxiliaryRowsIntoPatchDocument } from './auxiliary-config.js'
 import { modalitiesForMultimodal } from './multimodal.js'
 
 export interface BuildRuntimePatchOptions {
@@ -270,4 +273,45 @@ export function buildRuntimePatch(options: BuildRuntimePatchOptions): BuiltRunti
     ephemeralCredentialsPath,
     patchDocument,
   }
+}
+
+/** Atomically replace a runtime.patch.json document with 0600 permissions. */
+export function writeRuntimePatchDocument(patchPath: string, document: unknown): void {
+  const dir = path.dirname(patchPath)
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(patchPath)}.${process.pid}.${Date.now()}-${crypto.randomBytes(6).toString('hex')}.tmp`,
+  )
+  try {
+    fs.writeFileSync(tmpPath, `${JSON.stringify(document, null, 2)}\n`, { mode: 0o600 })
+    fs.chmodSync(tmpPath, 0o600)
+    fs.renameSync(tmpPath, patchPath)
+  } catch (err) {
+    try {
+      fs.rmSync(tmpPath, { force: true })
+    } catch {
+      // Best-effort cleanup of the temporary patch file.
+    }
+    throw err
+  }
+}
+
+/**
+ * Merge applied auxiliary rows into an existing runtime.patch.json document.
+ * Returns false when the document is not a JSON array (left untouched).
+ */
+export function updateRuntimePatchAuxiliaryRows(
+  patchPath: string,
+  rows: ReadonlyArray<{ id: string; config: AuxiliaryRowConfig }>,
+  managedRowIds: ReadonlySet<string>,
+): boolean {
+  const doc: unknown = JSON.parse(fs.readFileSync(patchPath, 'utf8'))
+  if (!Array.isArray(doc)) return false
+  const nextDoc = mergeAuxiliaryRowsIntoPatchDocument(
+    doc,
+    rows.map((row) => ({ id: row.id, config: row.config })),
+    managedRowIds,
+  )
+  writeRuntimePatchDocument(patchPath, nextDoc)
+  return true
 }

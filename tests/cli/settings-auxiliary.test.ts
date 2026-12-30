@@ -21,15 +21,15 @@ function withTempDir(fn: (dir: string) => void): void {
   }
 }
 
-function assertNeverSettingsStoreError(raw: Record<string, unknown>): void {
-  try {
-    parseSettingsDocument(raw, '/tmp/test-settings.json')
-  } catch (err) {
-    if (err instanceof SettingsStoreError) {
-      assert.fail(`auxiliary must never cause SettingsStoreError, got: ${err.message}`)
-    }
-    throw err
-  }
+function assertInvalidAuxiliary(raw: Record<string, unknown>, fieldPattern: RegExp): void {
+  assert.throws(
+    () => parseSettingsDocument(raw, '/tmp/test-settings.json'),
+    (err: unknown) =>
+      err instanceof SettingsStoreError &&
+      err.code === 'INVALID_CONFIG' &&
+      err.filePath === '/tmp/test-settings.json' &&
+      fieldPattern.test(err.message),
+  )
 }
 
 test('parseSettingsDocument keeps valid auxiliary values, trims strings and preserves unknown subkeys', () => {
@@ -40,7 +40,7 @@ test('parseSettingsDocument keeps valid auxiliary values, trims strings and pres
       reasoningEffort: ' high ',
       title: { provider: ' deepseek-account ', model: ' deepseek-flash ', extraKey: 'drop-me' },
       timeline: 'primary',
-      translation: 'auto',
+      translation: 'auxiliary',
       autoReview: { provider: 'p', model: 'm' },
       futureTaskKey: { nested: true },
       customFlag: 'keep-raw',
@@ -51,53 +51,20 @@ test('parseSettingsDocument keeps valid auxiliary values, trims strings and pres
     reasoningEffort: 'high',
     title: { provider: 'deepseek-account', model: 'deepseek-flash' },
     timeline: 'primary',
-    translation: 'auto',
+    translation: 'auxiliary',
     autoReview: { provider: 'p', model: 'm' },
     futureTaskKey: { nested: true },
     customFlag: 'keep-raw',
   })
 })
 
-test('parseSettingsDocument ignores non-plain-object auxiliary without throwing', () => {
-  for (const bad of [null, 'string', 123, true, ['a'], false]) {
-    assertNeverSettingsStoreError({ auxiliary: bad })
-    const parsed = parseSettingsDocument({ auxiliary: bad, futureTop: { ok: 1 } })
-    assert.equal(parsed.auxiliary, undefined)
-    assert.deepEqual((parsed as Record<string, unknown>).futureTop, { ok: 1 })
+test('parseSettingsDocument rejects non-plain-object auxiliary with INVALID_CONFIG', () => {
+  for (const bad of [null, 'string', 123, true, false, ['a']]) {
+    assertInvalidAuxiliary({ auxiliary: bad }, /auxiliary.*must be an object/i)
   }
 })
 
-test('parseSettingsDocument tolerates malformed auxiliary subfields and ignores empty strings', () => {
-  assertNeverSettingsStoreError({
-    auxiliary: {
-      model: '',
-      title: '   ',
-      timeline: 123,
-      translation: null,
-      autoReview: { provider: 'p' },
-      reasoningEffort: '',
-    },
-  })
-  const parsed = parseSettingsDocument({
-    auxiliary: {
-      model: '',
-      title: '   ',
-      timeline: 123,
-      translation: null,
-      autoReview: { provider: 'p' },
-      reasoningEffort: 42,
-      extraUnknown: 'still-kept',
-    },
-  })
-  assert.deepEqual(parsed.auxiliary, { extraUnknown: 'still-kept' })
-
-  const onlyBad = parseSettingsDocument({
-    auxiliary: { model: '', title: { model: 'm' }, reasoningEffort: ' ' },
-  })
-  assert.equal(onlyBad.auxiliary, undefined)
-})
-
-test('parseSettingsDocument never throws SettingsStoreError across extreme malformed auxiliary shapes', () => {
+test('parseSettingsDocument rejects malformed or scope-invalid auxiliary target values and reasoningEffort', () => {
   const weirdTargets: unknown[] = [
     undefined,
     '',
@@ -111,6 +78,7 @@ test('parseSettingsDocument never throws SettingsStoreError across extreme malfo
     null,
     [],
     [{}],
+    {},
     { provider: '', model: '' },
     { provider: '   ', model: 'x' },
     { provider: 'x', model: 0 },
@@ -119,18 +87,54 @@ test('parseSettingsDocument never throws SettingsStoreError across extreme malfo
     { provider: () => 'x', model: 'y' },
     { toString: null },
   ]
-  for (const val of weirdTargets) {
-    for (const key of ['model', 'title', 'timeline', 'translation', 'autoReview', 'reasoningEffort'] as const) {
-      assertNeverSettingsStoreError({ auxiliary: { [key]: val } })
-      const parsed = parseSettingsDocument({ auxiliary: { [key]: val } })
-      if (key !== 'reasoningEffort' && typeof val === 'string' && val.trim()) {
-        assert.equal(parsed.auxiliary?.[key], val.trim())
-      }
+  for (const key of ['model', 'title', 'timeline', 'translation', 'autoReview'] as const) {
+    for (const value of weirdTargets) {
+      assertInvalidAuxiliary({ auxiliary: { [key]: value } }, new RegExp(`auxiliary\\.${key}`))
     }
+  }
+
+  for (const badString of ['/', ' / ', 'provider/', 'provider/   ', '//model']) {
+    assertInvalidAuxiliary({ auxiliary: { model: badString } }, /auxiliary\.model/)
+  }
+  // Shared 'model' rejects task-only keyword, task keys reject shared-only keyword.
+  assertInvalidAuxiliary({ auxiliary: { model: 'auxiliary' } }, /auxiliary\.model/)
+  for (const key of ['title', 'timeline', 'translation', 'autoReview'] as const) {
+    assertInvalidAuxiliary({ auxiliary: { [key]: 'auto' } }, new RegExp(`auxiliary\\.${key}`))
+  }
+  // Task keys accept 'auxiliary'; shared accepts 'auto'.
+  const valid = parseSettingsDocument({
+    auxiliary: { model: 'auto', title: 'auxiliary', timeline: '/m', autoReview: 'provider/model' },
+  })
+  assert.deepEqual(valid.auxiliary, {
+    model: 'auto',
+    title: 'auxiliary',
+    timeline: '/m',
+    autoReview: 'provider/model',
+  })
+
+  for (const badEffort of ['', '   ', 42, null, [], {}]) {
+    assertInvalidAuxiliary(
+      { auxiliary: { reasoningEffort: badEffort } },
+      /auxiliary\.reasoningEffort/,
+    )
   }
 })
 
-test('project-level .dsh/cli.json with malformed auxiliary parses via parseSettingsDocument and loadProjectConfig', () => {
+test('parseSettingsDocument allows empty auxiliary and preserves unknown subkeys without known fields', () => {
+  const empty = parseSettingsDocument({ auxiliary: {}, futureTop: { ok: 1 } })
+  assert.equal(empty.auxiliary, undefined)
+  assert.deepEqual((empty as Record<string, unknown>).futureTop, { ok: 1 })
+
+  const unknownOnly = parseSettingsDocument({
+    auxiliary: { extraUnknown: 'still-kept', futureTaskKey: { nested: true } },
+  })
+  assert.deepEqual(unknownOnly.auxiliary, {
+    extraUnknown: 'still-kept',
+    futureTaskKey: { nested: true },
+  })
+})
+
+test('project-level .dsh/cli.json with malformed auxiliary rejects via parseSettingsDocument and loadProjectConfig', () => {
   withTempDir((root) => {
     const projectRoot = path.join(root, 'repo')
     fs.mkdirSync(path.join(projectRoot, '.git'), { recursive: true })
@@ -150,12 +154,37 @@ test('project-level .dsh/cli.json with malformed auxiliary parses via parseSetti
       { mode: 0o600 },
     )
     const raw = JSON.parse(fs.readFileSync(projectConfigPath, 'utf8')) as Record<string, unknown>
-    const parsed = parseSettingsDocument(raw, projectConfigPath)
-    assert.deepEqual(parsed.auxiliary, { timeline: 'keep-valid-syntax-string' })
+    assert.throws(
+      () => parseSettingsDocument(raw, projectConfigPath),
+      (err: unknown) =>
+        err instanceof SettingsStoreError &&
+        err.code === 'INVALID_CONFIG' &&
+        err.message.includes(projectConfigPath) &&
+        /auxiliary\.model/.test(err.message),
+    )
+    assert.throws(
+      () => loadProjectConfig(projectRoot),
+      (err: unknown) => err instanceof SettingsStoreError && err.code === 'INVALID_CONFIG',
+    )
+  })
+})
 
-    const loadedProject = loadProjectConfig(projectRoot)
-    assert.equal(loadedProject.sourcePath, projectConfigPath)
-    assert.deepEqual(loadedProject.settings.auxiliary, { timeline: 'keep-valid-syntax-string' })
+test('loadUserSettings rejects malformed auxiliary on disk with INVALID_CONFIG', () => {
+  withTempDir((dir) => {
+    const settingsPath = path.join(dir, 'settings.json')
+    fs.writeFileSync(
+      settingsPath,
+      JSON.stringify({ version: 1, auxiliary: { title: { provider: 'p' } } }),
+      { mode: 0o600 },
+    )
+    assert.throws(
+      () => loadUserSettings(dir),
+      (err: unknown) =>
+        err instanceof SettingsStoreError &&
+        err.code === 'INVALID_CONFIG' &&
+        err.filePath === settingsPath &&
+        /auxiliary\.title/.test(err.message),
+    )
   })
 })
 

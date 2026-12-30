@@ -687,6 +687,7 @@ process.stdout.write(JSON.stringify({
       DSH_AGENTS_HOME: '',
       LANG: 'zh_CN.UTF-8',
       LC_ALL: 'zh_CN.UTF-8',
+      DSC_TEST_PRESERVE_LOCALE: '0',
     },
   })
   assert.equal(res.status, 0, res.stderr)
@@ -1310,6 +1311,79 @@ test('desktop harness holder is classified accurately, spared, and reported as d
     if (prevColumns === undefined) delete process.env.COLUMNS
     else process.env.COLUMNS = prevColumns
     tracker.cleanup()
+    fs.rmSync(root, { recursive: true, force: true })
+  }
+})
+
+test('inspectSessionLock spawns ps at most once per open-file candidate PID on macOS', { timeout: 30_000 }, (t) => {
+  if (process.platform !== 'darwin') {
+    t.skip('open-files lsof fallback and ps inspection apply on macOS')
+    return
+  }
+  const root = makeTempDir('dsc-lock-ps-once-')
+  try {
+    const dshHome = path.join(root, 'dsh-home')
+    const stateDir = path.join(root, 'state')
+    const sessionId = '11111111-2222-3333-4444-555555555555'
+    const cwd = '/tmp/dsc-lock-ps-once'
+    const lockDir = path.join(dshHome, 'sessions', '--tmp-dsc-lock-ps-once--', sessionId)
+    fs.mkdirSync(lockDir, { recursive: true })
+    fs.mkdirSync(stateDir, { recursive: true })
+    fs.chmodSync(dshHome, 0o700)
+    fs.chmodSync(stateDir, 0o700)
+    fs.writeFileSync(path.join(lockDir, 'session.lock'), '')
+
+    const shimDir = path.join(root, 'shim')
+    fs.mkdirSync(shimDir)
+    const psLog = path.join(root, 'ps.log')
+    const whichPs = spawnSync('which', ['ps'], { encoding: 'utf8' }).stdout.trim()
+    const realPs = whichPs || '/bin/ps'
+    fs.writeFileSync(
+      path.join(shimDir, 'lsof'),
+      '#!/bin/sh\necho "$DSC_FAKE_OPENER_PID"\nexit 0\n',
+      { mode: 0o755 },
+    )
+    fs.writeFileSync(
+      path.join(shimDir, 'ps'),
+      `#!/bin/sh\necho "$@" >> "$DSC_PS_LOG"\nexec ${JSON.stringify(realPs)} "$@"\n`,
+      { mode: 0o755 },
+    )
+    const driver = path.join(root, 'driver.mjs')
+    fs.writeFileSync(
+      driver,
+      `import { inspectSessionLock } from ${JSON.stringify(DIST_SESSION_LOCK)}
+const result = inspectSessionLock({
+  dshHome: ${JSON.stringify(dshHome)},
+  sessionId: ${JSON.stringify(sessionId)},
+  cwd: ${JSON.stringify(cwd)},
+  stateDir: ${JSON.stringify(stateDir)},
+})
+process.stdout.write(JSON.stringify(result))
+`,
+    )
+    const res = spawnSync(process.execPath, [driver], {
+      encoding: 'utf8',
+      env: {
+        ...process.env,
+        PATH: `${shimDir}:${process.env.PATH ?? ''}`,
+        DSC_FAKE_OPENER_PID: String(process.pid),
+        DSC_PS_LOG: psLog,
+      },
+    })
+    assert.equal(res.status, 0, res.stderr)
+    const result = JSON.parse(res.stdout) as { status: string }
+    assert.equal(result.status, 'free')
+    const psCalls = fs
+      .readFileSync(psLog, 'utf8')
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .filter((line) => new RegExp(`(?:^|\\s)-p\\s+${process.pid}(?:\\s|$)`).test(line))
+    assert.equal(
+      psCalls.length,
+      1,
+      `expected a single ps spawn for candidate PID ${process.pid}, got ${psCalls.length}: ${psCalls.join(' | ')}`,
+    )
+  } finally {
     fs.rmSync(root, { recursive: true, force: true })
   }
 })

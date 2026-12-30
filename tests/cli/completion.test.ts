@@ -64,29 +64,33 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
     }
   }
   const zsh = generateCompletionScript('zsh')
-  assert.ok(zsh.includes("'--multimodal[Enable image input for the current model]'"))
-  assert.ok(zsh.includes("'--no-multimodal[Disable image input for the current model]'"))
-  assert.ok(zsh.includes("'--input[Advanced: input modalities for custom route models"))
-  assert.ok(zsh.includes("'--default-input[Advanced: default input modalities for custom route"))
-  assert.ok(zsh.includes("'--language[Temporary language override]:mode:(auto chinese english)'"))
+  assert.ok(zsh.includes("'--multimodal[Enable image input for the current model (text+image)]'"))
+  assert.ok(zsh.includes("'--no-multimodal[Disable image input for the current model (text only)]'"))
+  assert.ok(zsh.includes("'--input[Advanced: explicit input types for custom route models: text, image]"))
+  assert.ok(zsh.includes("'--default-input[Advanced: default input types when a model declares none: text, image]"))
+  assert.ok(zsh.includes("'--language[Temporary language override: auto, chinese, english]:mode:(auto chinese english)'"))
   assert.ok(zsh.includes("'language:Show or save the interface language'"))
-  assert.ok(zsh.includes("'--nightly[Update to the latest main branch development build]'"))
-  assert.ok(zsh.includes("'--proxy[Proxy URL for update downloads]:url:'"))
+  assert.ok(zsh.includes("'--nightly[Update to the latest main branch development build (cannot be combined with --ref)]'"))
+  assert.ok(zsh.includes("'--proxy[Proxy URL for update downloads (http/https; overrides proxy env; falls back to direct on failure)]:url:'"))
+  assert.equal(zsh.includes('permissions=('), false, 'unused zsh permissions array must be removed')
+  assert.equal(zsh.includes('efforts=('), false, 'unused zsh efforts array must be removed')
+  assert.equal(zsh.includes('api_protocols=('), false, 'unused zsh api_protocols array must be removed')
   const bash = generateCompletionScript('bash')
   assert.ok(bash.includes('--multimodal --no-multimodal'))
   assert.ok(bash.includes('--input --default-input'))
   assert.ok(bash.includes('--language'))
   assert.ok(bash.includes('--skip-dsh --nightly --ref --proxy'))
   assert.ok(bash.includes('language_modes="auto chinese english"'))
+  assert.equal(bash.split('local language_modes=').length - 1, 1)
   const fish = generateCompletionScript('fish')
-  assert.ok(fish.includes('-l multimodal -d "Enable image input for the current model"'))
-  assert.ok(fish.includes('-l no-multimodal -d "Disable image input for the current model"'))
-  assert.ok(fish.includes('-l input -r -d "Advanced: input modalities for custom route models"'))
-  assert.ok(fish.includes('-l default-input -r -d "Advanced: default input modalities for custom route"'))
+  assert.ok(fish.includes('-l multimodal -d "Enable image input for the current model (text+image)"'))
+  assert.ok(fish.includes('-l no-multimodal -d "Disable image input for the current model (text only)"'))
+  assert.ok(fish.includes('-l input -r -d "Advanced: explicit input types for custom route models: text, image"'))
+  assert.ok(fish.includes('-l default-input -r -d "Advanced: default input types when a model declares none: text, image"'))
   assert.ok(fish.includes('-a "language" -d "Show or save the interface language"'))
   assert.ok(fish.includes('-l language -r -a "auto chinese english"'))
-  assert.ok(fish.includes('-l nightly -d "Update to the latest main branch development build"'))
-  assert.ok(fish.includes('-l proxy -r -d "Proxy URL for update downloads"'))
+  assert.ok(fish.includes('-l nightly -d "Update to the latest main branch development build (cannot be combined with --ref)"'))
+  assert.ok(fish.includes('-l proxy -r -d "Proxy URL for update downloads (http/https; overrides proxy env; falls back to direct on failure)"'))
 
   const zshCheck = spawnSync('zsh', ['-n'], {
     input: generateCompletionScript('zsh'),
@@ -107,7 +111,7 @@ test('generated completion scripts cover dsc subcommands, setting sections and e
 
 test('generated completion scripts complete --dsh-home as a directory for root options only', () => {
   const zsh = generateCompletionScript('zsh')
-  assert.ok(zsh.includes("'--dsh-home[DSH data root]:directory:_files -/'"))
+  assert.ok(zsh.includes("'--dsh-home[DSH data root for this run (default: DSH_HOME or ~/.dsh)]:path:directory:_files -/'"))
   assert.equal(zsh.split('--dsh-home').length - 1, 1)
 
   const bash = generateCompletionScript('bash')
@@ -123,6 +127,27 @@ test('generated completion scripts complete --dsh-home as a directory for root o
   )
   assert.equal(fish.split('--dsh-home').length - 1, 0)
   assert.equal(fish.split(' -l dsh-home').length - 1, 1)
+})
+
+test('generated completion scripts cover --language/--cwd and fish subcommand options', () => {
+  const zsh = generateCompletionScript('zsh')
+  for (const pattern of ['login)', 'logout)', 'setting|settings)', 'language)', 'update)', 'completion)', 'about)']) {
+    assert.ok(zsh.includes(pattern), `zsh missing case ${pattern}`)
+  }
+  assert.ok(zsh.includes("'--cwd[Working directory for session and project config (default: .)]:dir:directory:_files -/'"))
+  assert.ok(zsh.includes("'--language[Temporary language override: auto, chinese, english]:mode:(auto chinese english)'"))
+
+  const bash = generateCompletionScript('bash')
+  assert.ok(bash.includes('setting|settings)'))
+  assert.ok(bash.includes('--cwd --dsh-bin --startup-timeout-ms --language -v --version -h --help'))
+  assert.ok(bash.includes('--dsh-bin --language -h --help'))
+
+  const fish = generateCompletionScript('fish')
+  assert.ok(fish.includes('complete -c dsc -n "__fish_seen_subcommand_from login" -l cwd -r -a "(__fish_complete_directories)"'))
+  assert.ok(fish.includes('complete -c dsc -n "__fish_seen_subcommand_from login" -l language -r -a "auto chinese english"'))
+  assert.ok(fish.includes('complete -c dsc -n "__fish_seen_subcommand_from setting settings" -l dsh-bin -r'))
+  assert.ok(fish.includes('complete -c dsc -n "__fish_seen_subcommand_from about" -l dsh-bin -r'))
+  assert.ok(fish.includes('complete -c dsc -n "__fish_seen_subcommand_from update" -l nightly'))
 })
 
 test('runCli handles dsc completion early-exit with explicit shell, SHELL autodetect, help and error', async () => {

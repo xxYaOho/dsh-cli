@@ -589,3 +589,116 @@ test('DshSupervisor: credential startup failures add 0600 permission and backup 
     fs.rmSync(tmp, { recursive: true, force: true })
   }
 })
+
+test('probeDshVersion and DshSupervisor pass options.env PATH through to version probing', async () => {
+  const tmp = makeTempDir('dsh-sup-env-')
+  try {
+    const binDir = path.join(tmp, 'bin')
+    fs.mkdirSync(binDir)
+    const fakeDsh = path.join(binDir, 'dsh')
+    fs.writeFileSync(fakeDsh, '#!/bin/sh\necho 0.3.0-rc.5\n', { mode: 0o755 })
+    const envPath = `${binDir}:/usr/bin:/bin`
+    const probed = probeDshVersion('dsh', { env: { PATH: envPath } })
+    assert.equal(probed.version, '0.3.0-rc.5')
+    assert.match(probed.warning ?? '', /older than supported range/)
+
+    const okScript = path.join(tmp, 'ok.mjs')
+    fs.writeFileSync(
+      okScript,
+      `
+import { NdjsonSocketServer } from ${JSON.stringify(NDJSON_MODULE)}
+const server = new NdjsonSocketServer(process.argv[2])
+server.onRequest(async (method) => {
+  if (method === 'runtime.init') {
+    return {
+      dshVersion: '0.3.0-rc.5',
+      routeSource: 'test',
+      providers: [],
+      permissions: [],
+      skills: [],
+      mcpServers: [],
+      capabilities: { autoReview: true, worktree: true, mcp: true, planMode: true, compaction: true },
+    }
+  }
+  if (method === 'runtime.shutdown') {
+    setImmediate(async () => { await server.close(); process.exit(0) })
+    return { ok: true }
+  }
+  return {}
+})
+await server.listen()
+`,
+    )
+    const config = parseCliArgs([], {
+      cwd: tmp,
+      env: { DSH_CLI_CONFIG_DIR: tmp, DSH_CLI_DSH_BIN: 'dsh' },
+      homedir: tmp,
+    })
+    assert.equal(config.dshBin, 'dsh')
+    const supervisor = new DshSupervisor({
+      config,
+      mcpServers: {},
+      env: { ...process.env, PATH: envPath },
+      spawnSpec: {
+        command: process.execPath,
+        args: ({ socketPath }) => [okScript, socketPath],
+        skipProfileBootstrap: true,
+      },
+    })
+    const running = await supervisor.start()
+    try {
+      assert.ok(running.warnings.some((warning) => /older than supported range/.test(warning)))
+    } finally {
+      await running.shutdown()
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('DshSupervisor spawn failure closes logFd once and removes the run directory', async () => {
+  const tmp = makeTempDir('dsh-sup-spawn-fail-')
+  const originalOpenSync = fs.openSync
+  const originalCloseSync = fs.closeSync
+  let logPath = ''
+  let logFd: number | null = null
+  let logCloseCount = 0
+  try {
+    ;(fs as unknown as { openSync: typeof fs.openSync }).openSync = ((file: fs.PathLike, flags: fs.OpenMode, mode?: fs.Mode) => {
+      const fd = originalOpenSync(file, flags, mode)
+      if (String(file).endsWith('dsh.log')) {
+        logPath = String(file)
+        logFd = fd
+      }
+      return fd
+    }) as typeof fs.openSync
+    ;(fs as unknown as { closeSync: typeof fs.closeSync }).closeSync = ((fd: number) => {
+      if (logFd !== null && fd === logFd) logCloseCount += 1
+      return originalCloseSync(fd)
+    }) as typeof fs.closeSync
+
+    const config = parseCliArgs([], { cwd: tmp, env: { DSH_CLI_CONFIG_DIR: tmp }, homedir: tmp })
+    const supervisor = new DshSupervisor({
+      config,
+      mcpServers: {},
+      stateDir: tmp,
+      spawnSpec: {
+        command: 'bad\u0000command',
+        args: () => [],
+        skipVersionCheck: true,
+        skipProfileBootstrap: true,
+      },
+    })
+    await assert.rejects(
+      () => supervisor.start(),
+      (err: unknown) => err instanceof SupervisorError && err.code === 'SPAWN_FAILED',
+    )
+    assert.ok(logPath.length > 0 && logFd !== null, 'expected log file to be opened before spawn')
+    assert.equal(logCloseCount, 1, 'logFd must be closed exactly once')
+    assert.equal(fs.existsSync(logPath), false, 'failed spawn must remove its run directory')
+  } finally {
+    ;(fs as unknown as { openSync: typeof fs.openSync }).openSync = originalOpenSync
+    ;(fs as unknown as { closeSync: typeof fs.closeSync }).closeSync = originalCloseSync
+    fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})

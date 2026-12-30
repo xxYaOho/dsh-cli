@@ -18,11 +18,12 @@ import {
   formatHelpText,
   formatSettingHelpText,
   formatUpdateHelpText,
-  parseCliArgs,
+  parseCliArgsWithSelection,
   readCliVersion,
-  saveUserPrefs,
 } from './cli/args.js'
+import { createCliCopy, type CliCopy } from './cli/cli-copy.js'
 import { formatAccountPhaseLabel } from './cli/i18n.js'
+import { ManagedLifecycle } from './cli/lifecycle.js'
 import {
   formatLanguageHelpText,
   formatLanguageStatusText,
@@ -41,19 +42,21 @@ import { DSH_CLI_PROFILE_NAME } from './cli/profile-bootstrap.js'
 import {
   loadProjectConfig,
   loadUserSettings,
+  patchUserAuxiliary,
+  patchUserDefaults,
   removeUserProvider,
+  resetUserAuxiliaryModel,
   resetUserDefaultKey,
   resolveLegacyPrefsPath,
   saveUserLanguage,
-  saveUserSettings,
   upsertUserProvider,
 } from './cli/settings-store.js'
+import { updateRuntimePatchAuxiliaryRows } from './cli/patch-builder.js'
 import { DshSupervisor, type RunningBackend } from './cli/supervisor.js'
 import { resumeSessionWithReclaim } from './cli/session-lock.js'
 import {
   AUXILIARY_MANAGED_ROW_IDS,
   diffAuxiliaryRows,
-  mergeAuxiliaryRowsIntoPatchDocument,
   resolveFinalAuxiliaryRows,
 } from './cli/auxiliary-config.js'
 import { collectUserConfiguredAuxiliaryRowIds } from './cli/auxiliary-patch-file.js'
@@ -105,18 +108,6 @@ export interface RunCliOptions {
   isTty?: boolean
 }
 
-function writeFatalError(text: string): void {
-  try {
-    fs.writeSync(2, text)
-  } catch {
-    try {
-      process.stderr.write(text)
-    } catch {
-      // stderr may be gone with the terminal
-    }
-  }
-}
-
 export interface RunCliResult {
   exitCode: number
   earlyExit: boolean
@@ -132,17 +123,6 @@ export interface RunCliResult {
 
 function hasAnySelection(sel: ModelSelectionOverride): boolean {
   return sel.provider !== undefined || sel.model !== undefined || sel.effort !== undefined
-}
-
-function readLastFlagValue(argv: readonly string[], flags: readonly string[]): string | undefined {
-  let found: string | undefined
-  for (let i = 0; i < argv.length; i += 1) {
-    if (flags.includes(argv[i]!)) {
-      const next = argv[i + 1]
-      if (next !== undefined && !next.startsWith('-')) found = next
-    }
-  }
-  return found
 }
 
 function resolveEffectiveLegacyPrefsPath(
@@ -334,33 +314,22 @@ async function initializeSession(
   return session
 }
 
-function formatAuthFailureReason(state: AccountStateResult, locale: 'zh' | 'en'): string {
+function formatAuthFailureReason(state: AccountStateResult, t: CliCopy): string {
   const phase = state.attempt?.phase
-  if (locale === 'zh') {
-    switch (phase) {
-      case 'cancelled':
-        return '本次授权已取消，可重新执行 dsc login 重试。'
-      case 'expired':
-        return '授权链接已过期或登录超时，可重新执行 dsc login 重试。'
-      case 'failed':
-        return `授权失败（错误码：${state.attempt?.errorCode ?? '未知'}），请重新执行 dsc login 重试。`
-      default:
-        return state.status === 'signed-out'
-          ? '未获取到有效登录凭据，请重新执行 dsc login 重试。'
-          : `登录未处于成功状态（${phase ?? '无进行中授权'}）。`
-    }
-  }
   switch (phase) {
     case 'cancelled':
-      return 'Authorization was cancelled. Run "dsc login" to try again.'
+      return t('auth.failure.cancelled')
     case 'expired':
-      return 'The authorization link expired or sign-in timed out. Run "dsc login" to try again.'
+      return t('auth.failure.expired')
     case 'failed':
-      return `Authorization failed (error code: ${state.attempt?.errorCode ?? 'unknown'}). Run "dsc login" to try again.`
+      return t('auth.failure.failed', {
+        code: state.attempt?.errorCode ?? t('auth.failure.unknownErrorCode'),
+      })
     default:
-      return state.status === 'signed-out'
-        ? 'No valid sign-in credentials were found. Run "dsc login" to try again.'
-        : `Sign-in did not complete (${phase ?? 'no active authorization'}).`
+      if (state.status === 'signed-out') return t('auth.failure.signedOut')
+      return t('auth.failure.notCompleted', {
+        state: phase ?? t('auth.failure.noActiveAuthorization'),
+      })
   }
 }
 
@@ -370,10 +339,10 @@ async function runAuthMode(
   writeOut: (text: string) => void,
   writeErr: (text: string) => void,
   attachHandlers: boolean,
-  locale: 'zh' | 'en',
+  locale: UiLocale,
 ): Promise<RunCliResult> {
   const command = config.authCommand ?? 'login'
-  const zh = locale === 'zh'
+  const t = createCliCopy(locale)
   const needsWebServer = command === 'login'
   const supervisor = new DshSupervisor({
     config: { ...config, enableWebServer: needsWebServer },
@@ -383,37 +352,32 @@ async function runAuthMode(
     enableWebServer: needsWebServer,
   })
 
+  const lifecycle = new ManagedLifecycle({
+    mode: 'auth',
+    locale,
+    attachProcessHandlers: attachHandlers,
+  })
+
   let closed = false
   let backend: RunningBackend | null = null
   let activeFlow: AccountSignInFlowHandle | null = null
   const shutdownOnce = async (): Promise<void> => {
     if (closed) return
     closed = true
+    lifecycle.detach()
     if (backend) {
       await backend.shutdown()
     } else {
       await supervisor.shutdown()
     }
   }
-  const removeSignalHandlers = (): void => {
-    if (!attachHandlers) return
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-    process.off('SIGHUP', onSignal)
-  }
   let exitingAfterSignal = false
   const finishSignalExit = (): void => {
     if (exitingAfterSignal) return
     exitingAfterSignal = true
-    try {
-      supervisor.shutdownSync()
-    } catch {
-      // Best-effort emergency teardown
-    }
-    process.exit(1)
+    lifecycle.emergencyExit(1)
   }
   const onSignal = (signal: NodeJS.Signals): void => {
-    removeSignalHandlers()
     const flow = activeFlow
     activeFlow = null
     if (!flow || signal === 'SIGHUP') {
@@ -437,16 +401,21 @@ async function runAuthMode(
         finishSignalExit()
       })
   }
-  if (attachHandlers) {
-    process.once('SIGINT', onSignal)
-    process.once('SIGTERM', onSignal)
-    process.once('SIGHUP', onSignal)
-  }
+  lifecycle.attach({
+    onSignal,
+    syncTeardown: () => {
+      try {
+        supervisor.shutdownSync()
+      } catch {
+        // Best-effort emergency teardown
+      }
+    },
+  })
 
   try {
     backend = await supervisor.start()
   } catch (err) {
-    removeSignalHandlers()
+    lifecycle.detach()
     throw err
   }
 
@@ -454,7 +423,7 @@ async function runAuthMode(
     exitCode: number,
     shutdownFirst: boolean,
   ): Promise<RunCliResult> => {
-    removeSignalHandlers()
+    lifecycle.detach()
     if (shutdownFirst) await shutdownOnce().catch(() => undefined)
     return {
       exitCode,
@@ -469,11 +438,7 @@ async function runAuthMode(
     const engine = backend.engine
     if (command === 'logout') {
       await engine.accountSignOut({ locale })
-      writeOut(
-        zh
-          ? '已退出 DeepSeek 账号登录：本机账号凭据已清除，并已尽力通知平台撤销。\n'
-          : 'Signed out of DeepSeek: local credentials were removed and the platform revocation request was sent.\n',
-      )
+      writeOut(`${t('auth.logout.success')}\n`)
       return await finishEarly(0, true)
     }
 
@@ -481,14 +446,12 @@ async function runAuthMode(
     if (initialState.status === 'credential-stored') {
       const contact = initialState.profile?.contact || initialState.profile?.name || ''
       writeOut(
-        zh
-          ? `当前已登录 DeepSeek 账号${contact ? `（${contact}）` : ''}，无需重复登录。使用 dsc logout 可退出登录。\n`
-          : `Already signed in to DeepSeek${contact ? ` (${contact})` : ''}. Run "dsc logout" to sign out.\n`,
+        `${contact ? t('auth.alreadySignedInWithContact', { contact }) : t('auth.alreadySignedIn')}\n`,
       )
       return await finishEarly(0, true)
     }
 
-    writeOut(zh ? '正在发起 DeepSeek 账号登录授权…\n' : 'Starting DeepSeek sign-in authorization...\n')
+    writeOut(`${t('auth.starting')}\n`)
     let lastLine = ''
     const flow = startAccountSignInFlow(engine, {
       ...(options.openUrl ? { openUrl: options.openUrl } : {}),
@@ -500,16 +463,13 @@ async function runAuthMode(
         if (line === lastLine) return
         lastLine = line
         writeOut(
-          zh
-            ? `登录进度：${formatAccountPhaseLabel(attempt.phase, locale)} (${attempt.phase})\n`
-            : `Sign-in progress: ${formatAccountPhaseLabel(attempt.phase, locale)} (${attempt.phase})\n`,
+          `${t('auth.progress', {
+            label: formatAccountPhaseLabel(attempt.phase, locale),
+            phase: attempt.phase,
+          })}\n`,
         )
         if (attempt.authorizeUrl) {
-          writeOut(
-            zh
-              ? `授权链接：${attempt.authorizeUrl}\n若浏览器未自动打开，请复制上方链接在浏览器中完成授权。\n`
-              : `Authorization link: ${attempt.authorizeUrl}\nIf the browser did not open, copy the link above and complete sign-in in your browser.\n`,
-          )
+          writeOut(`${t('auth.authorizeLink', { url: attempt.authorizeUrl })}\n`)
         }
       },
     })
@@ -519,25 +479,17 @@ async function runAuthMode(
     flow.dispose()
 
     if (finalState.status === 'credential-stored' || finalState.attempt?.phase === 'succeeded') {
-      writeOut(
-        zh
-          ? 'DeepSeek 账号登录成功，凭据已写入本机凭据库。\n'
-          : 'Signed in to DeepSeek; credentials were saved to the local credential store.\n',
-      )
+      writeOut(`${t('auth.success')}\n`)
       return await finishEarly(0, true)
     }
 
-    writeErr(
-      zh
-        ? `登录未完成：${formatAuthFailureReason(finalState, locale)}\n`
-        : `Sign-in did not complete: ${formatAuthFailureReason(finalState, locale)}\n`,
-    )
+    writeErr(`${t('auth.incomplete', { reason: formatAuthFailureReason(finalState, t) })}\n`)
     return await finishEarly(1, true)
   } catch (err) {
     activeFlow?.dispose()
     activeFlow = null
     const msg = err instanceof Error ? err.message : String(err)
-    writeErr(zh ? `dsc ${command} 失败：${msg}\n` : `dsc ${command} failed: ${msg}\n`)
+    writeErr(`${t('auth.commandFailed', { command, message: msg })}\n`)
     return await finishEarly(1, true)
   }
 }
@@ -545,7 +497,6 @@ async function runAuthMode(
 async function runSettingMode(
   config: LaunchConfig,
   options: RunCliOptions,
-  writeErr: (text: string) => void,
   attachHandlers: boolean,
   locale: UiLocale,
 ): Promise<RunCliResult> {
@@ -588,69 +539,50 @@ async function runSettingMode(
     resolveDone = r
   })
 
-  let closingPromise: Promise<void> | null = null
-  let fatalReported = false
   let settingAppRef: DshSettingApp | null = null
 
-  const removeSignalHandlers = (): void => {
-    if (!attachHandlers) return
-    process.off('SIGINT', onSigTerm)
-    process.off('SIGTERM', onSigTerm)
-    process.off('SIGHUP', onSigTerm)
-    process.off('uncaughtException', onFatal)
-    process.off('unhandledRejection', onFatal)
-  }
+  const lifecycle = new ManagedLifecycle({
+    mode: 'setting',
+    locale,
+    attachProcessHandlers: attachHandlers,
+  })
 
-  const closeAll = (): Promise<void> => {
-    if (closingPromise) return closingPromise
-    closingPromise = (async () => {
-      removeSignalHandlers()
+  const closeAll = (): Promise<void> =>
+    lifecycle.closeAll(async () => {
       try {
-        if (settingAppRef) {
-          await settingAppRef.dispose()
+        try {
+          if (settingAppRef) {
+            const app = settingAppRef
+            settingAppRef = null
+            await app.dispose()
+          }
+        } finally {
+          if (backend) {
+            await backend.shutdown()
+          } else if (activeSupervisor) {
+            await activeSupervisor.shutdown()
+          }
         }
       } finally {
-        if (backend) {
-          await backend.shutdown()
-        } else if (activeSupervisor) {
-          await activeSupervisor.shutdown()
-        }
+        resolveDone()
       }
-    })().finally(() => {
-      resolveDone()
     })
-    return closingPromise
-  }
 
-  const emergencyExit = (exitCode: number): void => {
-    removeSignalHandlers()
-    try {
-      activeSupervisor?.shutdownSync()
-    } catch {
-      // Best-effort emergency teardown
-    }
-    process.exit(exitCode)
-  }
-
-  const onSigTerm = (): void => {
-    emergencyExit(0)
-  }
-
-  const onFatal = (err: unknown): void => {
-    if (fatalReported) return
-    fatalReported = true
-    const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    writeFatalError(`\ndsc setting fatal error: ${msg}\n`)
-    emergencyExit(1)
-  }
-
-  if (attachHandlers) {
-    process.once('SIGINT', onSigTerm)
-    process.once('SIGTERM', onSigTerm)
-    process.once('SIGHUP', onSigTerm)
-    process.once('uncaughtException', onFatal)
-    process.once('unhandledRejection', onFatal)
-  }
+  lifecycle.attach({
+    onSignal: () => lifecycle.emergencyExit(0),
+    syncTeardown: () => {
+      try {
+        void settingAppRef?.dispose().catch(() => undefined)
+      } catch {
+        // Best-effort UI teardown before the synchronous backend reap.
+      }
+      try {
+        activeSupervisor?.shutdownSync()
+      } catch {
+        // Best-effort emergency teardown
+      }
+    },
+  })
 
   if (needsBackend) {
     const supervisor = new DshSupervisor({
@@ -664,44 +596,24 @@ async function runSettingMode(
     try {
       backend = await supervisor.start()
     } catch (err) {
-      removeSignalHandlers()
+      lifecycle.detach()
       throw err
     }
   }
 
-  const saveDefaults = (patch: SettingsDefaults): DshCliSettings => {
-    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
-    const next: DshCliSettings = {
-      ...current,
-      defaults: { ...(current.defaults ?? {}), ...patch },
-    }
-    saveUserSettings(config.configDir, next)
-    return next
-  }
+  const settingsOptions = legacyPrefsPath ? { legacyPrefsPath } : {}
+
+  const saveDefaults = (patch: SettingsDefaults): DshCliSettings =>
+    patchUserDefaults(config.configDir, patch, settingsOptions)
 
   const resetDefaultKey = (key: keyof SettingsDefaults): DshCliSettings =>
-    resetUserDefaultKey(config.configDir, key, { legacyPrefsPath })
+    resetUserDefaultKey(config.configDir, key, settingsOptions)
 
-  const saveAuxiliary = (patch: Partial<AuxiliarySettings>): DshCliSettings => {
-    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
-    const auxiliary: AuxiliarySettings = { ...(current.auxiliary ?? {}), ...patch }
-    const next: DshCliSettings = { ...current, version: 1 }
-    if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
-    else delete next.auxiliary
-    saveUserSettings(config.configDir, next)
-    return next
-  }
+  const saveAuxiliary = (patch: Partial<AuxiliarySettings>): DshCliSettings =>
+    patchUserAuxiliary(config.configDir, patch, settingsOptions)
 
-  const resetAuxiliaryModel = (): DshCliSettings => {
-    const current = loadUserSettings(config.configDir, { legacyPrefsPath }).settings
-    const auxiliary: AuxiliarySettings = { ...(current.auxiliary ?? {}) }
-    delete auxiliary.model
-    const next: DshCliSettings = { ...current, version: 1 }
-    if (Object.keys(auxiliary).length > 0) next.auxiliary = auxiliary
-    else delete next.auxiliary
-    saveUserSettings(config.configDir, next)
-    return next
-  }
+  const resetAuxiliaryModel = (): DshCliSettings =>
+    resetUserAuxiliaryModel(config.configDir, settingsOptions)
 
   const settingApp = new DshSettingApp({
     version: readCliVersion(),
@@ -720,15 +632,20 @@ async function runSettingMode(
     onResetDefaults: resetDefaultKey,
     onSaveAuxiliary: saveAuxiliary,
     onResetAuxiliaryModel: resetAuxiliaryModel,
-    onUpsertProvider: (id, spec) => upsertUserProvider(config.configDir, id, spec, { legacyPrefsPath }),
-    onRemoveProvider: (id) => removeUserProvider(config.configDir, id, { legacyPrefsPath }),
+    onUpsertProvider: (id, spec) => upsertUserProvider(config.configDir, id, spec, settingsOptions),
+    onRemoveProvider: (id) => removeUserProvider(config.configDir, id, settingsOptions),
     onRequestExit: async () => {
       await closeAll()
     },
   })
   settingAppRef = settingApp
 
-  await settingApp.start()
+  try {
+    await settingApp.start()
+  } catch (err) {
+    await closeAll().catch(() => undefined)
+    throw err
+  }
 
   return {
     exitCode: 0,
@@ -746,7 +663,7 @@ async function runAboutMode(
   options: RunCliOptions,
   writeOut: (text: string) => void,
   attachHandlers: boolean,
-  locale: 'zh' | 'en',
+  locale: UiLocale,
 ): Promise<RunCliResult> {
   const version = readCliVersion()
   const isTty =
@@ -772,82 +689,98 @@ async function runAboutMode(
   })
 
   let closed = false
-  let closingPromise: Promise<void> | null = null
   let controllerRef: AboutScreenController | null = null
   let backendRef: RunningBackend | null = null
   let activeSupervisor: DshSupervisor | null = null
-
-  const removeSignalHandlers = (): void => {
-    if (!attachHandlers) return
-    process.off('SIGINT', onSignal)
-    process.off('SIGTERM', onSignal)
-    process.off('SIGHUP', onSignal)
-  }
-
-  const closeAll = (): Promise<void> => {
-    if (closingPromise) return closingPromise
-    closed = true
-    closingPromise = (async () => {
-      removeSignalHandlers()
-      controllerRef?.dispose()
-      controllerRef = null
-      const backend = backendRef
-      backendRef = null
-      const supervisor = activeSupervisor
-      activeSupervisor = null
-      if (backend) {
-        await backend.shutdown().catch(() => undefined)
-      } else if (supervisor) {
-        await supervisor.shutdown().catch(() => undefined)
-      }
-    })().finally(() => {
-      resolveDone()
-    })
-    return closingPromise
-  }
-
-  const onSignal = (): void => {
-    removeSignalHandlers()
-    closed = true
-    try {
-      controllerRef?.dispose()
-    } catch {
-      // Best-effort UI teardown
-    }
-    controllerRef = null
+  let startPromise: Promise<RunningBackend | null> = Promise.resolve(null)
+  const takeBackend = (): RunningBackend | null => {
+    const backend = backendRef
     backendRef = null
-    try {
-      activeSupervisor?.shutdownSync()
-    } catch {
-      // Best-effort emergency teardown
-    }
-    process.exit(0)
+    return backend
   }
 
-  if (attachHandlers) {
-    process.once('SIGINT', onSignal)
-    process.once('SIGTERM', onSignal)
-    process.once('SIGHUP', onSignal)
-  }
+  const lifecycle = new ManagedLifecycle({
+    mode: 'about',
+    locale,
+    attachProcessHandlers: attachHandlers,
+  })
 
-  const terminal = options.terminal ?? new ProcessTerminal()
-  const controller = new AboutScreenController(terminal, {
-    version,
-    manageAltScreen: true,
-    env: options.env,
-    auth: createAboutAuthAdapter({
-      getEngine: () => backendRef?.engine ?? null,
-      initialState: 'probing',
-      closeLabel: 'Close',
-      locale,
-      ...(options.openUrl ? { openUrl: options.openUrl } : {}),
-    }),
-    onClose: () => {
-      void closeAll()
+  const closeAll = (): Promise<void> =>
+    lifecycle.closeAll(async () => {
+      closed = true
+      try {
+        try {
+          controllerRef?.dispose()
+          controllerRef = null
+        } catch {
+          // Best-effort UI teardown
+        }
+        const running = takeBackend()
+        if (running) {
+          await running.shutdown().catch(() => undefined)
+        } else {
+          const supervisor = activeSupervisor
+          if (supervisor) {
+            try {
+              supervisor.shutdownSync()
+            } catch {
+              // Best-effort abort of an in-flight startup
+            }
+            await startPromise.catch(() => null)
+            const late = takeBackend()
+            if (late) await late.shutdown().catch(() => undefined)
+            await supervisor.shutdown().catch(() => undefined)
+          }
+        }
+        activeSupervisor = null
+      } finally {
+        resolveDone()
+      }
+    })
+
+  lifecycle.attach({
+    onSignal: () => lifecycle.emergencyExit(0),
+    syncTeardown: () => {
+      closed = true
+      try {
+        controllerRef?.dispose()
+      } catch {
+        // Best-effort UI teardown
+      }
+      controllerRef = null
+      backendRef = null
+      try {
+        activeSupervisor?.shutdownSync()
+      } catch {
+        // Best-effort emergency teardown
+      }
     },
   })
-  controllerRef = controller
-  controller.open()
+
+  const terminal = options.terminal ?? new ProcessTerminal()
+  let controller: AboutScreenController
+  try {
+    controller = new AboutScreenController(terminal, {
+      version,
+      manageAltScreen: true,
+      env: options.env,
+      auth: createAboutAuthAdapter({
+        getEngine: () => backendRef?.engine ?? null,
+        initialState: 'probing',
+        closeLabel: 'Close',
+        locale,
+        ...(options.openUrl ? { openUrl: options.openUrl } : {}),
+      }),
+      onClose: () => {
+        void closeAll()
+      },
+    })
+    controllerRef = controller
+    controller.open()
+  } catch (err) {
+    await closeAll().catch(() => undefined)
+    throw err
+  }
 
   try {
     void probeCoreVersion(config.dshBin, { env: options.env }).then((coreVersion) => {
@@ -865,35 +798,37 @@ async function runAboutMode(
     })
     activeSupervisor = supervisor
 
-    void supervisor
+    startPromise = supervisor
       .start()
       .then(async (backend) => {
         if (closed) {
           await backend.shutdown().catch(() => undefined)
-          return
+          return null
         }
         backendRef = backend
-      if (backend.initResult.dshVersion) {
-        controller.setCoreVersion(backend.initResult.dshVersion)
-      }
-      try {
-        const state = await backend.engine.accountState({ includeDetails: false })
-        if (!closed && controller.isOpen) {
-          controller.setAuthState(mapAccountStatusToAboutPhase(state))
+        if (backend.initResult.dshVersion) {
+          controller.setCoreVersion(backend.initResult.dshVersion)
         }
-      } catch {
-        if (!closed && controller.isOpen) {
-          controller.setAuthState('unavailable')
+        try {
+          const state = await backend.engine.accountState({ includeDetails: false })
+          if (!closed && controller.isOpen) {
+            controller.setAuthState(mapAccountStatusToAboutPhase(state))
+          }
+        } catch {
+          if (!closed && controller.isOpen) {
+            controller.setAuthState('unavailable')
+          }
         }
-      }
-    })
+        return backend
+      })
       .catch(() => {
         if (!closed && controller.isOpen) {
           controller.setAuthState('unavailable')
         }
+        return null
       })
   } catch (err) {
-    await closeAll()
+    await closeAll().catch(() => undefined)
     throw err
   }
 
@@ -937,7 +872,7 @@ export async function runCli(
   const writeErr = options.stderr ?? ((text: string) => process.stderr.write(text))
   const attachHandlers = options.attachProcessHandlers ?? true
 
-  const config = parseCliArgs(argv, {
+  const { config, cliSelectionOverride: cliOverride } = parseCliArgsWithSelection(argv, {
     cwd: options.cwd,
     env: options.env,
     homedir: options.homedir,
@@ -962,6 +897,7 @@ export async function runCli(
     })
   let language = resolveLanguage()
   const locale = language.locale
+  const t = createCliCopy(locale)
 
   if (config.showHelp) {
     let helpText: string
@@ -1008,11 +944,7 @@ export async function runCli(
   if (config.completionCommand) {
     const shell = config.completionCommand.shell ?? detectCompletionShell(parseEnv)
     if (!shell) {
-      writeErr(
-        locale === 'zh'
-          ? '无法从 $SHELL 自动识别终端类型，请显式指定：dsc completion zsh | bash | fish\n'
-          : 'Could not detect shell from $SHELL; specify explicitly: dsc completion zsh | bash | fish\n',
-      )
+      writeErr(`${t('error.completion.detectShell')}\n`)
       return { exitCode: 1, earlyExit: true, config, done: Promise.resolve(), close: async () => {} }
     }
     writeOut(generateCompletionScript(shell))
@@ -1035,29 +967,18 @@ export async function runCli(
   }
 
   if (config.settingCommand) {
-    return runSettingMode(config, options, writeErr, attachHandlers, locale)
+    return runSettingMode(config, options, attachHandlers, locale)
   }
 
   const compiledMcp = compileProjectMcp(config.resolvedCwd, { agentsHome: config.agentsHome })
   const legacyPrefsPath = resolveEffectiveLegacyPrefsPath(config, parseEnv, options.homedir ?? os.homedir())
   const loadedProject = loadProjectConfig(config.resolvedCwd)
-  const cliProvider =
-    readLastFlagValue(argv, ['--provider']) ?? (parseEnv.DSH_CLI_PROVIDER?.trim() || undefined)
-  const cliModel =
-    readLastFlagValue(argv, ['--model', '-m']) ?? (parseEnv.DSH_CLI_MODEL?.trim() || undefined)
-  const cliEffort =
-    readLastFlagValue(argv, ['--effort', '-e']) ?? (parseEnv.DSH_CLI_EFFORT?.trim() || undefined)
-  const cliOverride: ModelSelectionOverride = {
-    ...(cliProvider !== undefined ? { provider: cliProvider } : {}),
-    ...(cliModel !== undefined ? { model: cliModel } : {}),
-    ...(cliEffort !== undefined ? { effort: cliEffort } : {}),
-  }
 
   const credentialsPath = path.join(config.dshHome, '.credentials.yaml')
   const preemptiveWebServer =
     Object.keys(config.providers ?? {}).length === 0 &&
     !config.customRoute &&
-    cliProvider === undefined &&
+    cliOverride.provider === undefined &&
     !fs.existsSync(credentialsPath)
 
   let activeConfig: LaunchConfig = config
@@ -1069,83 +990,72 @@ export async function runCli(
     resolveDone = r
   })
 
-  let closingPromise: Promise<void> | null = null
-  let fatalReported = false
   let appRef: DshTuiApp | null = null
   let onboardingAboutRef: AboutScreenController | null = null
 
-  const removeSignalHandlers = (): void => {
-    if (!attachHandlers) return
-    process.off('SIGINT', onSigTerm)
-    process.off('SIGTERM', onSigTerm)
-    process.off('SIGHUP', onSigTerm)
-    process.off('uncaughtException', onFatal)
-    process.off('unhandledRejection', onFatal)
-  }
+  const lifecycle = new ManagedLifecycle({
+    mode: 'chat',
+    locale,
+    attachProcessHandlers: attachHandlers,
+  })
 
-  const closeAll = (): Promise<void> => {
-    if (closingPromise) return closingPromise
-    closingPromise = (async () => {
-      removeSignalHandlers()
+  const closeAll = (): Promise<void> =>
+    lifecycle.closeAll(async () => {
+      try {
+        try {
+          if (onboardingAboutRef) {
+            onboardingAboutRef.dispose()
+            onboardingAboutRef = null
+          }
+          if (appRef) {
+            await appRef.dispose()
+          }
+        } finally {
+          if (activeBackend) {
+            await activeBackend.shutdown()
+          } else if (activeSupervisor) {
+            await activeSupervisor.shutdown()
+          }
+          activeBackend = null
+        }
+      } finally {
+        resolveDone()
+      }
+    })
+
+  // Signal/exit paths must kill the backend synchronously before returning
+  // to the event loop: terminal hangup can wedge libuv TTY teardown.
+  const currentSupervisor = (): DshSupervisor | null => activeSupervisor
+  lifecycle.attach({
+    onSignal: () => lifecycle.emergencyExit(0),
+    onFatal: () => {
+      try {
+        void appRef?.dispose().catch(() => undefined)
+      } catch {
+        // Best-effort UI teardown before the synchronous backend reap.
+      }
+    },
+    syncTeardown: () => {
       try {
         if (onboardingAboutRef) {
           onboardingAboutRef.dispose()
           onboardingAboutRef = null
         }
-        if (appRef) {
-          await appRef.dispose()
-        }
-      } finally {
-        if (activeBackend) {
-          await activeBackend.shutdown()
-        } else if (activeSupervisor) {
-          await activeSupervisor.shutdown()
-        }
-        activeBackend = null
+      } catch {
+        // Best-effort UI teardown
       }
-    })().finally(() => {
-      resolveDone()
-    })
-    return closingPromise
-  }
-
-  // Signal/exit paths must kill the backend synchronously before returning
-  // to the event loop: terminal hangup can wedge libuv TTY teardown.
-  const currentSupervisor = (): DshSupervisor | null => activeSupervisor
-  const emergencyExit = (exitCode: number): void => {
-    removeSignalHandlers()
-    try {
-      currentSupervisor()?.shutdownSync()
-    } catch {
-      // Best-effort emergency teardown
-    }
-    process.exit(exitCode)
-  }
-
-  const onSigTerm = (): void => {
-    emergencyExit(0)
-  }
-
-  const onFatal = (err: unknown): void => {
-    if (fatalReported) return
-    fatalReported = true
-    const msg = err instanceof Error ? err.stack ?? err.message : String(err)
-    writeFatalError(`\ndsc fatal error: ${msg}\n`)
-    try {
-      void appRef?.dispose().catch(() => undefined)
-    } catch {
-      // Best-effort UI teardown before the synchronous backend reap.
-    }
-    emergencyExit(1)
-  }
-
-  if (attachHandlers) {
-    process.once('SIGINT', onSigTerm)
-    process.once('SIGTERM', onSigTerm)
-    process.once('SIGHUP', onSigTerm)
-    process.once('uncaughtException', onFatal)
-    process.once('unhandledRejection', onFatal)
-  }
+      try {
+        void appRef?.dispose().catch(() => undefined)
+      } catch {
+        // Best-effort UI teardown before the synchronous backend reap.
+      }
+      try {
+        currentSupervisor()?.shutdownSync()
+      } catch {
+        // Best-effort emergency teardown
+      }
+    },
+  })
 
   const startBackend = async (enableWebServer: boolean): Promise<RunningBackend> => {
     const supervisor = new DshSupervisor({
@@ -1168,7 +1078,7 @@ export async function runCli(
       backend = await startBackend(preemptiveWebServer)
       activeBackend = backend
     } catch (err) {
-      removeSignalHandlers()
+      lifecycle.detach()
       const supervisor = currentSupervisor()
       if (supervisor) await supervisor.shutdown().catch(() => undefined)
       throw err
@@ -1219,23 +1129,8 @@ export async function runCli(
         options.isTty ??
         (options.terminal !== undefined || Boolean(process.stdin.isTTY && process.stdout.isTTY))
       if (!isTty) {
-        writeOut(
-          (locale === 'zh'
-            ? [
-                '当前尚未配置可用的模型服务，请先完成初始化：',
-                '  1. 登录 DeepSeek 账号：dsc login',
-                '  2. 或添加自定义模型服务商：dsc setting provider',
-                '',
-              ]
-            : [
-                'No usable model provider is configured yet. Get started:',
-                '  1. Sign in to DeepSeek: dsc login',
-                '  2. Or add a custom provider: dsc setting provider',
-                '',
-              ]
-          ).join('\n'),
-        )
-        removeSignalHandlers()
+        writeOut(`${t('onboarding.noProvider')}\n`)
+        lifecycle.detach()
         await backend.shutdown()
         activeBackend = null
         return { exitCode: 1, earlyExit: true, config: activeConfig, done: Promise.resolve(), close: async () => {} }
@@ -1310,6 +1205,7 @@ export async function runCli(
       userPatchRowIds: collectUserConfiguredAuxiliaryRowIds(activeConfig.dshHome),
       catalogProviders: backend.initResult.providers,
       primaryProvider: initialSession.status.provider,
+      locale,
     })
     const startupNotices = [...resolvedAuxiliary.warnings]
     const finalAuxiliaryRows = resolvedAuxiliary.rows
@@ -1322,7 +1218,7 @@ export async function runCli(
         .catch((): RuntimeApplyAuxiliaryResult => ({ applied: [], missing: diffRows.map((row) => row.id) }))
       const appliedIds = new Set(res.applied.filter((id) => !res.missing.includes(id)))
       if (res.missing.length > 0 || appliedIds.size < diffIds.size) {
-        const applyWarning = '部分辅助模型配置未能在当前运行环境生效，已保留原有设置'
+        const applyWarning = t('auxiliary.warning.applyIncomplete')
         if (!startupNotices.includes(applyWarning)) startupNotices.push(applyWarning)
       }
       const effectiveAppliedRows: Array<{ id: string; config: AuxiliaryRowConfig }> = [
@@ -1339,17 +1235,13 @@ export async function runCli(
         config: res.appliedRawConfigs?.[row.id] ?? row.config,
       }))
       try {
-        const patchPath = path.join(backend.runDir, 'runtime.patch.json')
-        const doc: unknown = JSON.parse(fs.readFileSync(patchPath, 'utf8'))
-        if (Array.isArray(doc)) {
-          const nextDoc = mergeAuxiliaryRowsIntoPatchDocument(doc, patchRows, managedIds)
-          const tmpPatchPath = path.join(backend.runDir, `.runtime.patch.json.${process.pid}.tmp`)
-          fs.writeFileSync(tmpPatchPath, `${JSON.stringify(nextDoc, null, 2)}\n`, { mode: 0o600 })
-          fs.chmodSync(tmpPatchPath, 0o600)
-          fs.renameSync(tmpPatchPath, patchPath)
-        }
+        updateRuntimePatchAuxiliaryRows(
+          path.join(backend.runDir, 'runtime.patch.json'),
+          patchRows,
+          managedIds,
+        )
       } catch {
-        const syncWarning = '辅助模型临时补丁文件同步失败，配置热重载时可能恢复初始值'
+        const syncWarning = t('auxiliary.warning.patchSyncFailed')
         if (!startupNotices.includes(syncWarning)) startupNotices.push(syncWarning)
       }
     }
@@ -1365,10 +1257,12 @@ export async function runCli(
       ...(options.env ? { env: options.env } : {}),
       ...(startupNotices.length > 0 ? { startupNotices } : {}),
       onSavePrefs: (prefs) => {
-        saveUserPrefs(activeConfig.configDir, prefs, {
-          ephemeral: activeConfig.ephemeral,
-          legacyPrefsPath: activeConfig.legacyPrefsPath,
-        })
+        if (activeConfig.ephemeral) return
+        patchUserDefaults(
+          activeConfig.configDir,
+          prefs,
+          activeConfig.legacyPrefsPath ? { legacyPrefsPath: activeConfig.legacyPrefsPath } : {},
+        )
       },
       onRequestExit: async () => {
         await closeAll()

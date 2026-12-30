@@ -17,7 +17,14 @@ import {
   type UiLocale,
 } from '../protocol/locale.js'
 import { CliArgError, formatHelpRows, readCliVersion } from './args.js'
+import { createCliCopy, type CliCopy } from './cli-copy.js'
+import {
+  cliOptionHelpRows,
+  cliOptionsForCommand,
+  getCliCommandSpec,
+} from './cli-spec.js'
 import { loadUserSettings } from './settings-store.js'
+import { parseYamlScalar, stripYamlComment } from './yaml-utils.js'
 
 export interface DshLocalePreference {
   sourcePath: string
@@ -44,49 +51,6 @@ interface ParsedLocaleEntry {
 interface EntryLine {
   indent: number
   content: string
-}
-
-function stripYamlComment(line: string): string {
-  let quote: "'" | '"' | undefined
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (quote === "'") {
-      if (ch === "'" && line[i + 1] === "'") i += 1
-      else if (ch === "'") quote = undefined
-      continue
-    }
-    if (quote === '"') {
-      if (ch === '\\') i += 1
-      else if (ch === '"') quote = undefined
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1] ?? ''))) {
-      return line.slice(0, i)
-    }
-  }
-  return line
-}
-
-function parseYamlScalar(raw: string): string | undefined {
-  const trimmed = raw.trim()
-  if (!trimmed) return undefined
-  if (trimmed === '~' || /^null$/i.test(trimmed)) return undefined
-  if (trimmed.startsWith("'")) {
-    if (!trimmed.endsWith("'") || trimmed.length < 2) return undefined
-    return trimmed.slice(1, -1).replace(/''/g, "'")
-  }
-  if (trimmed.startsWith('"')) {
-    if (!trimmed.endsWith('"') || trimmed.length < 2) return undefined
-    try {
-      const parsed: unknown = JSON.parse(trimmed)
-      return typeof parsed === 'string' ? parsed : undefined
-    } catch {
-      return trimmed.slice(1, -1)
-    }
-  }
-  return trimmed
 }
 
 function parseMappingLine(content: string): { key: string; value: string } | undefined {
@@ -399,35 +363,21 @@ export function resolveCliLanguage(options: {
   }
 }
 
-const OPTION_LABEL: Record<LanguagePreference, string> = {
-  auto: 'Auto',
-  zh: 'Chinese',
-  en: 'English',
-}
-
 const CLI_VALUE: Record<LanguagePreference, string> = {
   auto: 'auto',
   zh: 'chinese',
   en: 'english',
 }
 
-const LOCALE_LABEL: Record<UiLocale, { en: string; zh: string }> = {
-  zh: { en: 'Chinese', zh: '中文' },
-  en: { en: 'English', zh: '英文' },
-}
-
-function autoFollowsLine(state: ResolvedCliLanguage, locale: UiLocale): string {
-  const zh = locale === 'zh'
+function autoFollowsLine(state: ResolvedCliLanguage, t: CliCopy): string {
   const pref = state.dshPreference
   if (state.autoSource === 'dsh' && pref?.explicit && pref.locale) {
-    const raw = pref.raw ?? pref.locale
-    return zh
-      ? `Auto 来源：DSH 应用语言 (${raw}) — ${pref.sourcePath}`
-      : `Auto follows: DSH app language (${raw}) — ${pref.sourcePath}`
+    return t('language.status.autoDsh', {
+      raw: pref.raw ?? pref.locale,
+      path: pref.sourcePath,
+    })
   }
-  return zh
-    ? `Auto 来源：系统语言环境 (${state.systemLocale})`
-    : `Auto follows: System locale (${state.systemLocale})`
+  return t('language.status.autoSystem', { locale: state.systemLocale })
 }
 
 export function formatLanguageStatusText(
@@ -435,79 +385,74 @@ export function formatLanguageStatusText(
   options: { savedNow?: boolean } = {},
 ): string {
   const locale = state.locale
-  const zh = locale === 'zh'
-  const currentLine = zh
-    ? `当前语言：${LOCALE_LABEL[locale][locale]} (${locale})`
-    : `Current language: ${LOCALE_LABEL[locale][locale]} (${locale})`
-  const savedLine = zh
-    ? `已保存语言：${OPTION_LABEL[state.saved]}`
-    : `Saved language: ${OPTION_LABEL[state.saved]}`
+  const t = createCliCopy(locale)
+  const optionLabel: Record<LanguagePreference, string> = {
+    auto: t('language.option.auto'),
+    zh: t('language.option.zh'),
+    en: t('language.option.en'),
+  }
+  const currentLocaleLabel = locale === 'zh' ? t('language.locale.zh') : t('language.locale.en')
+  const currentLine = t('language.status.current', {
+    label: currentLocaleLabel,
+    locale,
+  })
+  const savedLine = t('language.status.saved', { label: optionLabel[state.saved] })
   const lines: string[] = []
   if (options.savedNow) {
-    lines.push(zh
-      ? `已保存语言：${OPTION_LABEL[state.saved]}`
-      : `Language saved: ${OPTION_LABEL[state.saved]}`)
+    lines.push(t('language.status.savedNow', { label: optionLabel[state.saved] }))
     lines.push(currentLine)
   } else {
     lines.push(currentLine)
     lines.push(savedLine)
   }
-  if (state.preference === 'auto') lines.push(autoFollowsLine(state, locale))
+  if (state.preference === 'auto') lines.push(autoFollowsLine(state, t))
   if (state.preferenceSource === 'cli') {
-    lines.push(zh
-      ? `临时覆盖：--language ${CLI_VALUE[state.preference]}`
-      : `Temporary override: --language ${CLI_VALUE[state.preference]}`)
+    lines.push(t('language.status.overrideCli', { value: CLI_VALUE[state.preference] }))
   } else if (state.preferenceSource === 'env') {
-    lines.push(zh
-      ? `临时覆盖：DSH_CLI_LANGUAGE=${CLI_VALUE[state.preference]}`
-      : `Temporary override: DSH_CLI_LANGUAGE=${CLI_VALUE[state.preference]}`)
+    lines.push(t('language.status.overrideEnv', { value: CLI_VALUE[state.preference] }))
   }
-  lines.push(zh ? '可选：Auto, Chinese, English' : 'Options: Auto, Chinese, English')
-  lines.push(zh
-    ? '切换：dsc language <auto|chinese|english>'
-    : 'Change: dsc language <auto|chinese|english>')
+  lines.push(t('language.status.options'))
+  lines.push(t('language.status.change'))
   return `${lines.join('\n')}\n`
 }
 
 export function formatLanguageHelpText(locale: UiLocale = 'en'): string {
   const version = readCliVersion()
-  const zh = locale === 'zh'
-  const row = (label: string, en: string, zhText: string) => ({
-    label,
-    description: zh ? zhText : en,
-  })
+  const t = createCliCopy(locale)
+  const modePositional = getCliCommandSpec('language').positionals?.[0]
+  const modeRows = (modePositional?.allowedValues ?? []).map((value) => ({
+    label: value,
+    description: modePositional?.valueDescriptionKeys?.[value]
+      ? t(modePositional.valueDescriptionKeys[value]!)
+      : value,
+  }))
+  const optionRows = cliOptionsForCommand('language').flatMap((option) =>
+    cliOptionHelpRows(option).map((row) => ({
+      label: row.label,
+      description: t(row.descriptionKey),
+    })),
+  )
   return [
-    zh ? `dsc language (v${version}) — 查看或保存界面语言` : `dsc language (v${version}) — Show or save the interface language`,
+    t('help.title.language', { version }),
     '',
-    zh ? '用法:' : 'Usage:',
+    t('heading.usage'),
     '  dsc language [mode] [options]',
     '  dsc --language <mode> <command>',
     '',
-    zh ? '示例:' : 'Examples:',
+    t('heading.examples'),
     '  dsc language',
     '  dsc language chinese',
     '  dsc language auto',
     '  dsc --language english --help',
     '',
-    zh ? '模式:' : 'Modes:',
-    ...formatHelpRows([
-      row('auto', 'Follow the DSH app language, then the system locale', '跟随 DSH 应用语言，否则跟随系统语言环境'),
-      row('chinese', 'Use Chinese', '使用中文'),
-      row('english', 'Use English', '使用英文'),
-    ]),
+    t('heading.modes'),
+    ...formatHelpRows(modeRows),
     '',
-    zh ? '选项:' : 'Options:',
-    ...formatHelpRows([
-      row('--language <mode>', 'Temporary override for this run: auto, chinese, english', '仅本次运行临时覆盖：auto、chinese、english'),
-      row('-h, --help', 'Show this help and exit', '显示此帮助信息并退出'),
-    ]),
+    t('heading.options'),
+    ...formatHelpRows(optionRows),
     '',
-    zh ? '说明:' : 'Notes:',
-    zh
-      ? '  保存的模式写入 $DSH_HOME/config/dsh-cli/settings.json。'
-      : '  Saved modes persist in $DSH_HOME/config/dsh-cli/settings.json.',
-    zh
-      ? '  --language 和 DSH_CLI_LANGUAGE 仅临时覆盖本次运行。'
-      : '  --language and DSH_CLI_LANGUAGE override this run only.',
+    t('heading.notes'),
+    t('help.language.note.saved'),
+    t('help.language.note.override'),
   ].join('\n')
 }

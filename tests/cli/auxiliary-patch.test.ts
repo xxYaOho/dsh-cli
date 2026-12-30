@@ -109,6 +109,7 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows,
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(fixed.warnings, [])
@@ -123,27 +124,34 @@ test('resolveFinalAuxiliaryRows expands fixed models self-contained and validate
     initialRows,
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   for (const key of [TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW]) {
     assert.deepEqual(byId(missingShared.rows, key), { model: 'primary' })
   }
-  assert.ok(missingShared.warnings.some((w) => w.includes('typo-model') && w.includes('已回退为主模型 (primary)')))
+  assert.ok(
+    missingShared.warnings.some((w) => w.includes('typo-model') && w.includes('fell back to the primary model (primary)')),
+  )
 
   const noPrimary = resolveFinalAuxiliaryRows({
     settings: { title: 'shared-m' },
     initialRows: planAuxiliaryRows({ settings: { title: 'shared-m' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.deepEqual(byId(noPrimary.rows, TITLE), { model: 'primary' })
-  assert.ok(noPrimary.warnings.some((w) => w.includes('shared-m') && w.includes('已回退为主模型 (primary)')))
+  assert.ok(
+    noPrimary.warnings.some((w) => w.includes('shared-m') && w.includes('fell back to the primary model (primary)')),
+  )
 
   const taskMissNotInheritShared = resolveFinalAuxiliaryRows({
     settings: { model: 'main-p/shared-m', title: 'p2/missing' },
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(taskMissNotInheritShared.rows, TITLE), { model: 'primary' })
@@ -156,6 +164,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   for (const key of [TITLE, TIMELINE, TRANSLATION, AUTO_REVIEW]) {
@@ -169,6 +178,7 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(auxInheritsFixed.rows, TITLE), { model: { provider: 'p2', model: 'm2' } })
@@ -179,18 +189,22 @@ test('resolveFinalAuxiliaryRows handles auto/auxiliary keywords, shared automati
     initialRows: planAuxiliaryRows({ settings: { title: 'auxiliary', autoReview: 'auxiliary' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(orphanAux.rows, TITLE), { model: 'primary' })
   assert.deepEqual(byId(orphanAux.rows, AUTO_REVIEW), { model: 'primary' })
   assert.equal(byId(orphanAux.rows, SHARED), undefined)
-  assert.ok(orphanAux.warnings.some((w) => w.includes('共享辅助模型未指定可用模型') && w.includes('(primary)')))
+  assert.ok(
+    orphanAux.warnings.some((w) => w.includes('shared auxiliary model') && w.includes('(primary)')),
+  )
 
   const primaryShared = resolveFinalAuxiliaryRows({
     settings: { model: 'primary' },
     initialRows: planAuxiliaryRows({ settings: { model: 'primary' }, userPatchRowIds: new Set() }),
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.equal(byId(primaryShared.rows, SHARED), undefined)
   assert.equal(byId(primaryShared.rows, TITLE)?.model, 'primary')
@@ -202,6 +216,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set([TITLE, TIMELINE]),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(handwritten.rows, [])
@@ -213,6 +228,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [{ id: TIMELINE, config: { model: 'primary' } }],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.deepEqual(byId(partialInheritance.rows, TIMELINE), { model: 'primary' })
   assert.equal(byId(partialInheritance.rows, TRANSLATION), undefined)
@@ -224,6 +240,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set([TITLE, TIMELINE]),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(explicitSharedOverridesHandwritten.rows, TITLE), { model: { provider: 'p2', model: 'm2' } })
@@ -240,6 +257,7 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
     primaryProvider: 'main-p',
   })
   assert.deepEqual(byId(effort.rows, TITLE), {
@@ -249,13 +267,14 @@ test('resolveFinalAuxiliaryRows protects handwritten rows, omits unconfigured op
   assert.deepEqual(byId(effort.rows, TIMELINE), { model: { provider: 'main-p', model: 'effortless' } })
   assert.deepEqual(byId(effort.rows, TRANSLATION), { model: 'primary' })
   assert.deepEqual(byId(effort.rows, AUTO_REVIEW), { model: { provider: 'p2', model: 'm2' } })
-  assert.ok(effort.warnings.some((w) => w.includes('reasoningEffort') && w.includes('已忽略')))
+  assert.ok(effort.warnings.some((w) => w.includes('reasoningEffort') && w.includes('was ignored')))
 
   const explicitPrimaryShared = resolveFinalAuxiliaryRows({
     settings: { model: 'primary', title: 'primary' },
     initialRows: [],
     userPatchRowIds: new Set(),
     catalogProviders: CATALOG,
+    locale: 'en',
   })
   assert.ok(!byId(explicitPrimaryShared.rows, SHARED))
 })
