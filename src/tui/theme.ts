@@ -51,6 +51,12 @@ export function paintTruecolor(text: string, options: Omit<SemanticStyleOptions,
 }
 
 export const BRAND_PRIMARY_HEX = '#3377ff'
+export const BRAND_BLUE_HEX = BRAND_PRIMARY_HEX
+export const BRAND_CYAN_HEX = '#58a6ff'
+export const EFFORT_MAX_HEX = '#c084fc'
+export const PLAN_PURPLE_HEX = EFFORT_MAX_HEX
+export const AUTO_AMBER_HEX = '#f0b429'
+export const WHITE_HEX = '#ffffff'
 
 export type AppAppearance = 'dark' | 'light'
 
@@ -124,16 +130,24 @@ export function paintRowBackground(line: string, bgAnsi: string): string {
   return `${bgAnsi}${withBg}${SGR_RESET}`
 }
 
+export function linearizeSrgbChannel(channel255: number): number {
+  const s = channel255 / 255
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+}
+
+export function srgbRelativeLuminance(color: RgbColor): number {
+  return (
+    0.2126 * linearizeSrgbChannel(color.r) +
+    0.7152 * linearizeSrgbChannel(color.g) +
+    0.0722 * linearizeSrgbChannel(color.b)
+  )
+}
+
 export function inferAppearanceFromBackground(
   background: RgbColor | undefined,
 ): AppAppearance | undefined {
   if (!background) return undefined
-  const channel = (value: number): number => {
-    const s = value / 255
-    return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
-  }
-  const luminance = 0.2126 * channel(background.r) + 0.7152 * channel(background.g) + 0.0722 * channel(background.b)
-  return luminance > 0.5 ? 'light' : 'dark'
+  return srgbRelativeLuminance(background) > 0.5 ? 'light' : 'dark'
 }
 
 export const semantic = {
@@ -147,7 +161,7 @@ export const semantic = {
   error: (s: string) => paint(s, { color: 1 }),
   muted: (s: string) => paint(s, { color: 8 }),
   bold: (s: string) => paint(s, { bold: true }),
-  cyanHex: (s: string) => paint(s, { color: '#58a6ff' }),
+  cyanHex: (s: string) => paint(s, { color: BRAND_CYAN_HEX }),
   userPrefix: (s: string) => paintTruecolor(s, { color: BRAND_PRIMARY_HEX, bold: true }),
   processMuted: (s: string) => paint(s, { color: 8 }),
 }
