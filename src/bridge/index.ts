@@ -2,16 +2,14 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { ProtocolError } from '../protocol/types.js'
 import type {
-  BridgeMethod,
-  BridgeMethodMap,
-  McpServerStatus,
+  BridgeHandlerMap,
   RuntimeInitParams,
   RuntimeInitResult,
-  RuntimeShutdownResult,
 } from '../protocol/types.js'
 import { ModelEffortPolicy } from '../protocol/model-effort-policy.js'
 import { NdjsonSocketServer } from '../protocol/ndjson.js'
 import { applyAuxiliaryRows } from './auxiliary-adapter.js'
+import { abortableDelay, mapMcpServers } from './bridge-utils.js'
 import { registerBundledSkills } from './bundled-skills.js'
 import { createControlAdapter, type ControlAdapter } from './control-adapter.js'
 import { getOptionalService, type DshContext, type DshLoader, type DshMcpManager } from './dsh-types.js'
@@ -98,20 +96,6 @@ function optionalService<T>(ctx: DshContext, key: string): T | undefined {
   return getOptionalService<T>(ctx, key)
 }
 
-function abortableDelay(ms: number, signal?: AbortSignal): Promise<void> {
-  if (ms <= 0 || signal?.aborted === true) return Promise.resolve()
-  return new Promise((resolve) => {
-    const timer = setTimeout(done, ms)
-    timer.unref?.()
-    function done(): void {
-      signal?.removeEventListener('abort', done)
-      clearTimeout(timer)
-      resolve()
-    }
-    signal?.addEventListener('abort', done, { once: true })
-  })
-}
-
 async function boundedRestart(manager: DshMcpManager, name: string, deadline: number): Promise<void> {
   const remaining = deadline - Date.now()
   if (remaining <= 0) return
@@ -162,11 +146,14 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
   }
 
   let control: ControlAdapter | undefined
+  const requireControl = (): ControlAdapter => {
+    if (control === undefined) throw new ProtocolError('BRIDGE_NOT_READY', 'Control adapter is not initialized')
+    return control
+  }
   const sessions = createSessionAdapter(ctx, {
     emit,
-    buildStatus: async (agent, session) => {
-      if (control === undefined) throw new ProtocolError('BRIDGE_NOT_READY', 'Control adapter is not initialized')
-      return control.buildStatus(agent, session)
+    buildStatus: async (agent, session, options) => {
+      return requireControl().buildStatus(agent, session, options)
     },
     listSkillsFor: async (agent, cwd) => {
       if (control === undefined) return []
@@ -205,19 +192,10 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
       await settleMcp(mcpManager, deadline)
     }
 
-    const catalog = await control.collectRuntimeCatalog()
-    const mcpServers: McpServerStatus[] = mcpManager === undefined
+    const catalog = await requireControl().collectRuntimeCatalog()
+    const mcpServers = mcpManager === undefined
       ? catalog.mcpServers
-      : mcpManager.list().map((entry) => {
-          const mapped: McpServerStatus = {
-            name: entry.name,
-            status: entry.status?.state ?? 'unknown',
-          }
-          if (entry.status?.toolCount !== undefined) mapped.toolCount = entry.status.toolCount
-          const error = entry.status?.lastError ?? entry.status?.reason
-          if (error !== undefined) mapped.lastError = error
-          return mapped
-        })
+      : mapMcpServers(mcpManager.list())
     return {
       ...catalog,
       routeSource: params.routeSource ?? catalog.routeSource,
@@ -229,94 +207,48 @@ export async function apply(ctx: DshContext, config: BridgeConfig): Promise<void
     }
   }
 
-  server.onRequest(async <M extends BridgeMethod>(
-    method: M,
-    params: BridgeMethodMap[M]['params'],
-  ): Promise<BridgeMethodMap[M]['result']> => {
-    switch (method) {
-      case 'runtime.init':
-        return await initRuntime(params as RuntimeInitParams) as BridgeMethodMap[M]['result']
-      case 'runtime.shutdown': {
-        const result: RuntimeShutdownResult = { ok: true }
-        setImmediate(() => process.kill(process.pid, 'SIGTERM'))
-        return result as BridgeMethodMap[M]['result']
-      }
-      case 'session.create':
-        return await sessions.create(params as BridgeMethodMap['session.create']['params']) as BridgeMethodMap[M]['result']
-      case 'session.list':
-        return await sessions.list() as BridgeMethodMap[M]['result']
-      case 'session.resume':
-        return await sessions.resume(params as BridgeMethodMap['session.resume']['params']) as BridgeMethodMap[M]['result']
-      case 'session.compact':
-        return await sessions.compact(params as BridgeMethodMap['session.compact']['params']) as BridgeMethodMap[M]['result']
-      case 'turn.send':
-        return await sessions.send(params as BridgeMethodMap['turn.send']['params']) as BridgeMethodMap[M]['result']
-      case 'turn.cancel':
-        return await sessions.cancel(params as BridgeMethodMap['turn.cancel']['params']) as BridgeMethodMap[M]['result']
-      case 'agent.send':
-        return await sessions.agentSend(params as BridgeMethodMap['agent.send']['params']) as BridgeMethodMap[M]['result']
-      case 'agent.interrupt':
-        return await sessions.agentInterrupt(params as BridgeMethodMap['agent.interrupt']['params']) as BridgeMethodMap[M]['result']
-      case 'approval.respond': {
-        const input = params as BridgeMethodMap['approval.respond']['params']
-        return await control.respondApproval(input.requestId, input.outcome) as BridgeMethodMap[M]['result']
-      }
-      case 'question.respond': {
-        const input = params as BridgeMethodMap['question.respond']['params']
-        return await control.respondQuestion(input.requestId, input.answer) as BridgeMethodMap[M]['result']
-      }
-      case 'config.setModel':
-        return await control.setModel(params as BridgeMethodMap['config.setModel']['params']) as BridgeMethodMap[M]['result']
-      case 'config.previewModelEfforts':
-        return control.previewModelEfforts(
-          params as BridgeMethodMap['config.previewModelEfforts']['params'],
-        ) as BridgeMethodMap[M]['result']
-      case 'config.setEffort':
-        return await control.setEffort(params as BridgeMethodMap['config.setEffort']['params']) as BridgeMethodMap[M]['result']
-      case 'config.setPermission':
-        return await control.setPermission(params as BridgeMethodMap['config.setPermission']['params']) as BridgeMethodMap[M]['result']
-      case 'config.setPlanMode':
-        return await control.setPlanMode(params as BridgeMethodMap['config.setPlanMode']['params']) as BridgeMethodMap[M]['result']
-      case 'worktree.list':
-        return await control.listWorktrees(params as BridgeMethodMap['worktree.list']['params']) as BridgeMethodMap[M]['result']
-      case 'worktree.action':
-        return await control.runWorktreeAction(params as BridgeMethodMap['worktree.action']['params']) as BridgeMethodMap[M]['result']
-      case 'mcp.status':
-        return await control.mcpStatus(params as BridgeMethodMap['mcp.status']['params']) as BridgeMethodMap[M]['result']
-      case 'credentials.describe':
-        return await control.describeCredentials(params as BridgeMethodMap['credentials.describe']['params']) as BridgeMethodMap[M]['result']
-      case 'credentials.set':
-        return await control.setCredential(params as BridgeMethodMap['credentials.set']['params']) as BridgeMethodMap[M]['result']
-      case 'account.state':
-        return await control.accountState(params as BridgeMethodMap['account.state']['params']) as BridgeMethodMap[M]['result']
-      case 'account.signIn':
-        return await control.accountSignIn(params as BridgeMethodMap['account.signIn']['params']) as BridgeMethodMap[M]['result']
-      case 'account.cancelSignIn':
-        return await control.accountCancelSignIn(params as BridgeMethodMap['account.cancelSignIn']['params']) as BridgeMethodMap[M]['result']
-      case 'account.signOut':
-        return await control.accountSignOut(params as BridgeMethodMap['account.signOut']['params']) as BridgeMethodMap[M]['result']
-      case 'provider.discoverModels':
-        return await control.discoverModels(params as BridgeMethodMap['provider.discoverModels']['params']) as BridgeMethodMap[M]['result']
-      case 'runtime.refreshProviders':
-        return await control.refreshProviders() as BridgeMethodMap[M]['result']
-      case 'runtime.applyAuxiliary':
-        return await applyAuxiliaryRows(
-          ctx,
-          params as BridgeMethodMap['runtime.applyAuxiliary']['params'],
-        ) as BridgeMethodMap[M]['result']
-      default: {
-        const unreachable: never = method
-        throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(unreachable)}`)
-      }
-    }
-  })
+  const handlers: BridgeHandlerMap = {
+    'runtime.init': (params) => initRuntime(params),
+    'runtime.shutdown': () => {
+      setImmediate(() => process.kill(process.pid, 'SIGTERM'))
+      return { ok: true }
+    },
+    'session.create': (params) => sessions.create(params),
+    'session.list': () => sessions.list(),
+    'session.resume': (params) => sessions.resume(params),
+    'session.compact': (params) => sessions.compact(params),
+    'turn.send': (params) => sessions.send(params),
+    'turn.cancel': (params) => sessions.cancel(params),
+    'agent.send': (params) => sessions.agentSend(params),
+    'agent.interrupt': (params) => sessions.agentInterrupt(params),
+    'approval.respond': (params) => requireControl().respondApproval(params.requestId, params.outcome),
+    'question.respond': (params) => requireControl().respondQuestion(params.requestId, params.answer),
+    'config.setModel': (params) => requireControl().setModel(params),
+    'config.previewModelEfforts': (params) => requireControl().previewModelEfforts(params),
+    'config.setEffort': (params) => requireControl().setEffort(params),
+    'config.setPermission': (params) => requireControl().setPermission(params),
+    'config.setPlanMode': (params) => requireControl().setPlanMode(params),
+    'worktree.list': (params) => requireControl().listWorktrees(params),
+    'worktree.action': (params) => requireControl().runWorktreeAction(params),
+    'mcp.status': (params) => requireControl().mcpStatus(params),
+    'credentials.describe': (params) => requireControl().describeCredentials(params),
+    'credentials.set': (params) => requireControl().setCredential(params),
+    'account.state': (params) => requireControl().accountState(params),
+    'account.signIn': (params) => requireControl().accountSignIn(params),
+    'account.cancelSignIn': (params) => requireControl().accountCancelSignIn(params),
+    'account.signOut': (params) => requireControl().accountSignOut(params),
+    'provider.discoverModels': (params) => requireControl().discoverModels(params),
+    'runtime.refreshProviders': () => requireControl().refreshProviders(),
+    'runtime.applyAuxiliary': (params) => applyAuxiliaryRows(ctx, params),
+  }
+  server.onRequestMap(handlers)
 
   let closed = false
   const cleanup = async (): Promise<void> => {
     if (closed) return
     closed = true
     disposeBundledSkills()
-    control.dispose()
+    control?.dispose()
     await sessions.dispose()
     await server.close()
   }
