@@ -113,11 +113,9 @@ async function createQuote(
 ): Promise<void> {
   setClipboard(quoteText)
   h.mt.emitInput('\x0c')
-  assert.equal(h.app.isQuoteModeActive, true)
-  h.app.editor.setText(comment)
-  h.mt.emitInput('\r')
-  await sleep(10)
-  assert.equal(h.app.isQuoteModeActive, false)
+  const text = h.app.editor.getText()
+  assert.ok(text.endsWith('[quote-1]\n') || text.includes('[quote-'), `unexpected draft after Ctrl+L: ${JSON.stringify(text)}`)
+  if (comment) h.app.editor.handleInput(comment)
 }
 
 test('DrawerController: Process-only overlay open/close shares AltScreen with paired frames and restores focus', () => {
@@ -224,7 +222,7 @@ test('DshTuiApp: open drawer reserves StatusBar and HintBar width inside the mai
   }
 })
 
-test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, inserts a draft block without sending, and prevents double-Enter', async () => {
+test('DshTuiApp: Ctrl+L / Kitty Cmd+L inserts an inline quote directly into the draft without a separate mode or sending', async () => {
   let clip = '这是助手的回复第一行'
   const h = await createAppHarness({
     driver: defaultDriver,
@@ -236,48 +234,30 @@ test('DshTuiApp: Ctrl+L / Kitty Cmd+L enters inline Quote Mode box, inserts a dr
 
     h.app.editor.setText('主屏草稿')
     h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteModeActive, true)
+    assert.equal(h.app.editor.getText(), '主屏草稿\n\n[quote-1]\n')
+    assert.deepEqual(h.app.editor.getCursor(), { line: 3, col: 0 })
     assert.equal(h.app.isSidebarOpen, false, 'Ctrl+L stays inline without switching screen')
-    const boxLines = h.app.editor.render(80).map((l) => stripTerminalSequences(l))
-    assert.ok(boxLines[0]?.startsWith('╭─') && boxLines[0]?.includes('Quote #1'), boxLines[0])
-    assert.ok(boxLines.some((l) => l.includes('这是助手的回复第一行')), boxLines.join('\n'))
-    assert.ok(boxLines[boxLines.length - 1]?.startsWith('╰'), boxLines[boxLines.length - 1])
+    const draftLines = h.app.editor.render(80).map((l) => stripTerminalSequences(l))
+    assert.ok(draftLines.some((l) => l.includes('[quote-1]') && l.includes('这是助手的回复第一行')), draftLines.join('\n'))
+    assert.equal(h.app.hintBar.getHint(), null, 'insertion adds no persistent hint')
+    assert.equal(h.engine.sentTurns.length, 1, 'quote insertion never sends the draft')
 
-    // 空输入按 Enter 退出 Quote Mode 且恢复主屏草稿，不插入也不发送
-    h.mt.emitInput('\r')
-    assert.equal(h.app.isQuoteModeActive, false)
-    assert.equal(h.app.editor.getText(), '主屏草稿')
-    assert.equal(h.engine.sentTurns.length, 1)
-
-    // Kitty Cmd+L 进入 Quote Mode 并写入评论，Enter 将引用写入主输入框，不进入对话
-    h.mt.emitInput('\x1b[108;9u')
-    assert.equal(h.app.isQuoteModeActive, true)
-    h.app.editor.setText('补充评论')
-    h.mt.emitInput('\r')
-    assert.equal(h.app.isQuoteModeActive, false)
+    h.app.editor.handleInput('补充评论')
     assert.equal(h.app.editor.getText(), '主屏草稿\n\n[quote-1]\n补充评论')
     assert.deepEqual(h.app.editor.getCursor(), { line: 3, col: 4 })
-    const editorPlain = h.app.editor.render(80).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(editorPlain.includes('[quote-1]') && editorPlain.includes('这是助手的回复第一行'), editorPlain)
-    assert.ok(editorPlain.includes('补充评论'), editorPlain)
-    assert.equal(h.engine.sentTurns.length, 1, 'Quote Mode Enter must not send to conversation')
 
-    // 紧接着连按 Enter（防连击冷却期内）也不会误发主屏草稿，且保留内联引用草稿
-    h.mt.emitInput('\r')
-    await sleep(30)
-    assert.equal(h.engine.sentTurns.length, 1, 'rapid double-Enter after Quote Mode does not fire turn')
-    assert.equal(h.app.editor.getText(), '主屏草稿\n\n[quote-1]\n补充评论')
-
-    const hintPlain = h.app.hintBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
-    assert.ok(hintPlain.includes('Inserted [quote-1]'), hintPlain)
-
-    // Esc 退出 Quote Mode
+    // There is no Quote Mode to cancel: Esc leaves the inline quote draft untouched.
     clip = '第二行内容'
-    h.mt.emitInput('\x1b[108;5u')
-    assert.equal(h.app.isQuoteModeActive, true)
     h.mt.emitInput('\x1b')
-    assert.equal(h.app.isQuoteModeActive, false)
     assert.equal(h.app.editor.getText(), '主屏草稿\n\n[quote-1]\n补充评论')
+
+    // Kitty Cmd+L appends the next quote directly at the end of the draft.
+    h.mt.emitInput('\x1b[108;9u')
+    assert.equal(h.app.editor.getText(), '主屏草稿\n\n[quote-1]\n补充评论\n\n[quote-2]\n')
+    assert.deepEqual(h.app.editor.getCursor(), { line: 6, col: 0 })
+    assert.equal(h.engine.sentTurns.length, 1)
+    const hintPlain = h.app.hintBar.render(100).map((l) => stripTerminalSequences(l)).join('\n')
+    assert.equal(hintPlain.includes('Inserted [quote-'), false, hintPlain)
 
     assert.equal(countOccurrences(h.startupAnsi, '\x1b[?1049h'), 1, 'main screen entered AltScreen once at startup')
     const ansi = h.allAnsi()
@@ -298,9 +278,7 @@ test('DshTuiApp: Shift+Right opens the Process drawer, Shift+Left closes it, and
     await waitFor(() => !h.app.isRunning && h.engine.sentTurns.length === 1, 2500, 'first turn done')
 
     h.mt.emitInput('\x0c')
-    h.app.editor.setText('补充评论')
-    h.mt.emitInput('\r')
-    await sleep(20)
+    h.app.editor.handleInput('补充评论')
     assert.equal(h.app.editor.getText(), '[quote-1]\n补充评论')
     const draftBefore = h.app.editor.getText()
 
@@ -325,7 +303,6 @@ test('DshTuiApp: Shift+Right opens the Process drawer, Shift+Left closes it, and
     assert.equal(countOccurrences(handoffAnsi, '\x1b[?2026h'), countOccurrences(handoffAnsi, '\x1b[?2026l'))
 
     // Inline quotes send from the composer with their mapping block, never duplicated Markdown.
-    await sleep(360)
     h.mt.emitInput('\r')
     await waitFor(() => h.engine.sentTurns.length === 2 && !h.app.isRunning, 2500, 'quote turn submitted')
     const sent = h.engine.sentTurns[1]?.text ?? ''
@@ -352,7 +329,6 @@ test('DshTuiApp: /status keeps inline quote drafts; /new /clear /mode /resume cl
   })
   try {
     await createQuote(h, (text) => (clip = text), '保留引用', '保留评论')
-    await sleep(360)
     await h.app.submitPrompt('/status')
     assert.equal(h.app.editor.getText(), '[quote-1]\n保留评论', '/status keeps draft')
     assert.equal(h.engine.sentTurns.length, 0)
@@ -360,18 +336,15 @@ test('DshTuiApp: /status keeps inline quote drafts; /new /clear /mode /resume cl
     await h.app.submitPrompt('/new')
     assert.equal(h.app.editor.getText(), '', '/new clears draft')
     await createQuote(h, (text) => (clip = text), '待清引用', '待清评论')
-    await sleep(360)
     assert.ok(h.app.editor.getText().startsWith('[quote-1]'), 'new session restarts quote numbering')
     await h.app.submitPrompt('/clear')
     assert.equal(h.app.editor.getText(), '', '/clear clears draft')
 
     await createQuote(h, (text) => (clip = text), '模式引用', '模式评论')
-    await sleep(360)
     await h.app.submitPrompt('/mode chat')
     assert.equal(h.app.editor.getText(), '', '/mode switch clears draft')
 
     await createQuote(h, (text) => (clip = text), '恢复前引用', '恢复评论')
-    await sleep(360)
     await h.app.submitPrompt('/resume resume-me')
     assert.equal(h.app.editor.getText(), '', '/resume clears draft')
     assert.equal(h.app.sessionId, 'resume-me')
@@ -455,11 +428,11 @@ test('DshTuiApp: main-screen selection Ctrl+L beats clipboard, clears selection,
     assert.equal(countOccurrences(nativeH.mt.consumeWrites(), '\x1b]52;c;'), 0, 'native clipboard success sends no OSC 52')
 
     nativeH.mt.emitInput('\x0c')
-    assert.equal(nativeH.app.isQuoteModeActive, true)
-    assert.equal(nativeH.app.editor.getQuoteMode()?.quoteText, 'MainQuoteSelect42')
-    assert.equal(nativeH.app.editor.getQuoteMode()?.source, 'session')
+    assert.equal(nativeH.app.editor.getText(), '[quote-1]\n')
     assert.equal(nativeH.app.tui.readActiveSelectionText(), null, 'active main-screen selection cleared on Ctrl+L')
     assert.equal(clipboardReads, 0, 'readClipboard skipped when active selection exists')
+    assert.equal(nativeH.app.hintBar.getHint(), null, 'direct insertion adds no hint')
+    nativeH.app.tui.renderNow()
     await nativeH.app.dispose()
   } finally {
     await nativeH.app.dispose()
@@ -489,14 +462,18 @@ test('DshTuiApp: main-screen selection Ctrl+L beats clipboard, clears selection,
   }
 })
 
-test('DshTuiApp: clipboard quote truncation is surfaced in status bar hint (T6)', async () => {
+test('DshTuiApp: clipboard quote truncation is surfaced and cleared when all inline quotes are deleted (T6)', async () => {
   const longClip = 'q'.repeat(8050)
   const h = await createAppHarness({ readClipboard: () => longClip, locale: 'zh' })
   try {
     h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteModeActive, true)
+    assert.equal(h.app.editor.getText(), '[quote-1]\n')
     const hintPlain = h.app.hintBar.render(120).map((l) => stripTerminalSequences(l)).join('\n')
     assert.ok(hintPlain.includes('截断') && hintPlain.includes('8000'), `expected truncation hint, got:\n${hintPlain}`)
+    h.app.editor.setCursorPosition(0, 9)
+    h.app.editor.handleInput('\x7f')
+    assert.equal(h.app.editor.getText(), '')
+    assert.equal(h.app.hintBar.getHint(), null, 'deleting the last quote clears its truncation hint')
   } finally {
     await h.app.dispose()
   }

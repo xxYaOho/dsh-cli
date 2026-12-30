@@ -446,7 +446,7 @@ test('undoing a paste removes the placeholder without revealing the raw path aga
   }
 })
 
-test('history recall and quote-mode draft restore keep placeholders consistent with session numbering', async () => {
+test('history recall and unavailable quote capture keep placeholders consistent with session numbering', async () => {
   const fixture = makeFixture()
   const escapedShot = fixture.shot.replace(/ /g, '\\ ')
   const h = await createHarness({ root: fixture.root })
@@ -471,11 +471,9 @@ test('history recall and quote-mode draft restore keep placeholders consistent w
     h.app.editor.handleInput(`\x1b[200~再看 ${fixture.second}\x1b[201~`)
     assert.equal(h.app.editor.getText(), '再看 [image-2]')
     h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteModeActive, true)
-    assert.equal(h.app.editor.getText(), '')
-    h.mt.emitInput('\r')
-    assert.equal(h.app.isQuoteModeActive, false)
-    assert.equal(h.app.editor.getText(), '再看 [image-2]', 'quote-mode exit restores the placeholder draft')
+    assert.equal(h.app.editor.getText(), '再看 [image-2]', 'unavailable quote capture leaves the placeholder draft intact')
+    const quoteHint = h.app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(quoteHint.includes('Copy text first'), quoteHint)
     h.app.editor.handleInput('\r')
     await waitFor(() => h.engine.sentTurns.length === 3 && !h.app.isRunning, 2000, 'restored draft sent')
     const restored = h.engine.sentTurns[2] as TurnSendParams

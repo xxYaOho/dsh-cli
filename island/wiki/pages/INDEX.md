@@ -15,7 +15,7 @@
 
 ## TUI 架构
 
-- [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) | 3k | 主屏 TuiAltScreen 独立滚动区与固定底栏（取代原 Inline 前提）、40ms 流式合帧与顺序屏障、划词直达 Quote Mode 与内联引用、满高 Process 抽屉 overlay 与主列底栏预留、`/about` 共享 AltScreen 零闪回及同步退屏兜底 | tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer
+- [主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同](inline-tui-alternate-screen-coexistence.md) | 3k | 主屏 TuiAltScreen 独立滚动区与固定底栏（取代原 Inline 前提）、40ms 流式合帧与顺序屏障、划词直达内联引用占位、满高 Process 抽屉 overlay 与主列底栏预留、`/about` 共享 AltScreen 零闪回及同步退屏兜底 | tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer
 - [Alternate Screen 切换与终端协议避坑](alternate-screen-terminal-pitfalls.md) | 2k | 总结 DEC 2026 闭合序列、后台渲染静音、Ctrl+L/Cmd+L 差异与退出恢复顺序 | tui, ansi, dec2026, mouse, pitfall
 - [Codex 风格过程折叠、历史保真与连续相位浪花架构](tui-process-folding-and-continuous-wave.md) | 2k | 主屏 1 行阶段汇总与过程区零空行、方案 B 历史时序回填、`/about` 冻结双缓冲防清屏与抽屉 overlay 实时渲染、连续相位拍岸浪花与 3s 滞回、2 层固定状态栏与主列预留 | tui, codex, folding, wave-motion, process-inspector, history, status-bar
 - [pi-tui Kitty Key Release 穿透与 DSH 审批静默崩溃避坑](pi-tui-kitty-release-and-approval-crash-pitfalls.md) | 1k | Ghostty/Kitty Flag 2 松手事件穿透根因与全入口拦截、DSH 多语言 displayReason 崩溃与 onFatal 竞态吞报错解法 | tui, pi-tui, kitty, key-release, approval, dsh, onfatal, pitfall

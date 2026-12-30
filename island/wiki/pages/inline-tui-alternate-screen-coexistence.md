@@ -26,7 +26,7 @@ context: 3
 - 主屏实例为 `DshAltScreenTui`（继承 `@earendil-works/pi-tui` `TuiAltScreen`，定义于 `src/tui/alt-screen-tui.ts`），配置 `mouse: true`、`copyOnSelect: true`、`wheelScrollLines: 'auto'` 与 `scrollToEndIndicator`。
 - 布局根为 `VStack`（`src/tui/app.ts`）：
   - 上方 `ScrollView(transcript, { follow: 'end', primary: true, scrollbar: 'auto' })`，`grow: 1, shrink: 1, minSize: 1`，占据剩余全部高度；用户向上滚动即自动暂停跟底，底部显示轻量回底提示（`renderScrollToEndIndicator()`），后台流式输出不改动当前 `scrollTop`。
-  - 下方 `bottomDock`（`LiveActivityBar` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `HintBar` 提示行 + `DshEditor` 输入框/Quote Mode + `StatusBar` 固定两层状态栏，窄屏或卡片态降级一行），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置；抽屉打开且非 full-window 时底栏经右侧 inset 只占主视图列宽。
+  - 下方 `bottomDock`（`LiveActivityBar` 活动浪花 + `InlineCardSlot` 审批/问卷卡片 + `HintBar` 提示行 + `DshEditor` 输入框（内联引用占位）+ `StatusBar` 固定两层状态栏，窄屏或卡片态降级一行），`grow: 0, shrink: 0`，物理钉在视口末行，任何滚动与上滚阅读都不影响底栏位置；抽屉打开且非 full-window 时底栏经右侧 inset 只占主视图列宽。
 - 退出 `dsc` 使用 `tui.stop({ preserveScreen: true })` 直接离开 Alternate Screen（`\x1b[?1049l`），保持原 shell 画面干净，不把对话文本倾倒回主屏 scrollback。
 
 ### 2. 40ms 流式合帧节流与统一顺序屏障
@@ -34,11 +34,11 @@ context: 3
 - `StreamCoalescer`（`src/tui/stream-coalescer.ts`）默认窗口 `40ms`（约 25fps），合并窗口内 `assistant-delta` 为单次写入，定时器 `unref()` 不阻塞进程退出。
 - **统一顺序屏障优于事件黑名单**：在 `DshTuiApp` 中，所有非 `assistant-delta` 的主屏/transcript 写入（`dispatchMainOp` 过程/卡片/通知、`transcript.append*`、回合结束 `finishAssistantSegment`、本地取消或发送失败回退、断连、运行中斜杠命令、进入副屏）以及 `DshAltScreenTui.onBeforeRender`（挂在 `renderNow()` 前，不在 16ms `doRender` 循环内）一律先同步 `streamCoalescer.flushNow()`，保证先后顺序与零丢字。
 
-### 3. 主屏划词复制与 `Ctrl+L` Quote Mode 直达
+### 3. 主屏划词复制与 `Ctrl+L` 内联引用直达
 
 - 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
-- 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
-- 引用统一在输入框内联完成，不再经侧栏查看或批量发送（2026-12-30 起 `Quotes` tab 与 `QuoteStore` 归档）；原文与来源行在对话流中按 `Ctrl+O` 展开，`TranscriptContainer.findQuoteLine()` 在创建引用时记录 `sourceLine` 并随 `[quote-map]` 发送。侧栏抽屉经 `Shift+→` 打开：`DrawerController` + `SidebarPanel`（顶部 `Esc 关闭` 键帽与 `Process` 单标签，仅关闭区可点击，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', nonCapturing: true })` 合成在主视图之上，满高覆盖右侧一列并延伸到终端底行，不 suspend 主屏、不挤压 layout root；主视图 `StatusBar`/`HintBar` 通过 `getRightInset` 只占左侧主列。`f` 切 full-window（`top-left` + `100%` + margin 0）。触发键判定 `isQuoteTriggerKey()` 与 `!` Shell 草稿拦截 `isShellCommandDraft()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
+- 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `insertQuoteFromSource()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接把 `[quote-N]` 占位块追加到输入框末尾、把光标定位到评论行并清除选区防误复用；为空时回退系统剪贴板 `readSystemClipboard()`（与 `lastQuotedClipboard` 去重）；无可用文本时仅显示临时提示。`Ctrl+P`/`Ctrl+N` 经 `insertQuoteFromHistorySnippet()` 直接拾取/切换历史助手段落，不再有独立 Quote Mode 与包裹框。
+- 引用统一在输入框内联完成，不再经侧栏查看或批量发送（2026-12-30 起 `Quotes` tab 与 `QuoteStore` 归档）；编号每轮从 1 开始、同轮插话经 `activeTurnQuoteIndexes` 顺延避让并在下一轮重置，历史召回按轮映射恢复。原文与来源行在对话流中按 `Ctrl+O` 展开，`TranscriptContainer.findQuoteLine()` 在创建引用时记录 `sourceLine` 并随 `[quote-map]` 发送。侧栏抽屉经 `Shift+→` 打开：`DrawerController` + `SidebarPanel`（顶部 `Esc 关闭` 键帽与 `Process` 单标签，仅关闭区可点击，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', nonCapturing: true })` 合成在主视图之上，满高覆盖右侧一列并延伸到终端底行，不 suspend 主屏、不挤压 layout root；主视图 `StatusBar`/`HintBar` 通过 `getRightInset` 只占左侧主列。`f` 切 full-window（`top-left` + `100%` + margin 0）。触发键判定 `isQuoteTriggerKey()` 与 `!` Shell 草稿拦截 `isShellCommandDraft()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
 
 ### 4. 抽屉为 overlay，仅 `/about` 副屏共享同一 Alternate Screen
 

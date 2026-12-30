@@ -30,7 +30,7 @@ context: 2
   - drawer Process：紧凑速览（只对有节点的 turn 出带 `…` 截断的 Turn 头、节点无状态图标/字段标签、空 thinking/assistant 显示 `(empty)`、diff 截断），保留 `e`/`c` 全展/收。
   - zoom Process：沿用原全屏详单预算（`Process Inspector` 头与提示行、遍历全部 turns 含空 `steps` 的 `(no process nodes)`、字段标签 `status:`/`argumentsJson:`/`summary:`/`error:`/`diff:`、`(未记录)`/`(empty)` 占位、完整 Diff 不截断、子代理输出与工具状态）。
   - 键位统一：`f` 切换 zoom；`Esc`/`Shift+←` 关闭整个抽屉；`q` 与 `Ctrl+T` 均不再绑定；`[`/`]`/`1`/`2` 与左右方向不再用于切页；`Ctrl+C` 交回主屏语义（运行中取消本轮、空闲双击退出），不关闭抽屉。
-- 输入路由：`DshTuiApp.handleKeyPriority`（`addInputListener`）先处理 `Shift+→`/`Shift+←`/Esc/Ctrl+C 等全局键，再交给聚焦组件。`Shift+→`：抽屉关闭则打开；已打开未聚焦则聚焦（先关闭选择器浮层）；已聚焦无操作。抽屉只打开 `Process` 单页，`SidebarPanel.open()` 每次重置过程焦点与滚动。Esc 链：Quote Mode → 选择器浮层（`activeOverlay`）→ 聚焦抽屉 → 其它浮层 → 补全/问卷编辑 → 审批/问卷卡 → 运行中取消。审批卡到达时照常抢焦点；卡关闭后 `InlineCardSlot` 动态焦点目标把焦点还给打开中的抽屉，否则还编辑器。
+- 输入路由：`DshTuiApp.handleKeyPriority`（`addInputListener`）先处理 `Shift+→`/`Shift+←`/Esc/Ctrl+C 等全局键，再交给聚焦组件。`Shift+→`：抽屉关闭则打开；已打开未聚焦则聚焦（先关闭选择器浮层）；已聚焦无操作。抽屉只打开 `Process` 单页，`SidebarPanel.open()` 每次重置过程焦点与滚动。Esc 链：选择器浮层（`activeOverlay`）→ 聚焦抽屉 → 其它浮层 → 补全/问卷编辑 → 审批/问卷卡 → 运行中取消；Quote Mode 已移除，Esc 保留内联引用草稿。审批卡到达时照常抢焦点；卡关闭后 `InlineCardSlot` 动态焦点目标把焦点还给打开中的抽屉，否则还编辑器。
 - 性能硬约束：pi-tui 每帧对可见 overlay 调 `render(width)`。Panel 用脏标记缓存（键：宽度、高度、zoomed、focused；数据/滚动/焦点变化才重建），未变化时返回缓存行数组；流式期间由 app 末尾 `drawer.markDirty()` 显式失效。
 
 ## 视觉与主题

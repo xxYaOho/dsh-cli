@@ -669,6 +669,10 @@ export class TranscriptContainer extends Container {
     this.invalidate()
   }
 
+  hasQuoteBlocks(): boolean {
+    return this.userQuoteBlocks.size > 0
+  }
+
   removeLogical(view: Component): boolean {
     const index = this.logicalEntries.findIndex((entry) => entry.view === view)
     if (index === -1) return false

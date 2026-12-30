@@ -16,15 +16,12 @@ import {
   type TUI,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
-import type { QuoteCaptureSource } from './clipboard.js'
 import type { ImagePathRewriteResult } from './image-input.js'
 import { BUILTINS, getBuiltinDescriptions, isShellCommandDraft } from './input-parser.js'
-import { getQuoteCopy, quotePreviewLine } from './quote-copy.js'
+import { quotePreviewLine } from './quote-copy.js'
 import { quoteHeaderIndex } from './quote-draft.js'
 import {
-  BRAND_PRIMARY_HEX,
   akiraMagenta,
-  paint,
   paintTruecolor,
   semantic,
   type AppAppearance,
@@ -86,6 +83,8 @@ interface EditorLayoutLine {
 
 interface EditorInternals {
   state: { lines: string[]; cursorLine: number; cursorCol: number }
+  historyIndex: number
+  navigateHistory(direction: number): void
   autocompleteList?: { getSelectedItem(): SelectableItemLike | null }
   renderedAutocompleteHeight: number
   preferredVisualCol: number | null
@@ -328,13 +327,6 @@ export interface DshEditorOptions extends EditorOptions {
   getQuoteText?: (index: number) => string | undefined
 }
 
-export interface QuoteEditorMode {
-  quoteText: string
-  source: QuoteCaptureSource
-  nextId: number
-  reusedLastClipboard?: boolean
-}
-
 const PLACEHOLDER_TOKEN_RE = /\[(?:image|quote)-[1-9]\d*\]/g
 
 function mergePlaceholderSegments(
@@ -386,9 +378,6 @@ function mapCursorOffsetThroughImageEdits(
   return mapped
 }
 
-// 使用 DSH CLI 品牌主色调 (#3377ff) + 终端默认背景 + 反色，浅色/深色终端一致清晰
-const QUOTE_PRIMARY_HEX = BRAND_PRIMARY_HEX
-
 function padVisibleRight(str: string, width: number): string {
   if (width <= 0) return ''
   const clipped = visibleWidth(str) > width ? truncateToWidth(str, width, '') : str
@@ -400,12 +389,13 @@ export class DshEditor extends Editor {
   private maxEditorRows: number
   private maxAutocompleteRows: number
   private maxTotalRows: number
-  private quoteMode: QuoteEditorMode | null = null
   private shellFrameAppearance: AppAppearance
   private readonly rewriteImagePaths?: (text: string) => ImagePathRewriteResult
   private readonly getQuoteText?: (index: number) => string | undefined
   private readonly locale: UiLocale
   onBeforeRender?: () => void
+  /** Notified after up/down history navigation with the resulting text and browsing state. */
+  onHistoryNavigate?: (text: string, browsing: boolean, wasBrowsing: boolean) => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
@@ -422,6 +412,12 @@ export class DshEditor extends Editor {
     const baseLayoutText = internals.layoutText.bind(this)
     internals.layoutText = (contentWidth) =>
       this.decorateQuoteLayoutLines(baseLayoutText(contentWidth), contentWidth)
+    const baseNavigateHistory = internals.navigateHistory.bind(this)
+    internals.navigateHistory = (direction) => {
+      const wasBrowsing = internals.historyIndex > -1
+      baseNavigateHistory(direction)
+      this.onHistoryNavigate?.(this.getText(), internals.historyIndex > -1, wasBrowsing)
+    }
   }
 
   override handleInput(data: string): void {
@@ -578,7 +574,7 @@ export class DshEditor extends Editor {
   }
 
   private rewriteImagePlaceholdersInState(): void {
-    if (this.rewriteImagePaths === undefined || this.quoteMode !== null) return
+    if (this.rewriteImagePaths === undefined) return
     const before = this.getText()
     if (before.length === 0) return
     const result = this.rewriteImagePaths(before)
@@ -607,21 +603,8 @@ export class DshEditor extends Editor {
     this.tui.requestRender()
   }
 
-  setQuoteMode(mode: QuoteEditorMode | null): void {
-    this.quoteMode = mode
-  }
-
-  getQuoteMode(): QuoteEditorMode | null {
-    return this.quoteMode
-  }
-
-  isQuoteMode(): boolean {
-    return this.quoteMode !== null
-  }
-
-  /** True when the editor draft is a local `!` shell command (Quote Mode takes precedence). */
+  /** True when the editor draft is a local `!` shell command. */
   isShellInputMode(): boolean {
-    if (this.quoteMode !== null) return false
     return isShellCommandDraft(this.getText())
   }
 
@@ -735,98 +718,10 @@ export class DshEditor extends Editor {
     return result.map((l) => truncateToWidth(l, w, ''))
   }
 
-  private renderQuoteBox(width: number): string[] {
-    const mode = this.quoteMode!
-    const copy = getQuoteCopy(this.locale)
-    const w = Math.max(1, Math.floor(width))
-    const border = (s: string) => paintTruecolor(s, { color: QUOTE_PRIMARY_HEX })
-    const innerW = Math.max(1, w - 2)
-    const bodyLimit = Math.min(this.maxEditorRows, this.maxTotalRows)
-
-    const sourceTag =
-      mode.source === 'clipboard'
-        ? copy('quoteBoxSourceClipboard')
-        : mode.source === 'snippet'
-          ? copy('quoteBoxSourceSnippet')
-          : mode.source === 'empty'
-            ? copy('quoteBoxSourceEmpty')
-            : ''
-    const titleRaw = ` Quote #${mode.nextId}${sourceTag} `
-    const titleFitted = truncateToWidth(titleRaw, Math.max(1, innerW - 2), '…')
-    const titleStyled = paintTruecolor(titleFitted, {
-      color: QUOTE_PRIMARY_HEX,
-      bold: true,
-      inverse: true,
-    })
-    const topRightDashes = Math.max(0, innerW - 1 - visibleWidth(titleFitted))
-    const topLine = `${border('╭─')}${titleStyled}${border(`${'─'.repeat(topRightDashes)}╮`)}`
-
-    const footerRaw =
-      w >= 48
-        ? copy('quoteBoxFooterWide')
-        : w >= 30
-          ? copy('quoteBoxFooterNarrow')
-          : ''
-    const footerFitted = footerRaw ? truncateToWidth(footerRaw, Math.max(0, innerW - 2), '') : ''
-    const footerW = visibleWidth(footerFitted)
-    const bottomLeftDashes = Math.max(0, innerW - footerW - (footerW > 0 ? 1 : 0))
-    const bottomLine =
-      footerW > 0
-        ? `${border(`╰${'─'.repeat(bottomLeftDashes)}`)}${paint(footerFitted, { color: 8 })}${border('─╯')}`
-        : `${border(`╰${'─'.repeat(innerW)}╯`)}`
-
-    if (bodyLimit <= 1) return [truncateToWidth(topLine, w, '')]
-    if (bodyLimit === 2) return [truncateToWidth(topLine, w, ''), truncateToWidth(bottomLine, w, '')]
-
-    const all = [...super.render(innerW)]
-    const autoCount = this.isShowingAutocomplete()
-      ? Math.max(0, Math.min(this.internals.renderedAutocompleteHeight, all.length))
-      : 0
-    const rawBody = autoCount > 0 ? all.slice(0, all.length - autoCount) : all
-    const editorInner = rawBody.length >= 2 ? rawBody.slice(1, -1) : rawBody
-
-    const previewLines: string[] = []
-    const previewBudget = Math.max(1, innerW - 4)
-    if (mode.quoteText.trim().length > 0) {
-      const compact = mode.quoteText.replace(/\s+/g, ' ').trim()
-      const bar = paintTruecolor('▌', { color: QUOTE_PRIMARY_HEX })
-      const previewText = paint(truncateToWidth(compact, previewBudget, '…'), { color: 8 })
-      previewLines.push(` ${bar} ${previewText}`)
-    } else {
-      const hint = mode.reusedLastClipboard
-        ? copy('quoteBoxReusedHint')
-        : copy('quoteBoxEmptyHint')
-      const bar = paintTruecolor('▌', { color: QUOTE_PRIMARY_HEX })
-      previewLines.push(` ${bar} ${paint(truncateToWidth(hint, previewBudget, '…'), { color: 3 })}`)
-    }
-
-    const innerBudget = Math.max(1, bodyLimit - 2)
-    const showPreview = innerBudget >= 2 ? previewLines : []
-    const editorBudget = Math.max(1, innerBudget - showPreview.length)
-
-    let chosenEditor = editorInner
-    if (editorInner.length > editorBudget) {
-      let cursorIdx = editorInner.findIndex((l) => l.includes(CURSOR_MARKER))
-      if (cursorIdx === -1) cursorIdx = editorInner.length - 1
-      const maxStart = Math.max(0, editorInner.length - editorBudget)
-      const start = Math.max(0, Math.min(maxStart, cursorIdx - Math.floor(editorBudget / 2)))
-      chosenEditor = editorInner.slice(start, start + editorBudget)
-    }
-
-    const wrappedRows = [...showPreview, ...chosenEditor].map(
-      (line) => `${border('│')}${padVisibleRight(line, innerW)}${border('│')}`,
-    )
-
-    return [topLine, ...wrappedRows, bottomLine]
-      .slice(0, this.maxTotalRows)
-      .map((l) => truncateToWidth(l, w, ''))
-  }
-
   override render(width: number): string[] {
     this.onBeforeRender?.()
     const w = Math.max(1, Math.floor(width))
     if (this.maxEditorRows <= 0 || this.maxTotalRows <= 0) return []
-    if (this.quoteMode !== null) return this.renderQuoteBox(w)
     if (this.isShellInputMode()) return this.renderShellBox(w)
 
     const all = [...super.render(width)]
