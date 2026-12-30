@@ -1,5 +1,9 @@
 import { execFileSync } from 'node:child_process'
-import type { QuoteHistoryMessage } from './quote-store.js'
+
+export interface HistoryMessage {
+  role: 'user' | 'assistant'
+  text: string
+}
 
 export type QuoteCaptureSource = 'session' | 'clipboard' | 'snippet' | 'empty'
 
@@ -93,7 +97,7 @@ function normalizeForMatch(text: string): string {
 
 export function matchesSessionHistory(
   candidate: string,
-  history: readonly QuoteHistoryMessage[],
+  history: readonly HistoryMessage[],
 ): boolean {
   const needle = normalizeForMatch(candidate)
   if (!needle) return false
@@ -108,7 +112,7 @@ export function matchesSessionHistory(
 
 export function classifyQuoteCapture(
   rawClipboard: string,
-  history: readonly QuoteHistoryMessage[],
+  history: readonly HistoryMessage[],
   lastQuotedClipboard: string | null,
 ): QuoteCaptureResult {
   const cleaned = cleanCapturedText(rawClipboard)
@@ -133,7 +137,7 @@ export function classifyQuoteCapture(
 }
 
 export function extractHistorySnippets(
-  history: readonly QuoteHistoryMessage[],
+  history: readonly HistoryMessage[],
   limit = 20,
 ): string[] {
   const snippets: string[] = []

@@ -366,7 +366,7 @@ test('drawer open keeps the main turn live: deltas and stream-reset apply withou
   const h = await createHarness()
   try {
     const { app } = h
-    app.openSidebar('process')
+    app.openSidebar()
     await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
     assert.equal(deferredOps(app).length, 0)
 
@@ -376,7 +376,7 @@ test('drawer open keeps the main turn live: deltas and stream-reset apply withou
     app.tui.renderNow()
     const screen = app.tui.getScreenLines().map((line) => stripTerminalSequences(line)).join('\n')
     assert.ok(screen.includes('LIVE_DURING_DRAWER'), 'main transcript keeps rendering under the drawer')
-    assert.ok(screen.includes('Quotes') && screen.includes('Esc 关闭'), 'drawer remains visible on the same screen')
+    assert.ok(screen.includes('Proc') && screen.includes('Esc 关闭'), 'drawer remains visible on the same screen')
     assert.ok(transcriptPlain(app).includes('LIVE_DURING_DRAWER'))
     app.handleEvent({ kind: 'tool.started', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', argumentsJson: '{}' })
     app.handleEvent({ kind: 'tool.finished', turnId: 'turn-live-drawer', callId: 'live-call', name: 'read', ok: true, summary: 'ok' })
@@ -402,7 +402,7 @@ test('approval card steals focus from the open drawer; Esc closes the card first
   const h = await createHarness()
   try {
     const { app } = h
-    app.openSidebar('process')
+    app.openSidebar()
     await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
     assert.equal(app.isDrawerFocused, true)
 
@@ -432,7 +432,7 @@ test('selector overlay opens above an open drawer; Esc closes the selector first
   const h = await createHarness()
   try {
     const { app } = h
-    app.openSidebar('process')
+    app.openSidebar()
     await waitFor(() => app.isSidebarOpen, 2000, 'drawer open')
     assert.equal(app.isDrawerFocused, true)
 

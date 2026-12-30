@@ -8,8 +8,10 @@ import {
   wrapTextWithAnsi,
   type Component,
 } from '@earendil-works/pi-tui'
-import type { FileDiff, HistoryToolEntry, ImageReference } from '../protocol/types.js'
+import type { UiLocale } from '../protocol/locale.js'
+import type { FileDiff, HistoryToolEntry, ImageReference, QuoteReference } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
+import { formatQuoteSourceLabel, getQuoteCopy, quotePreviewLine } from './quote-copy.js'
 import { countDiffStats, computeLineChanges } from './diff-lines.js'
 import { foldProcessStepsForDisplay, type ProcessPhaseBlock, type ProcessTurnRecord } from './process-store.js'
 import {
@@ -156,10 +158,10 @@ class BlankSeparatorBlock extends ImmutableBlock {
 }
 
 function styleUserMessageSegment(segment: string): string {
-  if (!segment.includes('[image-')) return semantic.bold(segment)
+  if (!segment.includes('[image-') && !segment.includes('[quote-')) return semantic.bold(segment)
   let out = ''
   let last = 0
-  for (const match of segment.matchAll(/\[image-[1-9]\d*\]/g)) {
+  for (const match of segment.matchAll(/\[(?:image|quote)-[1-9]\d*\]/g)) {
     const at = match.index ?? 0
     if (at > last) out += semantic.bold(segment.slice(last, at))
     out += semantic.accentBold(match[0])
@@ -191,15 +193,28 @@ const STEER_STATUS_TEXT: Record<SteerMessageStatus, string> = {
 export class UserMessageBlock implements Component {
   private readonly textLines: readonly string[]
   private readonly images: readonly ImageReference[]
+  private readonly quotes: readonly QuoteReference[]
+  private readonly locale: UiLocale
   private expanded: boolean
+  private quotesExpanded: boolean
   private steerStatus: SteerMessageStatus | null = null
   private cachedWidth = -1
   private cached: readonly string[] = []
 
-  constructor(text: string, images: readonly ImageReference[] = [], expanded = false) {
+  constructor(
+    text: string,
+    images: readonly ImageReference[] = [],
+    expanded = false,
+    quotes: readonly QuoteReference[] = [],
+    quotesExpanded = false,
+    locale: UiLocale = 'en',
+  ) {
     this.textLines = text.split('\n').map((line) => line.replace(/\t/g, '   '))
     this.images = images.map((image) => ({ ...image }))
+    this.quotes = quotes.map((quote) => ({ ...quote }))
     this.expanded = expanded
+    this.quotesExpanded = quotesExpanded
+    this.locale = locale
   }
 
   invalidate(): void {
@@ -215,6 +230,12 @@ export class UserMessageBlock implements Component {
   setImagesExpanded(expanded: boolean): void {
     if (this.expanded === expanded) return
     this.expanded = expanded
+    this.invalidate()
+  }
+
+  setQuotePathsExpanded(expanded: boolean): void {
+    if (this.quotesExpanded === expanded) return
+    this.quotesExpanded = expanded
     this.invalidate()
   }
 
@@ -248,6 +269,50 @@ export class UserMessageBlock implements Component {
     pushWrapped('Ctrl+O 收起图片路径', '    ', (segment) => semantic.processMuted(segment))
   }
 
+  private appendQuoteFooter(out: string[], w: number): void {
+    if (this.quotes.length === 0) return
+    const copy = getQuoteCopy(this.locale)
+    const pushWrapped = (
+      text: string,
+      firstPrefix: string,
+      style: (segment: string) => string,
+      continuationPrefix = firstPrefix,
+    ): void => {
+      const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
+      const wrapped = wrapTextWithAnsi(text, width)
+      const segments = wrapped.length > 0 ? wrapped : ['']
+      for (let index = 0; index < segments.length; index += 1) {
+        const prefix = index === 0 ? firstPrefix : continuationPrefix
+        out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
+      }
+    }
+    if (!this.quotesExpanded) {
+      for (const quote of this.quotes) {
+        const token = `[quote-${quote.index}]`
+        const budget = w - 2 - visibleWidth(token) - 1
+        const preview = budget > 0 ? quotePreviewLine(quote.text, budget) : ''
+        const raw = preview.length > 0 ? `  ${token} ${preview}` : `  ${token}`
+        out.push(truncateToWidth(semantic.muted(raw), w, '…'))
+      }
+      const hint =
+        this.quotes.length === 1
+          ? copy('transcriptCollapsedOne')
+          : copy('transcriptCollapsedMany', { count: this.quotes.length })
+      pushWrapped(hint, '  ', (segment) => semantic.muted(segment))
+      return
+    }
+    for (let index = 0; index < this.quotes.length; index += 1) {
+      const quote = this.quotes[index]
+      if (quote === undefined) continue
+      const header = `[quote-${quote.index}] · ${formatQuoteSourceLabel(quote, this.locale)}`
+      pushWrapped(header, '  ↳ ', (segment) => semantic.muted(segment), '      ')
+      for (const line of quote.text.split('\n')) {
+        pushWrapped(line.length > 0 ? line : ' ', '    │ ', (segment) => semantic.muted(segment), '    │ ')
+      }
+    }
+    pushWrapped(copy('transcriptExpandedHint'), '    ', (segment) => semantic.processMuted(segment))
+  }
+
   private appendSteerStatus(out: string[], w: number): void {
     if (this.steerStatus === null) return
     const text = STEER_STATUS_TEXT[this.steerStatus]
@@ -278,6 +343,7 @@ export class UserMessageBlock implements Component {
       }
     }
     this.appendSteerStatus(out, w)
+    this.appendQuoteFooter(out, w)
     this.appendImageFooter(out, w)
     if (out.length === 0) out.push('')
     this.cachedWidth = w
@@ -538,7 +604,15 @@ export class TranscriptContainer extends Container {
   private lastLogicalKind: 'content' | 'process' | null = null
   private logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
   private imagePathsExpanded = false
+  private quotePathsExpanded = false
   private readonly userImageBlocks = new Set<UserMessageBlock>()
+  private readonly userQuoteBlocks = new Set<UserMessageBlock>()
+  private readonly locale: UiLocale
+
+  constructor(locale: UiLocale = 'en') {
+    super()
+    this.locale = locale
+  }
 
   get blockCount(): number {
     return this.logicalBlocks
@@ -577,6 +651,7 @@ export class TranscriptContainer extends Container {
     this.logicalBlocks = 0
     this.lastLogicalKind = null
     this.userImageBlocks.clear()
+    this.userQuoteBlocks.clear()
     this.rebuild()
   }
 
@@ -584,6 +659,13 @@ export class TranscriptContainer extends Container {
     if (this.imagePathsExpanded === expanded) return
     this.imagePathsExpanded = expanded
     for (const block of this.userImageBlocks) block.setImagesExpanded(expanded)
+    this.invalidate()
+  }
+
+  setQuotePathsExpanded(expanded: boolean): void {
+    if (this.quotePathsExpanded === expanded) return
+    this.quotePathsExpanded = expanded
+    for (const block of this.userQuoteBlocks) block.setQuotePathsExpanded(expanded)
     this.invalidate()
   }
 
@@ -626,9 +708,21 @@ export class TranscriptContainer extends Container {
     return view
   }
 
-  appendUserMessage(text: string, images: readonly ImageReference[] = []): UserMessageBlock {
-    const block = new UserMessageBlock(text, images, this.imagePathsExpanded)
+  appendUserMessage(
+    text: string,
+    images: readonly ImageReference[] = [],
+    quotes: readonly QuoteReference[] = [],
+  ): UserMessageBlock {
+    const block = new UserMessageBlock(
+      text,
+      images,
+      this.imagePathsExpanded,
+      quotes,
+      this.quotePathsExpanded,
+      this.locale,
+    )
     if (images.length > 0) this.userImageBlocks.add(block)
+    if (quotes.length > 0) this.userQuoteBlocks.add(block)
     this.appendLogical(block)
     return block
   }
@@ -714,8 +808,10 @@ export class TranscriptContainer extends Container {
     this.appendLogical(new ImmutableBlock([semantic.accent(`── ${label} ──`)], false))
   }
 
-  appendStaticLines(lines: readonly string[]): void {
-    this.appendLogical(new ImmutableBlock(lines, true))
+  appendStaticLines(lines: readonly string[]): Component {
+    const block = new ImmutableBlock(lines, true)
+    this.appendLogical(block)
+    return block
   }
 
   /**

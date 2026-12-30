@@ -55,6 +55,20 @@ export interface ImageMapEntry extends ImageReference {
   attached: boolean
 }
 
+export type QuoteSourceKind = 'session' | 'clipboard' | 'snippet'
+
+/** Session-scoped quote identifier resolved by `[quote-N]` placeholders. */
+export interface QuoteReference {
+  /** Positive integer N referenced in prompts as `[quote-N]`. */
+  index: number
+  /** Original quoted text. */
+  text: string
+  /** How the quote was captured. */
+  source: QuoteSourceKind
+  /** 1-based rendered transcript line when the quoted text was found in the conversation. */
+  sourceLine?: number
+}
+
 export interface SettingsModelEntry {
   id: string
   name?: string
@@ -373,6 +387,8 @@ export interface HistoryTurn {
   steps?: HistoryStep[]
   /** Image mapping entries referenced by this turn, when present. */
   images?: ImageReference[]
+  /** Quote mapping entries referenced by this turn, when present. */
+  quotes?: QuoteReference[]
   /** Runtime notification bodies delivered inside this turn (for example subagent settlement notices). */
   notices?: string[]
 }
@@ -394,6 +410,8 @@ export interface SessionResumeResult {
     turns: HistoryTurn[]
     /** Session-wide image catalog, including turns omitted from the recent window. */
     images?: ImageReference[]
+    /** Session-wide quote catalog, including turns omitted from the recent window. */
+    quotes?: QuoteReference[]
   }
 }
 
@@ -409,7 +427,7 @@ export interface SessionCompactResult {
 
 export interface TurnSendParams {
   sessionId: string
-  /** User prompt text, including the trailing image mapping block when images are present. */
+  /** User prompt text, including trailing image/quote mapping blocks when present. */
   text: string
   files: string[]
   /** New images attached by this turn; order matches the mapping block `attached` entries. */

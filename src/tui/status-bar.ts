@@ -355,7 +355,6 @@ export interface HintBarOptions {
 
 export class HintBar implements Component {
   private hint: string | null = null
-  private quoteCount = 0
   private maxRows = 1
   private cachedKey = ''
   private cached: readonly string[] = []
@@ -368,14 +367,6 @@ export class HintBar implements Component {
   setHint(hint: string | null): void {
     this.hint = hint
     this.cachedKey = ''
-  }
-
-  setQuoteCount(count: number): void {
-    const next = Math.max(0, Math.floor(Number.isFinite(count) ? count : 0))
-    if (this.quoteCount !== next) {
-      this.quoteCount = next
-      this.cachedKey = ''
-    }
   }
 
   setMaxRows(maxRows: number): void {
@@ -395,12 +386,7 @@ export class HintBar implements Component {
     const w = Math.max(1, Math.floor(Number.isFinite(width) ? width : 1))
     const inset = clampRightInset(this.getRightInset?.(), w)
     const effW = Math.max(1, w - inset)
-    let content: string | null = null
-    if (this.hint !== null && this.hint !== '') {
-      content = paint(this.hint, { color: 3 })
-    } else if (this.quoteCount > 0) {
-      content = semantic.primary(`view quote (${this.quoteCount}) ⇧→`)
-    }
+    const content = this.hint !== null && this.hint !== '' ? paint(this.hint, { color: 3 }) : null
     if (content === null) {
       const blank = ['']
       const key = `${w}|${inset}|blank`

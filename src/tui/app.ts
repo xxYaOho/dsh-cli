@@ -28,6 +28,8 @@ import {
   type ModelEffortPreviewMap,
   type ModelEffortPreviewTarget,
   type ModelInputModality,
+  type QuoteReference,
+  type QuoteSourceKind,
   type ReasoningEffortOption,
   type RuntimeInitResult,
   type SessionCreateResult,
@@ -43,12 +45,13 @@ import {
   MAX_QUOTE_CAPTURE_CHARS,
   classifyQuoteCapture,
   extractHistorySnippets,
+  type HistoryMessage,
   type QuoteCaptureResult,
   readSystemClipboard,
   writeSystemClipboard,
 } from './clipboard.js'
 import { stripShellContextBlocks } from '../protocol/shell-context.js'
-import { isQuoteTriggerKey, parseUserInput, type BuiltinName } from './input-parser.js'
+import { isQuoteTriggerKey, isShellCommandDraft, parseUserInput, type BuiltinName } from './input-parser.js'
 import {
   MAX_PENDING_SHELL_CONTEXT,
   MAX_SHELL_RECORDS,
@@ -66,8 +69,9 @@ import {
   appendImageMapBlock,
   extractImageReferenceIndexes,
   imagePlaceholder,
-  parseImageMapBlock,
 } from '../protocol/image-refs.js'
+import { parsePromptMapBlocks } from '../protocol/prompt-maps.js'
+import { appendQuoteMapBlock, quotePlaceholder } from '../protocol/quote-refs.js'
 import { scanImagePathSpans, type ImagePathRewriteResult } from './image-input.js'
 import {
   AboutScreenController,
@@ -80,8 +84,12 @@ import {
   type ProcessTurnEndReason,
   type SubagentActivityRecord,
 } from './process-store.js'
-import { assembleQuotesMarkdown, QuoteStore, type QuoteHistoryMessage, type QuoteItem } from './quote-store.js'
-import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey, type SidebarTab } from './sidebar.js'
+import { formatQuoteSourceLabel, getQuoteCopy } from './quote-copy.js'
+import {
+  appendQuoteBlockToDraft,
+  collectInlineQuoteBlockIndexes,
+} from './quote-draft.js'
+import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey } from './sidebar.js'
 import {
   computeMutableBandBudget,
   createTurnSummaryView,
@@ -109,7 +117,7 @@ import {
   showWorktreeSelector,
   type SelectOverlayController,
 } from './overlays.js'
-import { editorTheme, inferAppearanceFromBackground, type AppAppearance } from './theme.js'
+import { editorTheme, inferAppearanceFromBackground, semantic, type AppAppearance } from './theme.js'
 import { resumeSessionWithReclaim } from '../cli/session-lock.js'
 
 export interface SavePrefsPayload {
@@ -146,11 +154,12 @@ interface FollowUpItem {
   files: string[]
   images: ImageReference[]
   displayImages: ImageReference[]
+  quotes: QuoteReference[]
 }
 
 interface SteerRecord {
   state: SteerMessageStatus
-  historyEntry: QuoteHistoryMessage
+  historyEntry: HistoryMessage
   historyIndex: number
   messageId: string
   block?: UserMessageBlock
@@ -174,7 +183,7 @@ type DeferredMainOp =
   | { kind: 'process-collapse'; views: readonly Component[]; replacement: Component }
   | { kind: 'assistant-delta'; text: string; segmentId?: number }
   | { kind: 'close-assistant' }
-  | { kind: 'user'; text: string; images?: ImageReference[]; steer?: SteerRecord }
+  | { kind: 'user'; text: string; images?: ImageReference[]; quotes?: QuoteReference[]; steer?: SteerRecord }
   | { kind: 'notice'; text: string }
   | { kind: 'error'; text: string }
   | { kind: 'divider'; label: string }
@@ -211,7 +220,6 @@ export class DshTuiApp {
   readonly toolBox: LiveActivityBar
   readonly hintBar: HintBar
   readonly statusBar: StatusBar
-  readonly quoteStore: QuoteStore = new QuoteStore()
 
   private readonly engine: ClientEngine
   private readonly initResult: RuntimeInitResult
@@ -255,7 +263,7 @@ export class DshTuiApp {
   private lastModelEfforts: { provider: string; model: string; efforts: ReasoningEffortOption[] } | null = null
   private readonly followUpQueue: FollowUpItem[] = []
   private activeOverlay: SelectOverlayController | null = null
-  private readonly sessionHistory: QuoteHistoryMessage[] = []
+  private readonly sessionHistory: HistoryMessage[] = []
   private readonly steerRecords: SteerRecord[] = []
   private readonly steerRecordsByMessageId = new Map<string, SteerRecord>()
   private nextAssistantSegmentId = 1
@@ -263,15 +271,19 @@ export class DshTuiApp {
   private readonly imageCatalog = new Map<number, string>()
   private readonly draftImageIndexes = new Set<number>()
   private nextImageNumber = 1
+  private readonly quoteCatalog = new Map<number, QuoteReference>()
+  private nextQuoteNumber = 1
+  private draftQuoteOriginalsView: Component | null = null
+  private draftQuoteOriginalsSignature = ''
   private imagePathsExpanded = false
-  private activeHistoryAssistant: QuoteHistoryMessage | null = null
+  private activeHistoryAssistant: HistoryMessage | null = null
   private readonly drawer: DrawerController
   private drawerActive = false
-  private lastSidebarTab: SidebarTab = 'process'
   private appearance: AppAppearance = 'dark'
   private readonly unsubscribeColorScheme: () => void
   private quoteModeActive = false
   private savedDraftBeforeQuote = ''
+  private savedCursorBeforeQuote: { line: number; col: number } = { line: 0, col: 0 }
   private lastQuotedClipboard: string | null = null
   private quoteSnippets: string[] = []
   private quoteSnippetIdx = -1
@@ -334,20 +346,18 @@ export class DshTuiApp {
       this.applyTerminalAppearance(scheme)
     })
     this.appearance = detectAppearanceFromEnv() ?? 'dark'
-    this.drawer = new DrawerController(this.tui, this.quoteStore, {
+    this.drawer = new DrawerController(this.tui, {
       getTurns: () => this.processStore.turns,
       isRunning: () => this.runningState,
       getRows: () => this.tui.terminal.rows,
       getCols: () => this.tui.terminal.columns,
       requestRender: () => this.tui.requestRender(),
       appearance: this.appearance,
-      onSendQuotes: (items) => this.handleDrawerSendQuotes(items),
-      onClosed: (tab, reason) => this.handleDrawerClosed(tab, reason),
-      onJumpToQuote: (item) => this.jumpToQuoteSource(item),
+      onClosed: () => this.handleDrawerClosed(),
       onSubagentPrompt: (record, text) => this.sendSubagentPrompt(record, text),
       onSubagentInterrupt: (record) => this.interruptSubagent(record),
     })
-    this.transcript = new TranscriptContainer()
+    this.transcript = new TranscriptContainer(this.locale)
     this.streamCoalescer = new StreamCoalescer((chunk) => {
       if (this.disposed) return
       this.applyAssistantDeltaText(chunk)
@@ -379,13 +389,10 @@ export class DshTuiApp {
     this.editor = new DshEditor(this.tui, editorTheme, {
       paddingX: 1,
       appearance: this.appearance,
+      locale: this.locale,
       rewriteImagePaths: (text) => this.rewriteLiveImagePaths(text),
+      getQuoteText: (index) => this.quoteCatalog.get(index)?.text,
     })
-    this.quoteStore.onChange = () => {
-      this.syncQuoteBadge()
-      this.drawer.markDirty()
-      if (!this.disposed) this.scheduleRender()
-    }
     this.cardSlot = new InlineCardSlot(this.tui, () => this.focusRestoreTarget())
     this.autocompleteProvider = new DshAutocompleteProvider({
       cwd: this.currentStatus.cwd,
@@ -395,6 +402,7 @@ export class DshTuiApp {
     })
     this.editor.setAutocompleteProvider(this.autocompleteProvider)
     this.editor.onChange = () => {
+      this.refreshDraftQuoteOriginalsView()
       this.syncBudgetBeforeRender()
     }
     this.editor.onBeforeRender = () => {
@@ -454,10 +462,6 @@ export class DshTuiApp {
 
   get queuedCount(): number {
     return this.followUpQueue.length
-  }
-
-  get isQuoteReviewOpen(): boolean {
-    return this.drawerActive
   }
 
   get isSidebarOpen(): boolean {
@@ -706,7 +710,7 @@ export class DshTuiApp {
           this.finalizeThinkingRow()
           if (!this.activeHistoryAssistant) {
             this.assistantSegmentBaseText = this.assistantTurnText
-            const entry: QuoteHistoryMessage = { role: 'assistant', text: '' }
+            const entry: HistoryMessage = { role: 'assistant', text: '' }
             this.sessionHistory.push(entry)
             this.activeHistoryAssistant = entry
           }
@@ -1024,7 +1028,7 @@ export class DshTuiApp {
 
     if (isSidebarCloseKey(data)) {
       if (this.drawerActive && !this.activeOverlay) {
-        this.drawer.close('back')
+        this.drawer.close()
         return { consume: true }
       }
       return undefined
@@ -1064,7 +1068,7 @@ export class DshTuiApp {
       }
       if (this.drawerActive && this.drawer.isFocused()) {
         if (!this.drawer.panelCapturesEscape()) {
-          this.drawer.close('back')
+          this.drawer.close()
           return { consume: true }
         }
         // A subagent modal (prompt editor / interrupt confirm) owns this Escape;
@@ -1249,6 +1253,11 @@ export class DshTuiApp {
   enterOrRefreshQuoteMode(): void {
     if (this.disposed || this.drawerActive) return
     if (this.hasActiveCard()) return
+    if (!this.quoteModeActive && isShellCommandDraft(this.editor.getText())) {
+      this.hintBar.setHint(getQuoteCopy(this.locale)('shellDraftBlocked'))
+      this.scheduleRender()
+      return
+    }
     if (this.shellViewer) this.closeShellViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
@@ -1268,24 +1277,28 @@ export class DshTuiApp {
     }
     if (!this.quoteModeActive) {
       this.savedDraftBeforeQuote = this.editor.getText()
+      this.savedCursorBeforeQuote = this.editor.getCursor()
+      this.quoteModeActive = true
       this.editor.setText('')
       this.quoteSnippets = extractHistorySnippets(this.sessionHistory)
       this.quoteSnippetIdx = -1
-      this.quoteModeActive = true
     }
 
+    const nextId = this.nextQuoteNumber
+    const placeholder = quotePlaceholder(nextId)
+    const copy = getQuoteCopy(this.locale)
     this.editor.setQuoteMode({
       quoteText: capture.quoteText,
       source: capture.source,
-      nextId: this.quoteStore.size + 1,
+      nextId,
       reusedLastClipboard: capture.reusedLastClipboard,
     })
     this.hintBar.setHint(
       capture.truncated
-        ? `剪贴板引用已截断至 ${MAX_QUOTE_CAPTURE_CHARS} 字 · Enter 存入列表 · Esc 退出`
+        ? copy('modeTruncated', { max: MAX_QUOTE_CAPTURE_CHARS, placeholder })
         : capture.quoteText
-          ? 'Quote 模式 · Enter 存入列表 · Esc 退出'
-          : '请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落',
+          ? copy('modeReady', { placeholder })
+          : copy('modeNeedClipboard'),
     )
     this.tui.setFocus(this.editor)
     this.scheduleRender()
@@ -1293,11 +1306,12 @@ export class DshTuiApp {
 
   private cycleQuoteSnippet(delta: number): void {
     if (!this.quoteModeActive) return
+    const copy = getQuoteCopy(this.locale)
     if (this.quoteSnippets.length === 0) {
       this.quoteSnippets = extractHistorySnippets(this.sessionHistory)
     }
     if (this.quoteSnippets.length === 0) {
-      this.hintBar.setHint('当前没有可拾取的助手回复段落')
+      this.hintBar.setHint(copy('modeNoSnippets'))
       this.scheduleRender()
       return
     }
@@ -1311,10 +1325,10 @@ export class DshTuiApp {
     this.editor.setQuoteMode({
       quoteText: chosen,
       source: 'snippet',
-      nextId: this.quoteStore.size + 1,
+      nextId: this.nextQuoteNumber,
     })
     this.hintBar.setHint(
-      `已拾取段落 (${this.quoteSnippetIdx + 1}/${this.quoteSnippets.length}) · Ctrl+P/N 切换`,
+      copy('modeSnippetPicked', { current: this.quoteSnippetIdx + 1, total: this.quoteSnippets.length }),
     )
     this.scheduleRender()
   }
@@ -1324,14 +1338,16 @@ export class DshTuiApp {
     this.quoteModeActive = false
     this.editor.setQuoteMode(null)
     this.editor.setText(this.savedDraftBeforeQuote)
+    this.editor.setCursorPosition(this.savedCursorBeforeQuote.line, this.savedCursorBeforeQuote.col)
     this.savedDraftBeforeQuote = ''
+    this.savedCursorBeforeQuote = { line: 0, col: 0 }
     this.quoteSnippetIdx = -1
     this.hintBar.setHint(hint)
     this.tui.setFocus(this.editor)
     this.scheduleRender()
   }
 
-  openSidebar(tab?: SidebarTab): void {
+  openSidebar(): void {
     if (this.disposed || this.aboutActive) return
     if (this.shellViewer) this.closeShellViewer()
     if (this.activeOverlay) {
@@ -1341,9 +1357,7 @@ export class DshTuiApp {
     }
     if (this.drawerActive) {
       if (this.quoteModeActive) this.exitQuoteMode(null)
-      if (tab !== undefined) {
-        this.drawer.open(tab)
-      } else if (!this.drawer.isFocused()) {
+      if (!this.drawer.isFocused()) {
         this.editor.closeAutocomplete()
         this.drawer.focus()
       }
@@ -1351,70 +1365,17 @@ export class DshTuiApp {
     }
     this.editor.closeAutocomplete()
     this.flushPendingAssistantStream()
-    const targetTab: SidebarTab =
-      tab ?? (this.quoteStore.size > 0 ? 'quotes' : this.lastSidebarTab)
     this.drawerActive = true
-    this.drawer.open(targetTab)
+    this.drawer.open()
   }
 
-  private handleDrawerClosed(tab: SidebarTab, reason: 'back' | 'send' | 'jump'): void {
-    this.lastSidebarTab = tab
+  private handleDrawerClosed(): void {
     this.drawerActive = false
-    this.syncQuoteBadge()
     this.applyBudget()
     this.tui.setFocus(this.cardSlot.activeCard ?? this.editor)
-    if (reason === 'back') {
-      const remaining = this.quoteStore.size
-      this.hintBar.setHint(remaining > 0 ? `已暂存 ${remaining} 条引用 · ⇧→ 查看` : null)
-    } else {
-      this.hintBar.setHint(null)
-    }
+    this.hintBar.setHint(null)
     this.scheduleRender()
     this.tui.requestRender()
-  }
-
-  private jumpToQuoteSource(item: QuoteItem): void {
-    const width = Math.max(1, Math.floor(this.scrollView.getContentWidth(this.tui.terminal.columns)) || 1)
-    const index = this.transcript.findQuoteLine(item.quoteText, width)
-    if (index < 0) {
-      this.tui.flash('来源已不在当前对话')
-    } else {
-      const viewportHeight = Math.max(1, this.scrollView.viewportHeight || Math.max(1, this.tui.terminal.rows - 1))
-      const target = Math.max(0, index - Math.floor(viewportHeight / 3))
-      this.scrollView.scrollTo(target, { disableFollow: true })
-      this.tui.flash('已跳转到引用来源')
-    }
-    this.scheduleRender()
-    this.tui.requestRender()
-  }
-
-  private handleDrawerSendQuotes(items: QuoteItem[]): void {
-    const rawDraft = this.editor.getText()
-    let extraText = ''
-    let extraFiles: string[] = []
-    let extraImages: ImageReference[] = []
-    if (rawDraft.trim()) {
-      const knownSkills = this.skillsCatalog.map((s) => s.name)
-      const parsed = parseUserInput(rawDraft, knownSkills, this.currentStatus.cwd)
-      if (parsed.kind !== 'command' && parsed.kind !== 'shell') {
-        if (this.imagesBlockedForCurrentModel(parsed.text)) {
-          this.editor.setText(rawDraft)
-          this.scheduleRender()
-          return
-        }
-        const rewritten = this.rewriteDraftImagePaths(parsed.text)
-        extraText = rewritten.text
-        extraFiles = parsed.files
-        extraImages = rewritten.images
-        this.editor.setText('')
-      }
-    }
-    const markdown = assembleQuotesMarkdown(items, extraText)
-    if (markdown) void this.enqueueOrDispatchTurn(this.buildFollowUpItem(markdown, extraFiles, extraImages))
-  }
-
-  openQuoteReview(): void {
-    this.openSidebar('quotes')
   }
 
   openAboutScreen(): void {
@@ -1477,16 +1438,14 @@ export class DshTuiApp {
     this.tui.resumeFromSubscreen()
   }
 
-  private syncQuoteBadge(): void {
-    this.hintBar.setQuoteCount(this.quoteStore.size)
-  }
-
   private resetImageCatalog(): void {
     this.imageCatalog.clear()
     this.draftImageIndexes.clear()
     this.nextImageNumber = 1
     this.imagePathsExpanded = false
+    this.removeDraftQuoteOriginalsView()
     this.transcript.setImagePathsExpanded(false)
+    this.transcript.setQuotePathsExpanded(false)
   }
 
   private registerImageEntries(entries: readonly ImageReference[] | undefined): void {
@@ -1496,6 +1455,90 @@ export class DshTuiApp {
       if (!this.imageCatalog.has(entry.index)) this.imageCatalog.set(entry.index, entry.path)
       if (entry.index >= this.nextImageNumber) this.nextImageNumber = entry.index + 1
     }
+  }
+
+  private resetQuoteCatalog(): void {
+    this.quoteCatalog.clear()
+    this.nextQuoteNumber = 1
+    this.removeDraftQuoteOriginalsView()
+  }
+
+  private registerQuoteEntries(entries: readonly QuoteReference[] | undefined): void {
+    if (entries === undefined) return
+    for (const entry of entries) {
+      if (
+        !Number.isSafeInteger(entry.index) ||
+        entry.index < 1 ||
+        entry.text.length === 0 ||
+        !['session', 'clipboard', 'snippet'].includes(entry.source) ||
+        (entry.sourceLine !== undefined && (!Number.isSafeInteger(entry.sourceLine) || entry.sourceLine < 1))
+      ) {
+        continue
+      }
+      if (!this.quoteCatalog.has(entry.index)) {
+        this.quoteCatalog.set(entry.index, {
+          index: entry.index,
+          text: entry.text,
+          source: entry.source,
+          ...(entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}),
+        })
+      }
+      if (entry.index >= this.nextQuoteNumber) this.nextQuoteNumber = entry.index + 1
+    }
+  }
+
+  private allocateQuoteReference(text: string, source: QuoteSourceKind): QuoteReference {
+    const index = this.nextQuoteNumber
+    this.nextQuoteNumber += 1
+    let sourceLine: number | undefined
+    const width = Math.max(1, Math.floor(this.scrollView.getContentWidth(this.tui.terminal.columns)) || 1)
+    const line = this.transcript.findQuoteLine(text, width)
+    if (line >= 0) sourceLine = line + 1
+    const reference: QuoteReference = {
+      index,
+      text,
+      source,
+      ...(sourceLine !== undefined ? { sourceLine } : {}),
+    }
+    this.quoteCatalog.set(index, reference)
+    return reference
+  }
+
+  private removeDraftQuoteOriginalsView(): void {
+    if (this.draftQuoteOriginalsView === null) return
+    this.transcript.removeLogical(this.draftQuoteOriginalsView)
+    this.draftQuoteOriginalsView = null
+    this.draftQuoteOriginalsSignature = ''
+  }
+
+  private refreshDraftQuoteOriginalsView(): void {
+    if (!this.imagePathsExpanded) {
+      this.removeDraftQuoteOriginalsView()
+      return
+    }
+    const indexes = collectInlineQuoteBlockIndexes(this.editor.getText()).filter((index) =>
+      this.quoteCatalog.has(index),
+    )
+    const signature = indexes.join(',')
+    if (signature === this.draftQuoteOriginalsSignature) return
+    this.removeDraftQuoteOriginalsView()
+    this.draftQuoteOriginalsSignature = signature
+    if (indexes.length === 0) return
+    const copy = getQuoteCopy(this.locale)
+    const lines: string[] = [semantic.muted(copy('draftQuotesHeader'))]
+    for (const index of indexes) {
+      const reference = this.quoteCatalog.get(index)
+      if (reference === undefined) continue
+      lines.push(
+        semantic.muted(
+          `${quotePlaceholder(index)} · ${formatQuoteSourceLabel(reference, this.locale)}`,
+        ),
+      )
+      for (const textLine of reference.text.split('\n')) {
+        lines.push(semantic.muted(`  │ ${textLine}`))
+      }
+    }
+    this.draftQuoteOriginalsView = this.transcript.appendStaticLines(lines)
   }
 
   private currentModelInputModalities(): ModelInputModality[] | undefined {
@@ -1596,23 +1639,39 @@ export class DshTuiApp {
       entries.push({ index: image.index, path: image.path, attached: true })
       attachedImages.push({ index: image.index, path: image.path })
     }
+    const quoteEntries: QuoteReference[] = []
+    for (const index of collectInlineQuoteBlockIndexes(text)) {
+      const quote = this.quoteCatalog.get(index)
+      if (quote === undefined) continue
+      quoteEntries.push({
+        index: quote.index,
+        text: quote.text,
+        source: quote.source,
+        ...(quote.sourceLine !== undefined ? { sourceLine: quote.sourceLine } : {}),
+      })
+    }
     return {
       text,
-      modelText: appendImageMapBlock(text, entries),
+      modelText: appendQuoteMapBlock(appendImageMapBlock(text, entries), quoteEntries),
       files,
       images: attachedImages,
       displayImages: entries.map((entry) => ({ index: entry.index, path: entry.path })),
+      quotes: quoteEntries,
     }
   }
 
   private toggleImagePaths(): void {
-    if (this.imageCatalog.size === 0) {
-      this.hintBar.setHint('当前会话没有图片')
+    const copy = getQuoteCopy(this.locale)
+    const hasImages = this.imageCatalog.size > 0
+    const hasQuotes = this.quoteCatalog.size > 0
+    if (!hasImages && !hasQuotes) {
+      this.hintBar.setHint(copy('noQuotesOrImages'))
       this.scheduleRender()
       return
     }
     this.imagePathsExpanded = !this.imagePathsExpanded
     this.transcript.setImagePathsExpanded(this.imagePathsExpanded)
+    this.transcript.setQuotePathsExpanded(this.imagePathsExpanded)
     if (this.imagePathsExpanded) {
       const editorDrafts = extractImageReferenceIndexes(this.editor.getText())
         .filter((index) => this.draftImageIndexes.has(index) && this.imageCatalog.has(index))
@@ -1623,9 +1682,15 @@ export class DshTuiApp {
         this.transcript.appendNotice(`草稿图片原始路径: ${draftList}`)
       }
     }
-    this.hintBar.setHint(
-      this.imagePathsExpanded ? '已展开图片原始路径 · Ctrl+O 收起' : '已收起图片原始路径 · Ctrl+O 展开',
-    )
+    this.refreshDraftQuoteOriginalsView()
+    const hint = hasQuotes
+      ? this.imagePathsExpanded
+        ? copy('toggleExpanded')
+        : copy('toggleCollapsed')
+      : this.imagePathsExpanded
+        ? '已展开图片原始路径 · Ctrl+O 收起'
+        : '已收起图片原始路径 · Ctrl+O 展开'
+    this.hintBar.setHint(hint)
     this.scheduleRender()
   }
 
@@ -1657,20 +1722,45 @@ export class DshTuiApp {
       const quoteText = mode?.quoteText.trim() ?? ''
       if (!quoteText) {
         this.editor.setText(raw)
-        this.hintBar.setHint('请先 ⌘C 复制选中文本后按 Ctrl+L，或按 Ctrl+P 选段落')
+        this.hintBar.setHint(getQuoteCopy(this.locale)('modeNeedClipboard'))
         this.scheduleRender()
         return
       }
-      const item = this.quoteStore.add(quoteText, { comment })
+      const source: QuoteSourceKind =
+        mode?.source === 'snippet'
+          ? 'snippet'
+          : mode?.source === 'clipboard'
+            ? 'clipboard'
+            : 'session'
+      const reference = this.allocateQuoteReference(quoteText, source)
       if (mode?.source === 'session' || mode?.source === 'clipboard') {
         this.lastQuotedClipboard = quoteText
       }
       this.suppressNormalSubmitUntil = Date.now() + QUOTE_SUBMIT_COOLDOWN_MS
-      this.exitQuoteMode(`已存入 Quote #${item.id} · ⇧→ 查看`)
+      const savedDraft = this.savedDraftBeforeQuote
+      this.quoteModeActive = false
+      this.editor.setQuoteMode(null)
+      this.savedDraftBeforeQuote = ''
+      this.savedCursorBeforeQuote = { line: 0, col: 0 }
+      this.quoteSnippetIdx = -1
+      const placeholder = quotePlaceholder(reference.index)
+      const next = appendQuoteBlockToDraft(savedDraft, placeholder, comment)
+      this.editor.setText(next.text)
+      this.editor.setCursorPosition(next.commentLine, next.commentCol)
+      this.hintBar.setHint(getQuoteCopy(this.locale)('modeInsertedHint', { placeholder }))
+      this.tui.setFocus(this.editor)
+      this.scheduleRender()
       return
     }
 
     if (Date.now() < this.suppressNormalSubmitUntil) {
+      // Restore the draft cleared by Editor.submitValue so an accidental
+      // continuation Enter right after Quote Mode never drops inline quotes.
+      if (raw) {
+        this.editor.setText(raw)
+        this.editor.setCursorPosition(this.editor.getLines().length - 1, raw.split('\n').at(-1)?.length ?? 0)
+      }
+      this.scheduleRender()
       return
     }
 
@@ -1689,14 +1779,7 @@ export class DshTuiApp {
       return
     }
 
-    // 空输入绝不自动发走 Quote List，防止连续 Enter 误触
-    if (!parsed.text.trim()) {
-      if (this.quoteStore.selectedCount > 0) {
-        this.hintBar.setHint('⇧→ 打开侧栏确认发送，或输入总评后 Enter')
-        this.scheduleRender()
-      }
-      return
-    }
+    if (!parsed.text.trim()) return
 
     if (this.imagesBlockedForCurrentModel(parsed.text)) {
       this.editor.setText(raw)
@@ -1704,12 +1787,7 @@ export class DshTuiApp {
     }
 
     const rewritten = this.rewriteDraftImagePaths(parsed.text)
-    let text = rewritten.text
-    if (this.quoteStore.selectedCount > 0) {
-      const quotes = this.quoteStore.takeSelected()
-      text = assembleQuotesMarkdown(quotes, rewritten.text)
-    }
-    const item = this.buildFollowUpItem(text, parsed.files, rewritten.images)
+    const item = this.buildFollowUpItem(rewritten.text, parsed.files, rewritten.images)
     if (source === 'insert') {
       this.editor.setText('')
       if (this.runningState && !this.cancellingState) {
@@ -1724,7 +1802,7 @@ export class DshTuiApp {
     this.runningState = true
     this.cancellingState = false
     this.pendingTurnUserText = item.text
-    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages })
+    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages, quotes: item.quotes })
     this.sessionHistory.push({ role: 'user', text: item.text })
     this.editor.addToHistory(item.text)
     this.editor.disableSubmit = false
@@ -1751,7 +1829,7 @@ export class DshTuiApp {
   }
 
   private createSteerRecord(text: string, messageId: string): SteerRecord {
-    const historyEntry: QuoteHistoryMessage = { role: 'user', text }
+    const historyEntry: HistoryMessage = { role: 'user', text }
     const record: SteerRecord = {
       state: 'submitting',
       historyEntry,
@@ -1817,7 +1895,13 @@ export class DshTuiApp {
     const sessionIdAtSend = this.currentSessionId
     const messageId = randomUUID()
     const record = this.createSteerRecord(item.text, messageId)
-    this.dispatchMainOp({ kind: 'user', text: item.text, images: item.displayImages, steer: record })
+    this.dispatchMainOp({
+      kind: 'user',
+      text: item.text,
+      images: item.displayImages,
+      quotes: item.quotes,
+      steer: record,
+    })
     this.editor.addToHistory(item.text)
     this.updateSteerHint('submitting')
     this.scheduleRender()
@@ -2345,7 +2429,7 @@ export class DshTuiApp {
       this.activeHistoryAssistant = null
       this.processStore.clear()
       this.resetTurnProcessViews()
-      this.quoteStore.clearAll()
+      this.resetQuoteCatalog()
       this.clearShellSessionState()
       this.editor.setText('')
       this.hintBar.setHint(null)
@@ -2433,7 +2517,7 @@ export class DshTuiApp {
       this.activeHistoryAssistant = null
       this.processStore.clear()
       this.resetTurnProcessViews()
-      this.quoteStore.clearAll()
+      this.resetQuoteCatalog()
       this.clearShellSessionState()
       this.editor.setText('')
       this.hintBar.setHint(null)
@@ -2502,9 +2586,11 @@ export class DshTuiApp {
       this.assistantSegmentBaseText = ''
       this.assistantTurnText = ''
       this.activeHistoryAssistant = null
-      this.quoteStore.clearAll()
+      this.resetQuoteCatalog()
       this.clearShellSessionState()
       this.resetTurnProcessViews()
+      this.editor.setText('')
+      this.hintBar.setHint(null)
       this.statusBar.setStatus(this.currentStatus)
       this.flushPendingAssistantStream()
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
@@ -2524,23 +2610,48 @@ export class DshTuiApp {
       this.transcript.appendNotice(`已省略更早 ${history.omittedTurns} 轮历史（共 ${history.totalTurns} 轮，展示最近 ${history.turns.length} 轮）`)
     }
     const normalizedTurns = history.turns.map((turn) => {
-      const parsed = parseImageMapBlock(stripShellContextBlocks(turn.userText))
-      const seen = new Set<number>()
+      const parsed = parsePromptMapBlocks(stripShellContextBlocks(turn.userText))
+      const seenImages = new Set<number>()
       const images: ImageReference[] = []
-      for (const entry of turn.images ?? parsed.entries) {
-        if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0 || seen.has(entry.index)) continue
-        seen.add(entry.index)
+      for (const entry of turn.images ?? parsed.images) {
+        if (!Number.isSafeInteger(entry.index) || entry.index < 1 || entry.path.length === 0 || seenImages.has(entry.index)) continue
+        seenImages.add(entry.index)
         images.push({ index: entry.index, path: entry.path })
+      }
+      const seenQuotes = new Set<number>()
+      const quotes: QuoteReference[] = []
+      for (const entry of turn.quotes ?? parsed.quotes) {
+        if (
+          !Number.isSafeInteger(entry.index) ||
+          entry.index < 1 ||
+          entry.text.length === 0 ||
+          !['session', 'clipboard', 'snippet'].includes(entry.source) ||
+          (entry.sourceLine !== undefined && (!Number.isSafeInteger(entry.sourceLine) || entry.sourceLine < 1)) ||
+          seenQuotes.has(entry.index)
+        ) {
+          continue
+        }
+        seenQuotes.add(entry.index)
+        quotes.push({
+          index: entry.index,
+          text: entry.text,
+          source: entry.source,
+          ...(entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}),
+        })
       }
       return {
         ...turn,
         userText: parsed.text,
         ...(images.length > 0 ? { images } : {}),
+        ...(quotes.length > 0 ? { quotes } : {}),
       }
     })
     this.resetImageCatalog()
     this.registerImageEntries(history.images)
     for (const turn of normalizedTurns) this.registerImageEntries(turn.images)
+    this.resetQuoteCatalog()
+    this.registerQuoteEntries(history.quotes)
+    for (const turn of normalizedTurns) this.registerQuoteEntries(turn.quotes)
     this.processStore.importResumeHistory(normalizedTurns)
     const turns = this.processStore.turns
     for (let index = 0; index < turns.length; index += 1) {
@@ -2549,7 +2660,10 @@ export class DshTuiApp {
       const source = normalizedTurns[index]
       const userText = source?.userText ?? turn.userText
       const images = source?.images ?? []
-      if (userText || images.length > 0) this.transcript.appendUserMessage(userText, images)
+      const quotes = source?.quotes ?? []
+      if (userText || images.length > 0 || quotes.length > 0) {
+        this.transcript.appendUserMessage(userText, images, quotes)
+      }
       if (userText) this.sessionHistory.push({ role: 'user', text: userText })
       for (const notice of turn.notices ?? []) this.transcript.appendNotice(notice)
       if (turn.steps.some((step) => step.kind !== 'assistant')) {
@@ -2754,7 +2868,7 @@ export class DshTuiApp {
       this.activeOverlay = null
       overlay.close()
     }
-    if (this.drawerActive) this.drawer.close('back')
+    if (this.drawerActive) this.drawer.close()
     this.flushPendingAssistantStream()
     this.editor.closeAutocomplete()
     const viewer = new ShellOutputViewer(record, {
@@ -2965,7 +3079,7 @@ export class DshTuiApp {
         this.activeAssistantSegmentText = ''
         break
       case 'user': {
-        const block = this.transcript.appendUserMessage(op.text, op.images ?? [])
+        const block = this.transcript.appendUserMessage(op.text, op.images ?? [], op.quotes ?? [])
         if (op.steer !== undefined) {
           op.steer.block = block
           block.setSteerStatus(op.steer.state)

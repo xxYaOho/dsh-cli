@@ -3,7 +3,6 @@ import test from 'node:test'
 import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
 import type { HistoryToolEntry } from '../../dist/protocol/types.js'
 import type { ProcessStep, ProcessTurnRecord } from '../../dist/tui/process-store.js'
-import { QuoteStore } from '../../dist/tui/quote-store.js'
 import { SidebarPanel } from '../../dist/tui/sidebar.js'
 
 function thinking(text: string, durationMs = 1200): ProcessStep {
@@ -24,7 +23,7 @@ function makeTurn(turnId: string, steps: ProcessStep[], userText = 'request'): P
 
 function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
   const state = { turns, running: false, closeCalls: 0, cols, rows }
-  const panel = new SidebarPanel(new QuoteStore(), {
+  const panel = new SidebarPanel({
     getTurns: () => state.turns,
     isRunning: () => state.running,
     getRows: () => state.rows,
@@ -32,10 +31,9 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     onRequestClose: () => {
       state.closeCalls += 1
     },
-    onRequestSend: () => {},
     onToggleZoom: () => {},
   })
-  panel.open('process')
+  panel.open()
   panel.setZoomed(true)
   return { panel, state }
 }

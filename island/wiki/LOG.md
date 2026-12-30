@@ -7,6 +7,9 @@
 > - <ingest|lint|code> | <主题或页面> | <一句话说明>
 > ~~~
 
+## 2026-12-30
+- code | code/INDEX.md 与引用/过程详单/AltScreen 协同页 | 归档侧栏 Quotes tab（抽屉仅保留 Process，移除 QuoteStore/引用篮/只读镜像/g 跳转与头部计数，引用统一输入框内联、原文来源走对话流 Ctrl+O 与 findQuoteLine 来源行），`!` Shell 草稿禁用 Ctrl+L 并给出本地化提示，同步测试与文档；`raw/` 保持原样
+
 ## 2026-12-28
 - code | code/INDEX.md | 同步 Sidebar 抽屉化改造：`SidebarPanel`/`DrawerController` overlay 与 `f` full-window、删除 `ProcessInspectorController`/`Ctrl+T`、底色 token 与 `g` 来源跳转、测试清单更新
 - ingest | 过程详单并入抽屉双模式决策 / inline-tui-alternate-screen-coexistence / tui-process-folding-and-continuous-wave / pi-tui-kitty-release-and-approval-crash-pitfalls | 回写抽屉双模式决策撤销原 7 组分化、`/about` 独占冻结延迟与抽屉 overlay 实时渲染、Kitty Release 当前入口

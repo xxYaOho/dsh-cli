@@ -4,7 +4,6 @@ import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@earen
 import type { HistoryToolEntry } from '../../dist/protocol/types.js'
 import type { ProcessStep, ProcessTurnRecord, SubagentActivityRecord } from '../../dist/tui/process-store.js'
 import { TurnProcessStore } from '../../dist/tui/process-store.js'
-import { QuoteStore, type QuoteItem } from '../../dist/tui/quote-store.js'
 import { SidebarPanel } from '../../dist/tui/sidebar.js'
 import type { AppAppearance } from '../../dist/tui/theme.js'
 
@@ -30,7 +29,6 @@ function makeTurn(turnId: string, steps: ProcessStep[], userText = ''): ProcessT
 function makePanel(opts: {
   turns?: ProcessTurnRecord[]
   getTurns?: () => readonly ProcessTurnRecord[]
-  store?: QuoteStore
   rows?: number
   isRunning?: () => boolean
   appearance?: AppAppearance
@@ -41,15 +39,13 @@ function makePanel(opts: {
     turns: opts.turns ?? [],
     rows: opts.rows ?? 24,
     backs: 0,
-    sends: [] as QuoteItem[][],
     renders: 0,
     zooms: 0,
     running: opts.isRunning ?? (() => false),
     prompts: [] as Array<{ agentSessionId: string; name: string; text: string }>,
     interrupts: [] as Array<{ agentSessionId: string; name: string }>,
   }
-  const store = opts.store ?? new QuoteStore()
-  const panel = new SidebarPanel(store, {
+  const panel = new SidebarPanel({
     getTurns: opts.getTurns ?? (() => state.turns),
     isRunning: () => state.running(),
     getRows: () => state.rows,
@@ -58,9 +54,6 @@ function makePanel(opts: {
     },
     onRequestClose: () => {
       state.backs += 1
-    },
-    onRequestSend: (items) => {
-      state.sends.push(items)
     },
     onToggleZoom: () => {
       state.zooms += 1
@@ -75,7 +68,7 @@ function makePanel(opts: {
     },
     ...(opts.appearance === undefined ? {} : { appearance: opts.appearance }),
   })
-  return { panel, state, store }
+  return { panel, state }
 }
 
 function plainLines(panel: SidebarPanel, width = 64): string[] {
@@ -129,9 +122,8 @@ test('grouping: consecutive assistant steps merge, empty-steps turn emits no hea
     makeTurn('turn-b', [assistant('turn-b 开头')]),
   ]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   const lines = trimmedLines(panel)
-  assert.equal(panel.activeTab, 'process')
   assert.equal(lines.length, 24, 'drawer spans the full terminal height')
   assert.equal(lines[2], '   Turn 1 · 第一个问题')
   assert.equal(lines[3], '   ▸ Thought · 1.5s · 计划')
@@ -151,7 +143,7 @@ test('cross-turn adjacent assistant steps stay separate nodes with their own Tur
     makeTurn('turn-b', [assistant('B 的开头')], '问题 B'),
   ]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   const lines = trimmedLines(panel)
   assert.equal(lines[2], '   Turn 1 · 问题 A')
   assert.equal(lines[3], '   ▸ Assistant · A 的结尾')
@@ -171,7 +163,7 @@ test('e expands all nodes and c collapses all; expanded details carry no field l
     makeTurn('turn-b', [assistant('turn-b 开头')]),
   ]
   const { panel } = makePanel({ turns, rows: 30 })
-  panel.open('process')
+  panel.open()
   panel.handleInput('k')
   panel.handleInput('k')
   assert.equal(focusedRowText(panel), ' ▸ ▸ read · src/main.ts')
@@ -226,7 +218,7 @@ test('thinking durationMs formats: undefined, 0, negative, NaN, 500, 1500, 10500
     ], 'q'),
   ]
   const { panel } = makePanel({ turns, rows: 28 })
-  panel.open('process')
+  panel.open()
   panel.handleInput('e')
   const lines = trimmedLines(panel)
   assert.equal(lines[2], '   Turn 1 · q')
@@ -257,7 +249,7 @@ test('sanitization strips ANSI sequences, normalizes CRLF/CR and maps control ch
     ], 'q'),
   ]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.handleInput('e')
   const lines = trimmedLines(panel)
   assert.equal(lines[3], '   ▾ Assistant · 红色')
@@ -285,7 +277,7 @@ test('tool details: muted summary, red error, plain diff lines, empty strings om
     ], 'q'),
   ]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.handleInput('e')
   const lines = trimmedLines(panel)
   assert.equal(lines[3], '   ▾ write · a.ts')
@@ -302,7 +294,7 @@ test('tool details: muted summary, red error, plain diff lines, empty strings om
 test('empty assistant text renders bare title and bare (empty) placeholder line', () => {
   const turns = [makeTurn('t', [assistant('')], 'q')]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.handleInput('e')
   const lines = trimmedLines(panel)
   assert.equal(lines[3], ' ▸ ▾ Assistant')
@@ -315,7 +307,7 @@ test('all-empty turns render blank line plus muted empty-state line, with no Tur
     [] as ProcessTurnRecord[],
   ]) {
     const { panel } = makePanel({ turns })
-    panel.open('process')
+    panel.open()
     const lines = trimmedLines(panel)
     assert.equal(lines[2], '')
     assert.equal(lines[3], '   暂无过程明细（思考 / 工具调用）')
@@ -326,7 +318,7 @@ test('all-empty turns render blank line plus muted empty-state line, with no Tur
 test('space and enter both toggle the focused node caret and detail lines', () => {
   const turns = [makeTurn('turn-a', [thinking('think', 500), assistant('ans')], 'q')]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.handleInput('k')
   assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 500ms · think')
   panel.handleInput(' ')
@@ -339,7 +331,7 @@ test('space and enter both toggle the focused node caret and detail lines', () =
 
 test('scroll: viewport follows focus; PageUp/PageDown scroll clamped; expanding re-reveals focus', () => {
   const { panel } = makePanel({ turns: manyNodeTurns() })
-  panel.open('process')
+  panel.open()
   process.stdout.write('')
   const initial = trimmedLines(panel)
   assert.equal(focusedRowText(panel), ' ▸ ▸ Assistant · a24')
@@ -363,7 +355,7 @@ test('stale focus id falls back to the last node when turns change across refres
   const { panel, state } = makePanel({
     turns: [makeTurn('turn-a', [thinking('t1', 1), assistant('a1')], 'q')],
   })
-  panel.open('process')
+  panel.open()
   panel.handleInput('k')
   assert.equal(focusedRowText(panel), ' ▸ ▸ Thought · 1ms · t1')
   state.turns = [makeTurn('turn-b', [assistant('b1'), assistant('b2 tail')], 'q2')]
@@ -374,16 +366,15 @@ test('stale focus id falls back to the last node when turns change across refres
 test('expanded set survives close and reopen; focus resets to last node; toggle still collapses', () => {
   const turns = [makeTurn('turn-a', [thinking('tt', 1), assistant('aa')], 'q')]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.handleInput('k')
   panel.handleInput('\r')
   assert.equal(rowText(panel, 3), ' ▸ ▾ Thought · 1ms · tt')
   panel.handleInput('\x1b')
   assert.equal(state.backs, 1)
   panel.closeState()
-  panel.open('process')
+  panel.open()
   assert.equal(panel.active, true)
-  assert.equal(panel.activeTab, 'process')
   assert.equal(rowText(panel, 2), '   Turn 1 · q')
   assert.equal(rowText(panel, 3), '   ▾ Thought · 1ms · tt')
   assert.equal(rowText(panel, 4), '     tt')
@@ -394,32 +385,19 @@ test('expanded set survives close and reopen; focus resets to last node; toggle 
   assert.equal(rowText(panel, 4), '   ▸ Assistant · aa')
   panel.handleInput('\r')
   panel.closeState()
-  panel.open('process')
+  panel.open()
   assert.equal(rowText(panel, 3), '   ▾ Thought · 1ms · tt')
   assert.equal(rowText(panel, 4), '     tt')
-})
-
-test('left arrow switches back to Quotes tab, right arrow on Process tab is ignored', () => {
-  const turns = [makeTurn('t', [assistant('x')], 'q')]
-  const { panel } = makePanel({ turns })
-  panel.open('process')
-  const before = trimmedLines(panel).join('\n')
-  panel.handleInput('\x1b[C')
-  assert.equal(panel.activeTab, 'process')
-  assert.equal(trimmedLines(panel).join('\n'), before)
-  panel.handleInput('\x1b[D')
-  assert.equal(panel.activeTab, 'quotes')
 })
 
 test('ctrl+c is left to the main screen: the focused panel neither closes nor cancels', () => {
   const turns = manyNodeTurns()
   const { panel, state } = makePanel({ turns, isRunning: () => true })
-  panel.open('process')
+  panel.open()
   assert.equal(rowText(panel, 23), ' ↑↓ 移动 · Enter 展开 · e/c · f 全屏 · Esc 关闭')
   panel.handleInput('\x03')
   assert.equal(panel.active, true)
   assert.equal(state.backs, 0)
-  assert.equal(state.sends.length, 0)
 })
 
 test('streaming TurnProcessStore: assistant deltas merge, markDirty keeps expansion and focus, new turns append below', () => {
@@ -427,7 +405,7 @@ test('streaming TurnProcessStore: assistant deltas merge, markDirty keeps expans
   store.startTurn('turn-a', '第一个问题')
   store.appendAssistantDelta('第一片 ')
   const { panel } = makePanel({ getTurns: () => store.turns })
-  panel.open('process')
+  panel.open()
   const lines = trimmedLines(panel)
   assert.equal(lines[2], '   Turn 1 · 第一个问题')
   assert.equal(lines[3], ' ▸ ▸ Assistant · 第一片')
@@ -469,7 +447,7 @@ test('width matrix 24/36/40/80/120: every rendered line fits the panel width and
   ], '问一个很长的用户问题来测试截断行为是否符合预期')]
   for (const width of [24, 36, 40, 80, 120]) {
     const { panel } = makePanel({ turns: longTurns, rows: 20 })
-    panel.open('process')
+    panel.open()
     panel.handleInput('e')
     const lines = panel.render(width)
     assert.equal(lines.length, 20)
@@ -491,11 +469,11 @@ test('narrow width 36 and 24: chrome hints shrink and long text truncates within
 
   {
     const { panel } = makePanel({ turns: longTurns, rows: 16 })
-    panel.open('process')
+    panel.open()
     panel.handleInput('e')
     const lines = trimmedLines(panel, 36)
     assert.equal(lines.length, 16)
-    assert.equal(lines[0], ' Esc 关闭   │   Quotes   0   Process')
+    assert.equal(lines[0], ' Esc 关闭   │   Process')
     assert.ok(lines.join('\n').includes('Turn 1 · 问一个很长的用户问题来…'), 'turn header truncated with ellipsis')
     assert.ok(lines.join('\n').includes('▸ ▾ edit'), 'focused edit row stays visible')
     assert.equal(lines[15], ' ↑↓ Enter · e/c · f 全屏 · Esc 关闭')
@@ -503,65 +481,52 @@ test('narrow width 36 and 24: chrome hints shrink and long text truncates within
   }
   {
     const { panel } = makePanel({ turns: longTurns, rows: 12 })
-    panel.open('process')
+    panel.open()
     panel.handleInput('e')
     const lines = trimmedLines(panel, 24)
     assert.equal(lines.length, 12)
-    assert.equal(lines[0], 'Esc 关闭 │  Quotes   0')
+    assert.equal(lines[0], 'Esc 关闭 │  Proc')
     assert.ok(lines.join('\n').includes('很长的助手回答'), 'body text visible')
     assert.ok(lines[11]?.startsWith(' ↑↓/Enter · f 全屏 · Es'), lines[11])
     assertLinesFit(panel.render(24), 24)
   }
 })
 
-test('drawer header keeps long hints untruncated at the 30-column target and focuses tabs with a heavy rule segment', () => {
+test('drawer header keeps the close keycap and Process label untruncated at 30/36/40/48/60 columns', () => {
   const turns = [makeTurn('t', [assistant('x')], 'q')]
   for (const width of [30, 36, 40, 48, 60]) {
     const { panel } = makePanel({ turns, rows: 12 })
-    panel.open('process')
+    panel.open()
     panel.render(width)
     const lines = trimmedLines(panel, width)
     assert.ok(lines[0]?.includes('Esc 关闭'), `width ${width} keeps the close keycap: ${lines[0]}`)
-    assert.ok(lines[0]?.includes('Quotes'), `width ${width} keeps Quotes tab: ${lines[0]}`)
     assert.ok(lines[0]?.includes(width < 36 ? 'Proc' : 'Process'), `width ${width} tab label`)
+    assert.equal(lines[0]?.includes('Quotes'), false, 'Quotes tab is archived')
+    assert.equal(/\d/.test(lines[0] ?? ''), false, `width ${width} has no quote count badge: ${lines[0]}`)
     assert.ok(lines.at(-1)?.startsWith(' ↑↓'), `width ${width} process hint row: ${lines.at(-1)}`)
     assert.equal(lines.at(-1)?.endsWith('…'), false, `width ${width} hint is not cut mid-glyph: ${lines.at(-1)}`)
     assertLinesFit(panel.render(width), width)
   }
-
-  const store = new QuoteStore()
-  const { panel } = makePanel({ store, rows: 12 })
-  panel.open('quotes')
-  const focused = panel.render(40)
-  const plainFocused = focused.map((line) => stripTerminalSequences(line))
-  assert.ok(plainFocused[0]?.includes('Quotes'), plainFocused[0])
-  assert.ok(focused[1]?.includes('━'), 'focused tab zone draws a heavy underline segment under the active tab')
-  // Moving focus into the list clears the tab underline; the pills stay unchanged.
-  store.add('引用')
-  panel.markDirty()
-  panel.handleInput('\x1b[B')
-  assert.equal(panel.quoteZone, 'list')
-  const listFocused = panel.render(40)
-  assert.ok(!listFocused[1]?.includes('━'), 'list focus leaves the rule plain')
-  assert.ok(stripTerminalSequences(listFocused[0] ?? '').includes('Quotes'), listFocused[0])
 })
 
-test('drawer header is clickable: close keycap, Quotes tab and Process tab update state and handle misses', () => {
-  const store = new QuoteStore()
-  store.add('引用')
-  const { panel, state } = makePanel({ store, rows: 12 })
-  panel.open('process')
+test('drawer header is clickable: only the close keycap is interactive and removed tab keys are ignored', () => {
+  const { panel, state } = makePanel({ turns: [makeTurn('t', [assistant('x')], 'q')], rows: 12 })
+  panel.open()
   panel.render(36)
   const click = (x: number, y = 0): TuiMouseEvent => ({
     type: 'click', button: 'left', x, y, screenX: x, screenY: y,
     width: 36, height: 12, shift: false, alt: false, ctrl: false, clickCount: 1,
   })
-  // Quotes tab hit range (after close and divider).
-  assert.deepEqual(panel.handleMouse(click(16)), { handled: true, render: true })
-  assert.equal(panel.activeTab, 'quotes')
-  panel.render(36)
-  assert.deepEqual(panel.handleMouse(click(30)), { handled: true, render: true })
-  assert.equal(panel.activeTab, 'process')
+  // Clicking the Process label or empty header space does nothing.
+  const processCol = trimmedLines(panel, 36)[0]?.indexOf('Process') ?? -1
+  assert.ok(processCol > 0)
+  assert.equal(panel.handleMouse(click(processCol)), undefined)
+  assert.equal(panel.handleMouse(click(35)), undefined)
+  // Tab-switch and quote-list keys are inert.
+  for (const key of ['[', ']', '1', '2', 's', 'a', 'x', 'u', 'g', ' ']) {
+    panel.handleInput(key)
+  }
+  assert.equal(state.backs, 0)
   // Close keycap at the far left.
   assert.deepEqual(panel.handleMouse(click(2)), { handled: true, render: true })
   assert.equal(state.backs, 1)
@@ -569,71 +534,9 @@ test('drawer header is clickable: close keycap, Quotes tab and Process tab updat
   assert.equal(panel.handleMouse(click(2, 4)), undefined)
 })
 
-test('quote footer and process hint tiers stay untruncated at 30/36/40 columns across footer states', () => {
-  const store = new QuoteStore()
-  for (let i = 1; i <= 12; i += 1) store.add(`引用 ${i}`, { selected: i <= 2 })
-  const { panel } = makePanel({ store, rows: 14 })
-  for (const width of [30, 36, 40]) {
-    panel.closeState()
-    panel.open('quotes')
-    panel.activeCardIdx = 0
-    const footer = () => trimmedLines(panel, width).slice(-2)
-    const check = (label: string): void => {
-      const [line1, line2] = footer()
-      assert.ok(line1 && line1.length > 0, `${label} @${width} line1 present`)
-      assert.ok(line2 && line2.length > 0, `${label} @${width} line2 present`)
-      assert.equal(line1.endsWith('…'), false, `${label} @${width} buttons not truncated: ${line1}`)
-      assert.equal(line2.endsWith('…'), false, `${label} @${width} hint not truncated: ${line2}`)
-      assertLinesFit(panel.render(width), width)
-    }
-    check('list')
-    panel.handleInput('\x1b[B')
-    panel.handleInput('\r')
-    assert.equal(panel.editingCard, true)
-    check('editing')
-    panel.handleInput('\x1b')
-    panel.handleInput('x')
-    assert.equal(panel.clearConfirm, true)
-    check('clear-confirm')
-    panel.handleInput('\x1b')
-    // Move to the action bar with the cursor.
-    for (let i = 0; i < 15; i += 1) panel.handleInput('\x1b[B')
-    assert.equal(panel.quoteZone, 'actions')
-    check('actions')
-  }
-})
-
-
-test('quotes mouse: wheel scrolls the list and click selects the card under the pointer', () => {
-  const store = new QuoteStore()
-  for (let i = 1; i <= 6; i += 1) store.add(`引用 ${i}`)
-  const { panel } = makePanel({ store, rows: 20 })
-  panel.open('quotes')
-  panel.render(48)
-  const wheel = (delta: number): TuiMouseEvent => ({
-    type: 'wheel', button: 'none', x: 5, y: 5, screenX: 5, screenY: 5,
-    width: 48, height: 19, shift: false, alt: false, ctrl: false, wheelDelta: delta,
-  })
-  assert.deepEqual(panel.handleMouse(wheel(3)), { handled: true, render: true })
-  assert.equal(panel.rightScroll, 3)
-  panel.handleMouse(wheel(-3))
-  assert.equal(panel.rightScroll, 0)
-  panel.render(48)
-  // Each card is 4 rows (header, quote, comment hint, blank); row 2 is the body top.
-  const click: TuiMouseEvent = {
-    type: 'click', button: 'left', x: 5, y: 2 + 4 + 1, screenX: 5, screenY: 7,
-    width: 48, height: 19, shift: false, alt: false, ctrl: false, clickCount: 1,
-  }
-  assert.deepEqual(panel.handleMouse(click), { handled: true, render: true })
-  assert.equal(panel.quoteZone, 'list')
-  assert.equal(panel.activeCardIdx, 1)
-})
-
 test('drawer surface paints scheme tokens across rows and re-applies after inline resets', () => {
-  const store = new QuoteStore()
-  store.add('引用原文', { comment: '评论' })
-  const { panel } = makePanel({ store, rows: 12 })
-  panel.open('quotes')
+  const { panel } = makePanel({ turns: [makeTurn('t', [assistant('x')], 'q')], rows: 12 })
+  panel.open()
   const dark = panel.render(48)
   assert.equal(dark.length, 12)
   assert.ok(dark[0]?.startsWith(DARK_BG))
@@ -647,19 +550,18 @@ test('drawer surface paints scheme tokens across rows and re-applies after inlin
 })
 
 test('dirty cache: repeated frames reuse one render; markDirty and appearance changes rebuild once', () => {
-  const store = new QuoteStore()
-  store.add('第一条引用')
-  const { panel } = makePanel({ store, rows: 16 })
-  panel.open('quotes')
+  const turns = [makeTurn('t', [assistant('第一条过程')], 'q')]
+  const { panel } = makePanel({ turns, rows: 16 })
+  panel.open()
   const first = panel.render(48)
   for (let i = 0; i < 40; i += 1) {
     assert.equal(panel.render(48), first, 'unchanged frame returns the cached line array')
   }
-  store.add('第二条引用')
+  turns.push(makeTurn('t2', [assistant('SECOND_TURN_NODE')], 'q2'))
   panel.markDirty()
   const second = panel.render(48)
   assert.notEqual(second, first)
-  assert.ok(plainLines(panel, 48).join('\n').includes('#2'))
+  assert.ok(plainLines(panel, 48).join('\n').includes('SECOND_TURN_NODE'))
   const third = panel.render(48)
   assert.equal(third, second)
   panel.focused = true
@@ -708,7 +610,7 @@ function focusSubagentNode(panel: SidebarPanel): void {
 test('i opens the prompt editor on a continuable subagent node and Enter delivers the message', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')], '委托计算')]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   panel.handleInput('i')
@@ -726,7 +628,7 @@ test('i opens the prompt editor on a continuable subagent node and Enter deliver
 test('Esc cancels the prompt editor without delivering', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   panel.handleInput('i')
@@ -740,7 +642,7 @@ test('Esc cancels the prompt editor without delivering', () => {
 test('x interrupts only after a second confirm press and other keys cancel it', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   panel.handleInput('x')
@@ -768,7 +670,7 @@ test('x interrupts only after a second confirm press and other keys cancel it', 
 test('one-shot subagents show no prompt affordance and i delivers nothing', () => {
   const turns = [makeTurn('turn-a', [subagentStep({ mode: 'one-shot' }), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   const lines = trimmedLines(panel).join('\n')
@@ -782,7 +684,7 @@ test('one-shot subagents show no prompt affordance and i delivers nothing', () =
 test('i and x do nothing when focus is not on a subagent node', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.render(64)
 
   panel.handleInput('i')
@@ -797,7 +699,7 @@ test('i and x do nothing when focus is not on a subagent node', () => {
 test('focus on a continuable subagent advertises i/x in the drawer hint', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   const lines = trimmedLines(panel)
@@ -810,7 +712,7 @@ test('subagent hint degrades in narrow drawers instead of vanishing', () => {
   const { panel: idlePanel } = makePanel({
     turns: [makeTurn('turn-a', [subagentStep({ status: 'completed' }), assistant('父回复')])],
   })
-  idlePanel.open('process')
+  idlePanel.open()
   idlePanel.render(40)
   idlePanel.handleInput('\x1b[A')
   idlePanel.render(40)
@@ -820,7 +722,7 @@ test('subagent hint degrades in narrow drawers instead of vanishing', () => {
   assert.ok(!idleHint.includes('x 中断'), `idle hint omits the interrupt entry: ${idleHint}`)
 
   const running = makePanel({ turns: [makeTurn('turn-a', [subagentStep(), assistant('父回复')])] })
-  running.panel.open('process')
+  running.panel.open()
   running.panel.render(40)
   running.panel.handleInput('\x1b[A')
   running.panel.render(40)
@@ -833,7 +735,7 @@ test('subagent hint degrades in narrow drawers instead of vanishing', () => {
 test('action toasts surface in the Process drawer and zoom footer', async () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
 
   panel.handleInput('x')
@@ -872,7 +774,7 @@ test('action toasts surface in the Process drawer and zoom footer', async () => 
 test('Escape belongs to the subagent modal states, not to closing the drawer', () => {
   const turns = [makeTurn('turn-a', [subagentStep(), assistant('父回复')])]
   const { panel } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   focusSubagentNode(panel)
   assert.equal(panel.capturesEscape(), false, 'plain process view does not capture escape')
 
@@ -895,7 +797,7 @@ test('failed subagent actions surface failure toasts instead of success', async 
     turns,
     onSubagentPrompt: () => Promise.reject(new Error('SUBAGENT_NOT_CONTINUABLE')),
   })
-  promptFail.panel.open('process')
+  promptFail.panel.open()
   promptFail.panel.render(64)
   promptFail.panel.handleInput('i')
   promptFail.panel.handleInput('试')
@@ -909,7 +811,7 @@ test('failed subagent actions surface failure toasts instead of success', async 
     turns,
     onSubagentInterrupt: () => Promise.reject(new Error('SUBAGENT_CONTROL_UNAVAILABLE')),
   })
-  interruptFail.panel.open('process')
+  interruptFail.panel.open()
   interruptFail.panel.render(64)
   interruptFail.panel.handleInput('x')
   interruptFail.panel.handleInput('x')
@@ -926,7 +828,7 @@ test('long failure toasts truncate in narrow drawers instead of falling back to 
     rows: 14,
     onSubagentInterrupt: () => Promise.reject(new Error('SUBAGENT_CONTROL_UNAVAILABLE 后端没有组合子代理控制服务，无法请求中断')),
   })
-  panel.open('process')
+  panel.open()
   panel.render(36)
   panel.handleInput('x')
   panel.handleInput('x')
@@ -943,7 +845,7 @@ test('long failure toasts truncate in narrow drawers instead of falling back to 
 test('losing keyboard focus clears an active subagent modal', () => {
   const turns = [makeTurn('turn-a', [subagentStep()], '委托')]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.render(64)
   panel.focused = true
 
@@ -971,7 +873,7 @@ test('losing keyboard focus clears an active subagent modal', () => {
 test('closing and reopening the drawer drops a stale prompt draft and interrupt confirm', () => {
   const turns = [makeTurn('turn-a', [subagentStep()], '委托')]
   const { panel, state } = makePanel({ turns })
-  panel.open('process')
+  panel.open()
   panel.render(64)
   panel.handleInput('i')
   panel.handleInput('stale draft')
@@ -979,7 +881,7 @@ test('closing and reopening the drawer drops a stale prompt draft and interrupt 
 
   panel.closeState()
   assert.equal(panel.capturesEscape(), false)
-  panel.open('process')
+  panel.open()
   panel.render(64)
   panel.handleInput('\r')
   assert.equal(state.prompts.length, 0, 'Enter after reopening toggles the node instead of sending the old draft')
@@ -988,74 +890,11 @@ test('closing and reopening the drawer drops a stale prompt draft and interrupt 
   panel.handleInput('x')
   assert.equal(panel.capturesEscape(), true)
   panel.closeState()
-  panel.open('process')
+  panel.open()
   panel.render(64)
   panel.handleInput('x')
   assert.equal(state.interrupts.length, 0)
   assert.ok(trimmedLines(panel).join('\n').includes('再次按 x 中断 Subagent calc'), 'confirm re-arms from scratch')
-})
-
-test('switching tabs clears the prompt editor and interrupt confirm', () => {
-  const turns = [makeTurn('turn-a', [subagentStep()], '委托')]
-  const { panel, state } = makePanel({ turns })
-  panel.open('process')
-  panel.render(64)
-  panel.handleInput('i')
-  panel.handleInput('draft')
-  assert.equal(panel.capturesEscape(), true)
-
-  panel.switchTab('quotes')
-  assert.equal(panel.activeTab, 'quotes')
-  assert.equal(panel.capturesEscape(), false)
-  panel.switchTab('process')
-  panel.render(64)
-  panel.handleInput('\r')
-  assert.equal(state.prompts.length, 0, 'the hidden editor must not capture Enter after a tab switch')
-  assert.ok(!trimmedLines(panel).join('\n').includes('插话 calc >'))
-
-  panel.handleInput('x')
-  assert.equal(panel.capturesEscape(), true)
-  panel.switchTab('quotes')
-  assert.equal(panel.capturesEscape(), false, 'tab switch drops the pending interrupt confirm')
-  panel.switchTab('process')
-  panel.render(64)
-  panel.handleInput('x')
-  assert.equal(state.interrupts.length, 0, 'first x only arms a fresh confirm')
-  assert.ok(trimmedLines(panel).join('\n').includes('再次按 x 中断 Subagent calc'))
-  panel.handleInput('x')
-  assert.equal(state.interrupts.length, 1)
-})
-
-test('mouse tab clicks while a subagent modal is active reset the modal before switching', () => {
-  const store = new QuoteStore()
-  store.add('引用')
-  const turns = [makeTurn('turn-a', [subagentStep()], '委托')]
-  const { panel, state } = makePanel({ turns, store, rows: 12 })
-  panel.open('process')
-  panel.render(36)
-  const click = (x: number): TuiMouseEvent => ({
-    type: 'click', button: 'left', x, y: 0, screenX: x, screenY: 0,
-    width: 36, height: 12, shift: false, alt: false, ctrl: false, clickCount: 1,
-  })
-
-  panel.handleInput('i')
-  panel.handleInput('draft')
-  assert.equal(panel.capturesEscape(), true)
-  assert.deepEqual(panel.handleMouse(click(16)), { handled: true, render: true })
-  assert.equal(panel.activeTab, 'quotes')
-  assert.equal(panel.capturesEscape(), false, 'mouse tab switch clears the hidden prompt editor')
-
-  panel.switchTab('process')
-  panel.render(36)
-  panel.handleInput('x')
-  assert.equal(panel.capturesEscape(), true)
-  assert.deepEqual(panel.handleMouse(click(16)), { handled: true, render: true })
-  assert.equal(panel.activeTab, 'quotes')
-  assert.equal(panel.capturesEscape(), false, 'mouse tab switch clears the interrupt confirm')
-  panel.switchTab('process')
-  panel.render(36)
-  panel.handleInput('x')
-  assert.equal(state.interrupts.length, 0, 'confirm must not survive a mouse tab switch')
 })
 
 test('prompt affordance matches bridge: only continuable subagents accept messages; idle nodes ignore x', () => {
@@ -1064,7 +903,7 @@ test('prompt affordance matches bridge: only continuable subagents accept messag
     if (step.kind === 'tool' && step.subagent !== undefined && !('mode' in overrides)) delete step.subagent.mode
     const turns = [makeTurn('turn-a', [step], '委托')]
     const { panel, state } = makePanel({ turns })
-    panel.open('process')
+    panel.open()
     panel.render(64)
     const hint = trimmedLines(panel).join('\n')
     assert.ok(hint.includes('不可插话'), hint)
@@ -1076,7 +915,7 @@ test('prompt affordance matches bridge: only continuable subagents accept messag
   }
 
   const idle = makePanel({ turns: [makeTurn('turn-a', [subagentStep({ status: 'completed' })], '委托')] })
-  idle.panel.open('process')
+  idle.panel.open()
   idle.panel.render(64)
   idle.panel.handleInput('x')
   assert.equal(idle.panel.capturesEscape(), false)

@@ -104,18 +104,6 @@ async function openProcessOnSubagent(h: Harness): Promise<void> {
   assert.ok(screen.includes('i 插话'), `subagent node must be focused: ${screen}`)
 }
 
-async function clickQuotesTab(h: Harness): Promise<void> {
-  const screenLines = h.app.tui.getScreenLines().map((line) => stripTerminalSequences(line))
-  const headerIdx = screenLines.findIndex((line) => line.includes('Esc 关闭') && line.includes('Quotes'))
-  assert.ok(headerIdx >= 0, `drawer header missing:\n${screenLines.join('\n')}`)
-  const col = screenLines[headerIdx]!.indexOf('Quotes')
-  const x = col + 2
-  const y = headerIdx + 1
-  h.mt.emitInput(`\x1b[<0;${x};${y}M`)
-  h.mt.emitInput(`\x1b[<0;${x};${y}m`)
-  await sleep(20)
-}
-
 test('subagent prompt and interrupt RPC failures show failure toasts in the drawer', async () => {
   const h = await createHarness()
   try {
@@ -228,49 +216,6 @@ test('an approval card that steals focus clears an active subagent modal', async
     h.mt.emitInput('\r')
     await sleep(30)
     assert.equal(sent.length, 0, 'Enter after focus returns must not send the dropped draft')
-  } finally {
-    await h.close()
-  }
-})
-
-test('clicking the Quotes tab while a subagent modal is active clears the modal', async () => {
-  const h = await createHarness()
-  try {
-    const sent: AgentSendParams[] = []
-    stubAgentSend(h.engine, async (params) => {
-      sent.push(params)
-      return { messageId: 'm-1' }
-    })
-    let interrupted = 0
-    stubAgentInterrupt(h.engine, async () => {
-      interrupted += 1
-      return { accepted: true }
-    })
-    await openProcessOnSubagent(h)
-
-    h.mt.emitInput('i')
-    await sleep(10)
-    for (const ch of 'draft') h.mt.emitInput(ch)
-    await clickQuotesTab(h)
-    const panel = drawerPanel(h.app)
-    assert.equal(panel.activeTab, 'quotes')
-    assert.equal(panel.capturesEscape(), false, 'mouse tab switch clears the hidden prompt editor')
-    h.mt.emitInput('\r')
-    await sleep(30)
-    assert.equal(sent.length, 0, 'hidden prompt editor must not capture Enter after switching tabs')
-
-    h.mt.emitInput(']')
-    await sleep(10)
-    h.app.tui.renderNow()
-    h.mt.emitInput('x')
-    await sleep(10)
-    assert.ok(screenPlain(h.app).includes('再次按 x 中断 Subagent calc'))
-    await clickQuotesTab(h)
-    assert.equal(panel.activeTab, 'quotes')
-    assert.equal(panel.capturesEscape(), false, 'mouse tab switch clears the interrupt confirm')
-    h.mt.emitInput('x')
-    await sleep(30)
-    assert.equal(interrupted, 0, 'interrupt confirm must not survive a mouse tab switch')
   } finally {
     await h.close()
   }

@@ -16,7 +16,6 @@ import { classifyQuoteCapture } from '../../dist/tui/clipboard.js'
 import { DshEditor } from '../../dist/tui/autocomplete.js'
 import { QuestionCard } from '../../dist/tui/overlays.js'
 import { editorTheme } from '../../dist/tui/theme.js'
-import { QuoteStore } from '../../dist/tui/quote-store.js'
 import { DrawerController, drawerWidthFor, SidebarPanel } from '../../dist/tui/sidebar.js'
 import { DshSettingApp } from '../../dist/tui/setting-app.js'
 import {
@@ -190,16 +189,15 @@ test('SidebarPanel renders exact drawer height and fits tiny terminal bounds (T9
     [NaN, NaN, 1, 1],
   ]
   for (const [w, h, expCols, expRows] of cases) {
-    const panel = new SidebarPanel(new QuoteStore(), {
+    const panel = new SidebarPanel({
       getTurns: () => [],
       isRunning: () => false,
       getRows: () => h,
       requestRender: () => {},
       onRequestClose: () => {},
-      onRequestSend: () => {},
       onToggleZoom: () => {},
     })
-    panel.open('quotes')
+    panel.open()
     const screen = panel.render(w)
     const expectedHeight = Math.max(1, expRows)
     assert.equal(screen.length, expectedHeight, `drawer height @${w}x${h}`)
@@ -219,27 +217,25 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
   })
   tui.start()
   tui.renderNow()
-  const store = new QuoteStore()
-  const drawer = new DrawerController(tui, store, {
+  const drawer = new DrawerController(tui, {
     getTurns: () => [],
     isRunning: () => false,
     getRows: () => mt.rows,
     getCols: () => mt.columns,
     requestRender: () => tui.requestRender(),
-    onSendQuotes: () => {},
     onClosed: () => {},
   })
   try {
-    drawer.open('process')
+    drawer.open()
     tui.renderNow()
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 84, width: 36, height: 30 })
     const screen = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(screen.length, 30)
-    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Quotes'), 'row 0 keeps main text left and drawer right')
+    assert.ok(screen[0]?.startsWith('MAIN-0') && screen[0]?.includes('Process'), 'row 0 keeps main text left and drawer right')
     assert.ok(screen[29]?.startsWith('MAIN-29'), 'main text stays visible left of the drawer on the last row')
     assert.ok(screen[29]?.slice(84).includes('Esc 关闭'), 'drawer footer occupies the last row of the right column')
     for (const line of screen) {
-      assert.ok(!line?.slice(0, 84).includes('Quotes'), 'drawer never bleeds into the main region')
+      assert.ok(!line?.slice(0, 84).includes('Process'), 'drawer never bleeds into the main region')
     }
 
     mt.resize(100, 24)
@@ -248,7 +244,7 @@ test('DrawerController mounts a right-anchored full-height overlay covering the 
     assert.deepEqual(drawer.getBounds(), { row: 0, col: 70, width: 30, height: 24 })
     const resized = tui.getScreenLines().map((line) => stripTerminalSequences(line))
     assert.equal(resized.length, 24)
-    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Quotes'), '30-column compact header visible')
+    assert.ok(resized[0]?.startsWith('MAIN-0') && resized[0]?.includes('Proc'), '30-column compact header visible')
     assert.ok(resized[23]?.startsWith('MAIN-23'), 'last row keeps main column left of the drawer')
     assert.ok(resized[23]?.slice(70).includes('Esc 关闭'), '30-column drawer hint fits the last row')
 
