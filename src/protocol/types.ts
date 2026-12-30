@@ -623,6 +623,120 @@ export const BRIDGE_METHODS = [
   'runtime.applyAuxiliary',
 ] as const satisfies readonly BridgeMethod[]
 
+type AssertNever<T extends never> = T
+
+type MissingBridgeMethods = Exclude<BridgeMethod, (typeof BRIDGE_METHODS)[number]>
+
+export type BridgeMethodsExhaustive = AssertNever<MissingBridgeMethods>
+
+export type BridgeHandlerMap = {
+  [M in BridgeMethod]: (
+    params: BridgeMethodMap[M]['params'],
+  ) => Promise<BridgeMethodMap[M]['result']> | BridgeMethodMap[M]['result']
+}
+
+export interface ClientRpcSpec<M extends BridgeMethod, Opt extends boolean = false> {
+  readonly wire: M
+  readonly optionalParams?: Opt
+  readonly resolveTimeoutMs?: (params: BridgeMethodMap[M]['params']) => number | undefined
+}
+
+export function defineRpcSpec<M extends BridgeMethod, Opt extends boolean = false>(
+  spec: ClientRpcSpec<M, Opt>,
+): ClientRpcSpec<M, Opt> {
+  return spec
+}
+
+export const CLIENT_RPC_SPECS = {
+  init: defineRpcSpec({
+    wire: 'runtime.init',
+    optionalParams: true,
+    resolveTimeoutMs: (p) => (p.timeoutMs && p.timeoutMs > 0 ? p.timeoutMs + 2000 : undefined),
+  }),
+  shutdown: defineRpcSpec({
+    wire: 'runtime.shutdown',
+    optionalParams: true,
+    resolveTimeoutMs: () => 10_000,
+  }),
+  createSession: defineRpcSpec({ wire: 'session.create' }),
+  listSessions: defineRpcSpec({ wire: 'session.list', optionalParams: true }),
+  resumeSession: defineRpcSpec({ wire: 'session.resume' }),
+  compactSession: defineRpcSpec({ wire: 'session.compact', resolveTimeoutMs: () => 45_000 }),
+  sendTurn: defineRpcSpec({ wire: 'turn.send' }),
+  cancelTurn: defineRpcSpec({ wire: 'turn.cancel', resolveTimeoutMs: () => 15_000 }),
+  agentSend: defineRpcSpec({ wire: 'agent.send', resolveTimeoutMs: () => 15_000 }),
+  agentInterrupt: defineRpcSpec({ wire: 'agent.interrupt', resolveTimeoutMs: () => 15_000 }),
+  respondApproval: defineRpcSpec({ wire: 'approval.respond' }),
+  respondQuestion: defineRpcSpec({ wire: 'question.respond' }),
+  setModel: defineRpcSpec({ wire: 'config.setModel' }),
+  previewModelEfforts: defineRpcSpec({ wire: 'config.previewModelEfforts' }),
+  setEffort: defineRpcSpec({ wire: 'config.setEffort' }),
+  setPermission: defineRpcSpec({ wire: 'config.setPermission' }),
+  setPlanMode: defineRpcSpec({ wire: 'config.setPlanMode' }),
+  listWorktrees: defineRpcSpec({ wire: 'worktree.list' }),
+  runWorktreeAction: defineRpcSpec({ wire: 'worktree.action', resolveTimeoutMs: () => 30_000 }),
+  getMcpStatus: defineRpcSpec({
+    wire: 'mcp.status',
+    optionalParams: true,
+    resolveTimeoutMs: () => 20_000,
+  }),
+  describeCredentials: defineRpcSpec({ wire: 'credentials.describe', resolveTimeoutMs: () => 10_000 }),
+  setCredential: defineRpcSpec({ wire: 'credentials.set', resolveTimeoutMs: () => 10_000 }),
+  accountState: defineRpcSpec({
+    wire: 'account.state',
+    optionalParams: true,
+    resolveTimeoutMs: () => 15_000,
+  }),
+  accountSignIn: defineRpcSpec({
+    wire: 'account.signIn',
+    optionalParams: true,
+    resolveTimeoutMs: () => 15_000,
+  }),
+  accountCancelSignIn: defineRpcSpec({ wire: 'account.cancelSignIn', resolveTimeoutMs: () => 15_000 }),
+  accountSignOut: defineRpcSpec({
+    wire: 'account.signOut',
+    optionalParams: true,
+    resolveTimeoutMs: () => 15_000,
+  }),
+  discoverModels: defineRpcSpec({ wire: 'provider.discoverModels', resolveTimeoutMs: () => 15_000 }),
+  refreshProviders: defineRpcSpec({
+    wire: 'runtime.refreshProviders',
+    optionalParams: true,
+    resolveTimeoutMs: () => 15_000,
+  }),
+  applyAuxiliary: defineRpcSpec({ wire: 'runtime.applyAuxiliary' }),
+} as const
+
+export type ClientRpcMethodName = keyof typeof CLIENT_RPC_SPECS
+
+type ClientRpcWire<K extends ClientRpcMethodName> = (typeof CLIENT_RPC_SPECS)[K]['wire']
+
+type ClientRpcOptionalParams<K extends ClientRpcMethodName> =
+  (typeof CLIENT_RPC_SPECS)[K] extends { readonly optionalParams?: infer Optional }
+    ? true extends Optional
+      ? true
+      : false
+    : false
+
+type MappedClientRpcWires = ClientRpcWire<ClientRpcMethodName>
+
+type MissingClientRpcWires = Exclude<BridgeMethod, MappedClientRpcWires>
+
+type DuplicateClientRpcWires = {
+  [K in ClientRpcMethodName]: ClientRpcWire<K> extends ClientRpcWire<Exclude<ClientRpcMethodName, K>> ? K : never
+}[ClientRpcMethodName]
+
+export type ClientRpcBijectionProof = [
+  AssertNever<MissingClientRpcWires>,
+  AssertNever<DuplicateClientRpcWires>,
+]
+
+export type ClientEngineRpcMethods = {
+  [K in ClientRpcMethodName]: ClientRpcOptionalParams<K> extends true
+    ? (params?: BridgeMethodMap[ClientRpcWire<K>]['params']) => Promise<BridgeMethodMap[ClientRpcWire<K>]['result']>
+    : (params: BridgeMethodMap[ClientRpcWire<K>]['params']) => Promise<BridgeMethodMap[ClientRpcWire<K>]['result']>
+}
+
 export type BridgeEvent =
   | { kind: 'turn.started'; sessionId: string; turnId: string }
   | { kind: 'text.delta'; turnId: string; channel: 'assistant' | 'thinking'; text: string }
@@ -748,36 +862,7 @@ export interface DisconnectInfo {
   logPath?: string
 }
 
-export interface ClientEngine {
-  init(params?: RuntimeInitParams): Promise<RuntimeInitResult>
-  shutdown(): Promise<RuntimeShutdownResult>
-  createSession(params: SessionCreateParams): Promise<SessionCreateResult>
-  listSessions(): Promise<SessionListResult>
-  resumeSession(params: SessionResumeParams): Promise<SessionResumeResult>
-  compactSession(params: SessionCompactParams): Promise<SessionCompactResult>
-  sendTurn(params: TurnSendParams): Promise<TurnSendResult>
-  cancelTurn(params: TurnCancelParams): Promise<TurnCancelResult>
-  agentSend(params: AgentSendParams): Promise<AgentSendResult>
-  agentInterrupt(params: AgentInterruptParams): Promise<AgentInterruptResult>
-  respondApproval(params: ApprovalRespondParams): Promise<ApprovalRespondResult>
-  respondQuestion(params: QuestionRespondParams): Promise<QuestionRespondResult>
-  setModel(params: ConfigSetModelParams): Promise<ConfigSetModelResult>
-  previewModelEfforts(params: ConfigPreviewModelEffortsParams): Promise<ConfigPreviewModelEffortsResult>
-  setEffort(params: ConfigSetEffortParams): Promise<ConfigSetEffortResult>
-  setPermission(params: ConfigSetPermissionParams): Promise<ConfigSetPermissionResult>
-  setPlanMode(params: ConfigSetPlanModeParams): Promise<ConfigSetPlanModeResult>
-  listWorktrees(params: WorktreeListParams): Promise<WorktreeListResult>
-  runWorktreeAction(params: WorktreeActionParams): Promise<WorktreeActionResult>
-  getMcpStatus(params?: McpStatusParams): Promise<McpStatusResult>
-  describeCredentials(params: CredentialsDescribeParams): Promise<CredentialsDescribeResult>
-  setCredential(params: CredentialsSetParams): Promise<CredentialsSetResult>
-  accountState(params?: AccountStateParams): Promise<AccountStateResult>
-  accountSignIn(params?: AccountSignInParams): Promise<AccountStateResult>
-  accountCancelSignIn(params: AccountCancelSignInParams): Promise<AccountStateResult>
-  accountSignOut(params?: AccountSignOutParams): Promise<AccountStateResult>
-  discoverModels(params: ProviderDiscoverModelsParams): Promise<ProviderDiscoverModelsResult>
-  refreshProviders(): Promise<RuntimeRefreshProvidersResult>
-  applyAuxiliary(params: RuntimeApplyAuxiliaryParams): Promise<RuntimeApplyAuxiliaryResult>
+export interface ClientEngine extends ClientEngineRpcMethods {
   onEvent(listener: (event: BridgeEvent, seq: number) => void): () => void
   onDisconnect(listener: (info: DisconnectInfo) => void): () => void
   close(): void

@@ -12,6 +12,7 @@ import path from 'node:path'
 import {
   ProtocolError,
   type BridgeEvent,
+  type BridgeHandlerMap,
   type BridgeMethod,
   type BridgeMethodMap,
   type DisconnectInfo,
@@ -131,12 +132,27 @@ export type ServerRequestHandler = <M extends BridgeMethod>(
   params: BridgeMethodMap[M]['params'],
 ) => Promise<BridgeMethodMap[M]['result']>
 
+function dispatchBridgeHandler<M extends BridgeMethod>(
+  handlers: BridgeHandlerMap,
+  method: M,
+  params: unknown,
+): Promise<BridgeMethodMap[M]['result']> | BridgeMethodMap[M]['result'] {
+  if (!Object.prototype.hasOwnProperty.call(handlers, method)) {
+    throw new ProtocolError('UNKNOWN_METHOD', `Unknown method ${String(method)}`)
+  }
+  const handler = handlers[method] as (
+    params: BridgeMethodMap[M]['params'],
+  ) => Promise<BridgeMethodMap[M]['result']> | BridgeMethodMap[M]['result']
+  return handler(params as BridgeMethodMap[M]['params'])
+}
+
 export class NdjsonSocketServer {
   private readonly socketPath: string
   private readonly maxLineBytes: number
   private readonly server: net.Server
   private readonly clients = new Set<net.Socket>()
   private handler: ServerRequestHandler | null = null
+  private handlerMap: BridgeHandlerMap | null = null
   private eventSeq = 0
   private closed = false
 
@@ -148,6 +164,12 @@ export class NdjsonSocketServer {
 
   onRequest(handler: ServerRequestHandler): void {
     this.handler = handler
+    this.handlerMap = null
+  }
+
+  onRequestMap(handlers: BridgeHandlerMap): void {
+    this.handlerMap = handlers
+    this.handler = null
   }
 
   async listen(): Promise<void> {
@@ -243,7 +265,9 @@ export class NdjsonSocketServer {
     method: BridgeMethod,
     params: unknown,
   ): Promise<void> {
-    if (!this.handler) {
+    const handler = this.handler
+    const handlerMap = this.handlerMap
+    if (!handler && !handlerMap) {
       this.writeResponse(socket, id, {
         ok: false,
         error: { code: 'NO_HANDLER', message: `No handler registered for ${method}` },
@@ -251,7 +275,9 @@ export class NdjsonSocketServer {
       return
     }
     try {
-      const result = await this.handler(method, params as never)
+      const result = handlerMap !== null
+        ? await dispatchBridgeHandler(handlerMap, method, params)
+        : await handler!(method, params as never)
       this.writeResponse(socket, id, { ok: true, result })
     } catch (err) {
       const wireErr: WireError =
