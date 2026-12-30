@@ -372,14 +372,14 @@ test('StatusBar stays two rows, hides unavailable usage, degrades by priority an
   // HintBar honours the same inset.
   let hintInset = 30
   const hintInsetBar = new HintBar({ getRightInset: () => hintInset })
-  hintInsetBar.setQuoteCount(2)
+  hintInsetBar.setHint('主列提示')
   const hintRaw = hintInsetBar.render(80)[0] ?? ''
   const hintPlain = stripTerminalSequences(hintRaw)
   assert.equal(visibleWidth(hintRaw), 80)
-  assert.ok(hintPlain.slice(0, 50).includes('view quote (2) ⇧→'), hintPlain)
+  assert.ok(hintPlain.slice(0, 50).includes('主列提示'), hintPlain)
   assert.equal(hintPlain.slice(50).trim(), '', 'hint stays inside the main column')
   hintInset = 0
-  assert.ok(stripTerminalSequences(hintInsetBar.render(80)[0] ?? '').includes('view quote (2) ⇧→'))
+  assert.ok(stripTerminalSequences(hintInsetBar.render(80)[0] ?? '').includes('主列提示'))
 
   // Compact one-row fallback follows model -> badges -> path priority and drops cache usage whole.
   const compact = new StatusBar({ ...base, cwd: '/Users/tester/very/long/nested/repo' }, { homeDir: home })
@@ -427,14 +427,11 @@ test('StatusBar stays two rows, hides unavailable usage, degrades by priority an
 test('HintBar renders contextual and transient hints outside the bottom bar', () => {
   const hint = new HintBar()
   assert.deepEqual(hint.render(80), [''], 'empty hint row keeps its single reserved row to avoid layout jumps')
-  hint.setQuoteCount(2)
-  assert.ok(stripTerminalSequences(hint.render(80)[0] ?? '').includes('view quote (2) ⇧→'))
   hint.setHint('再按一次 Ctrl+C 退出')
   const line = stripTerminalSequences(hint.render(80)[0] ?? '')
   assert.ok(line.includes('再按一次 Ctrl+C 退出'))
-  assert.ok(!line.includes('view quote'), 'transient hint reuses the same row')
   hint.setHint(null)
-  assert.ok(stripTerminalSequences(hint.render(80)[0] ?? '').includes('view quote (2)'))
+  assert.deepEqual(hint.render(80), [''], 'clearing the hint returns to the reserved blank row')
   hint.setMaxRows(0)
   assert.deepEqual(hint.render(80), [])
   hint.setMaxRows(1)

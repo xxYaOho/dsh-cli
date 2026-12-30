@@ -4,6 +4,7 @@ import { visibleWidth } from '@earendil-works/pi-tui'
 import {
   BUILTINS,
   isQuoteTriggerKey,
+  isShellCommandDraft,
   normalizeFileToken,
   parseUserInput,
 } from '../../dist/tui/input-parser.js'
@@ -68,6 +69,23 @@ test('parseUserInput treats a leading ! line as a local shell command, never a p
   assert.equal(parseUserInput('hello ! world').kind, 'prompt')
   assert.equal(parseUserInput('echo !').kind, 'prompt')
   assert.equal(parseUserInput('first line\n! second line').kind, 'prompt')
+})
+
+test('parseUserInput and isShellCommandDraft keep quote-block drafts out of the local shell branch', () => {
+  const mixed = '! ls -la\n[quote-1]\n评论A\n\n普通说明'
+  assert.equal(isShellCommandDraft(mixed), false)
+  const parsed = parseUserInput(mixed)
+  assert.equal(parsed.kind, 'prompt')
+  if (parsed.kind === 'prompt') assert.equal(parsed.text, mixed)
+
+  const inlineComment = '! ls\n[quote-1] 同行评论'
+  assert.equal(isShellCommandDraft(inlineComment), false)
+  assert.equal(parseUserInput(inlineComment).kind, 'prompt')
+
+  assert.equal(isShellCommandDraft('! ls -la'), true)
+  assert.equal(isShellCommandDraft('  !echo hi'), true)
+  assert.equal(isShellCommandDraft('! ls [quote-1]'), true)
+  assert.equal(parseUserInput('! ls [quote-1]').kind, 'shell')
 })
 
 test('parseUserInput extracts multiple inline skills and normalizes @files while ignoring paths and emails', () => {

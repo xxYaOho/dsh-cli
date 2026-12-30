@@ -3,7 +3,9 @@ import path from 'node:path'
 import {
   CURSOR_MARKER,
   Editor,
+  decodePrintableKey,
   fuzzyFilter,
+  matchesKey,
   truncateToWidth,
   visibleWidth,
   type AutocompleteItem,
@@ -16,12 +18,15 @@ import {
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { QuoteCaptureSource } from './clipboard.js'
 import type { ImagePathRewriteResult } from './image-input.js'
-import { BUILTINS, getBuiltinDescriptions } from './input-parser.js'
+import { BUILTINS, getBuiltinDescriptions, isShellCommandDraft } from './input-parser.js'
+import { getQuoteCopy, quotePreviewLine } from './quote-copy.js'
+import { quoteHeaderIndex } from './quote-draft.js'
 import {
   BRAND_PRIMARY_HEX,
   akiraMagenta,
   paint,
   paintTruecolor,
+  semantic,
   type AppAppearance,
 } from './theme.js'
 
@@ -73,15 +78,27 @@ interface EditorSegmentLike {
   isWordLike?: boolean
 }
 
+interface EditorLayoutLine {
+  text: string
+  hasCursor?: boolean
+  cursorPos?: number
+}
+
 interface EditorInternals {
   state: { lines: string[]; cursorLine: number; cursorCol: number }
   autocompleteList?: { getSelectedItem(): SelectableItemLike | null }
   renderedAutocompleteHeight: number
   preferredVisualCol: number | null
   snappedFromCursorCol: number | null
+  lastAction: string | null
+  scrollOffset: number
   segment(text: string, mode?: 'grapheme' | 'word'): Iterable<EditorSegmentLike>
+  layoutText(contentWidth: number): EditorLayoutLine[]
   applySelectedCompletion(): boolean
   cancelAutocomplete(): void
+  pushUndoSnapshot(): void
+  exitHistoryBrowsing(): void
+  setCursorCol(col: number): void
 }
 
 const SKIP_DIRS = new Set(['.git', 'node_modules', '.tmp', 'dist', '.pnpm-store', '.next', 'coverage'])
@@ -305,6 +322,10 @@ export interface DshEditorOptions extends EditorOptions {
   rewriteImagePaths?: (text: string) => ImagePathRewriteResult
   /** Terminal color scheme used by the shell input frame palette. */
   appearance?: AppAppearance
+  /** Global interface locale for editor chrome copy. */
+  locale?: UiLocale
+  /** Look up original quote text for session-scoped `[quote-N]` previews. */
+  getQuoteText?: (index: number) => string | undefined
 }
 
 export interface QuoteEditorMode {
@@ -314,15 +335,15 @@ export interface QuoteEditorMode {
   reusedLastClipboard?: boolean
 }
 
-const IMAGE_PLACEHOLDER_TOKEN_RE = /\[image-[1-9]\d*\]/g
+const PLACEHOLDER_TOKEN_RE = /\[(?:image|quote)-[1-9]\d*\]/g
 
-function mergeImagePlaceholderSegments(
+function mergePlaceholderSegments(
   text: string,
   segments: Iterable<EditorSegmentLike>,
 ): Iterable<EditorSegmentLike> {
-  if (!text.includes('[image-')) return segments
+  if (!text.includes('[image-') && !text.includes('[quote-')) return segments
   const markers: Array<{ start: number; end: number; text: string }> = []
-  for (const match of text.matchAll(IMAGE_PLACEHOLDER_TOKEN_RE)) {
+  for (const match of text.matchAll(PLACEHOLDER_TOKEN_RE)) {
     const start = match.index
     if (start === undefined) continue
     markers.push({ start, end: start + match[0].length, text: match[0] })
@@ -382,24 +403,168 @@ export class DshEditor extends Editor {
   private quoteMode: QuoteEditorMode | null = null
   private shellFrameAppearance: AppAppearance
   private readonly rewriteImagePaths?: (text: string) => ImagePathRewriteResult
+  private readonly getQuoteText?: (index: number) => string | undefined
+  private readonly locale: UiLocale
   onBeforeRender?: () => void
 
   constructor(tui: TUI, theme: EditorTheme, options?: DshEditorOptions) {
     super(tui, theme, options)
     this.rewriteImagePaths = options?.rewriteImagePaths
+    this.getQuoteText = options?.getQuoteText
     this.shellFrameAppearance = options?.appearance ?? 'dark'
+    this.locale = options?.locale ?? detectTerminalLocale()
     this.maxEditorRows = 8
     this.maxAutocompleteRows = 5
     this.maxTotalRows = 13
     const internals = this as unknown as EditorInternals
     const baseSegment = internals.segment.bind(this)
-    internals.segment = (text, mode) => mergeImagePlaceholderSegments(text, baseSegment(text, mode))
+    internals.segment = (text, mode) => mergePlaceholderSegments(text, baseSegment(text, mode))
+    const baseLayoutText = internals.layoutText.bind(this)
+    internals.layoutText = (contentWidth) =>
+      this.decorateQuoteLayoutLines(baseLayoutText(contentWidth), contentWidth)
   }
 
   override handleInput(data: string): void {
+    if (this.handleQuoteHeaderBoundaryDelete(data)) return
+    if (this.isQuoteHeaderInsertion(data)) return
     const before = this.getText()
     super.handleInput(data)
     if (this.getText() !== before) this.rewriteImagePlaceholdersInState()
+  }
+
+  private isBackwardDeleteKey(data: string): boolean {
+    return (
+      data === '\x7f' ||
+      data === '\x08' ||
+      data === '\x1b\x7f' ||
+      data === '\x17' ||
+      data === '\x15' ||
+      matchesKey(data, 'backspace') ||
+      matchesKey(data, 'shift+backspace') ||
+      matchesKey(data, 'alt+backspace') ||
+      matchesKey(data, 'ctrl+w') ||
+      matchesKey(data, 'ctrl+u')
+    )
+  }
+
+  private isForwardDeleteKey(data: string): boolean {
+    return (
+      data === '\x1b[3~' ||
+      data === '\x04' ||
+      data === '\x0b' ||
+      matchesKey(data, 'delete') ||
+      matchesKey(data, 'ctrl+d') ||
+      matchesKey(data, 'alt+d') ||
+      matchesKey(data, 'alt+delete') ||
+      matchesKey(data, 'ctrl+k')
+    )
+  }
+
+  private handleQuoteHeaderBoundaryDelete(data: string): boolean {
+    const state = this.internals.state
+    const line = state.lines[state.cursorLine] ?? ''
+    const currentIsHeader = quoteHeaderIndex(line) !== null
+    if (this.isBackwardDeleteKey(data)) {
+      if (currentIsHeader) {
+        this.removeQuoteHeaderLine(state.cursorLine)
+        return true
+      }
+      if (state.cursorLine > 0 && state.cursorCol === 0) {
+        const previous = state.lines[state.cursorLine - 1] ?? ''
+        if (quoteHeaderIndex(previous) !== null) {
+          this.removeQuoteHeaderLine(state.cursorLine - 1)
+          return true
+        }
+      }
+      return false
+    }
+    if (this.isForwardDeleteKey(data)) {
+      if (currentIsHeader) {
+        this.removeQuoteHeaderLine(state.cursorLine)
+        return true
+      }
+      if (state.cursorLine < state.lines.length - 1 && state.cursorCol >= line.length) {
+        const next = state.lines[state.cursorLine + 1] ?? ''
+        if (quoteHeaderIndex(next) !== null) {
+          this.removeQuoteHeaderLine(state.cursorLine + 1, {
+            line: state.cursorLine,
+            col: line.length,
+          })
+          return true
+        }
+      }
+    }
+    return false
+  }
+
+  private isQuoteHeaderInsertion(data: string): boolean {
+    const state = this.internals.state
+    const line = state.lines[state.cursorLine] ?? ''
+    if (quoteHeaderIndex(line) === null) return false
+    if (data.includes('\x1b[200~') || data.includes('\x1b[201~')) return true
+    if (data === '\n' || data === '\x1b\r' || data === '\x1b[13;2~') return true
+    if (decodePrintableKey(data) !== undefined) return true
+    return data.length > 0 && !data.startsWith('\x1b') && data.charCodeAt(0) >= 32
+  }
+
+  private removeQuoteHeaderLine(
+    lineIndex: number,
+    cursor?: { line: number; col: number },
+  ): void {
+    const internals = this.internals
+    const state = internals.state
+    if (lineIndex < 0 || lineIndex >= state.lines.length) return
+    internals.exitHistoryBrowsing()
+    internals.lastAction = null
+    internals.pushUndoSnapshot()
+    state.lines.splice(lineIndex, 1)
+    if (state.lines.length === 0) state.lines = ['']
+    const targetLine = cursor ? cursor.line : lineIndex
+    state.cursorLine = Math.max(0, Math.min(state.lines.length - 1, targetLine))
+    const maxCol = (state.lines[state.cursorLine] ?? '').length
+    internals.setCursorCol(cursor ? Math.max(0, Math.min(maxCol, cursor.col)) : 0)
+    this.onChange?.(this.getText())
+    this.tui.requestRender()
+  }
+
+  private decorateQuoteLayoutLines(
+    lines: EditorLayoutLine[],
+    contentWidth: number,
+  ): EditorLayoutLine[] {
+    if (this.getQuoteText === undefined) return lines
+    for (const line of lines) {
+      const index = quoteHeaderIndex(line.text)
+      if (index === null) continue
+      const token = `[quote-${index}]`
+      if (line.text !== token) continue
+      const fullText = this.getQuoteText(index)
+      if (fullText === undefined) continue
+      const budget = contentWidth - visibleWidth(token) - 1
+      if (budget < 2) {
+        if (!line.hasCursor) line.text = semantic.accentBold(token)
+        continue
+      }
+      const preview = quotePreviewLine(fullText, budget)
+      if (preview.length === 0) continue
+      const styledPreview = semantic.muted(preview)
+      line.text = line.hasCursor
+        ? `${token} ${styledPreview}`
+        : `${semantic.accentBold(token)} ${styledPreview}`
+    }
+    return lines
+  }
+
+  setCursorPosition(line: number, col: number): void {
+    const internals = this.internals
+    const lines = internals.state.lines
+    const targetLine = Math.max(0, Math.min(lines.length - 1, Math.floor(line)))
+    const maxCol = (lines[targetLine] ?? '').length
+    internals.state.cursorLine = targetLine
+    internals.state.cursorCol = Math.max(0, Math.min(maxCol, Math.floor(col)))
+    internals.preferredVisualCol = null
+    internals.snappedFromCursorCol = null
+    internals.scrollOffset = 0
+    this.tui.requestRender()
   }
 
   override setText(text: string): void {
@@ -456,7 +621,8 @@ export class DshEditor extends Editor {
 
   /** True when the editor draft is a local `!` shell command (Quote Mode takes precedence). */
   isShellInputMode(): boolean {
-    return this.quoteMode === null && /^\s*!/.test(this.getText())
+    if (this.quoteMode !== null) return false
+    return isShellCommandDraft(this.getText())
   }
 
   setAppearance(appearance: AppAppearance): void {
@@ -571,6 +737,7 @@ export class DshEditor extends Editor {
 
   private renderQuoteBox(width: number): string[] {
     const mode = this.quoteMode!
+    const copy = getQuoteCopy(this.locale)
     const w = Math.max(1, Math.floor(width))
     const border = (s: string) => paintTruecolor(s, { color: QUOTE_PRIMARY_HEX })
     const innerW = Math.max(1, w - 2)
@@ -578,11 +745,11 @@ export class DshEditor extends Editor {
 
     const sourceTag =
       mode.source === 'clipboard'
-        ? ' · 剪贴板'
+        ? copy('quoteBoxSourceClipboard')
         : mode.source === 'snippet'
-          ? ' · 段落'
+          ? copy('quoteBoxSourceSnippet')
           : mode.source === 'empty'
-            ? ' · 待复制'
+            ? copy('quoteBoxSourceEmpty')
             : ''
     const titleRaw = ` Quote #${mode.nextId}${sourceTag} `
     const titleFitted = truncateToWidth(titleRaw, Math.max(1, innerW - 2), '…')
@@ -596,9 +763,9 @@ export class DshEditor extends Editor {
 
     const footerRaw =
       w >= 48
-        ? ' Enter 存入列表 · Shift+Enter 换行 · Esc 退出 '
+        ? copy('quoteBoxFooterWide')
         : w >= 30
-          ? ' Enter 存 · Esc 退 '
+          ? copy('quoteBoxFooterNarrow')
           : ''
     const footerFitted = footerRaw ? truncateToWidth(footerRaw, Math.max(0, innerW - 2), '') : ''
     const footerW = visibleWidth(footerFitted)
@@ -627,8 +794,8 @@ export class DshEditor extends Editor {
       previewLines.push(` ${bar} ${previewText}`)
     } else {
       const hint = mode.reusedLastClipboard
-        ? '剪贴板未变化 · ⌘C 复制新内容后按 Ctrl+L，或 Ctrl+P 选段落'
-        : '⌘C 复制选中文本后按 Ctrl+L，或 Ctrl+P 拾取上轮段落'
+        ? copy('quoteBoxReusedHint')
+        : copy('quoteBoxEmptyHint')
       const bar = paintTruecolor('▌', { color: QUOTE_PRIMARY_HEX })
       previewLines.push(` ${bar} ${paint(truncateToWidth(hint, previewBudget, '…'), { color: 3 })}`)
     }

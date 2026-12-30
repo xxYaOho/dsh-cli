@@ -6,12 +6,12 @@
  *   node scripts/preview-quote.mjs
  *
  * 体验要点：
- *   1. 在主屏复制任意一段文字（⌘C），按 Ctrl+L 进入底部琥珀色 Quote Mode 包裹框
+ *   1. 在主屏复制任意一段文字（⌘C），按 Ctrl+L 进入底部 Quote Mode 包裹框
  *      （也可直接按 Ctrl+P / Ctrl+N 拾取历史助手段落，无需复制）
- *   2. 输入评论后按 Enter 存入 Quote 列表（不会发送到对话）；空输入或 Esc 退出并恢复主屏草稿
- *   3. 按 Shift+→ 打开通用 Sidebar（顶部 Tabs: Quotes / Process，缩小终端 < 100 列自动全覆盖）
- *   4. 在 Quotes 列表按 ↑↓ 移至底部 [ send select ] / [ send all ] 后按 Enter 确认发送
- *   5. 按 Shift+← 或 Esc 返回主屏；双击 Ctrl+C 退出预览
+ *   2. 输入评论后按 Enter，引用以 [quote-N] 占位插入输入框并自带一行预览，
+ *      评论可继续编辑；可重复 Ctrl+L 添加多条；Enter 发送，Ctrl+O 展开草稿原文
+ *   3. 按 Shift+→ 打开仅含 Process 的右侧抽屉，Esc 或 Shift+← 收起返回主屏
+ *   4. 双击 Ctrl+C 退出预览
  */
 
 import { MockEngine } from '../dist/protocol/mock-engine.js'
@@ -24,13 +24,13 @@ const DEMO_HISTORY = [
     thinkingText: '先梳理主屏 Inline 约束与 Alternate Screen 侧栏的分工，再归纳动线闭环。',
     assistantText: [
       '## 1. 主屏零割裂：底部输入框承接 Quote Mode',
-      '在主对话中按 Ctrl+L 不再强行切屏，而是将底部输入框切换为琥珀色完整包裹框。系统自动读取剪贴板原文（也支持 Ctrl+P 拾取历史段落），评论后按 Enter 仅写入 Quote 列表，不直接进入对话。',
+      '在主对话中按 Ctrl+L 将底部输入框切换为引用包裹框。系统自动读取剪贴板原文（也支持 Ctrl+P 拾取历史段落），评论后按 Enter 将 [quote-N] 内联引用块插入输入框，不直接进入对话。',
       '',
       '## 2. 防连续 Enter 误触',
-      'Quote Mode 下空输入或 Esc 均退出评论并恢复原草稿；存入后开启 350ms 防连击冷却，且主屏空输入按 Enter 绝不误发 Quotes。',
+      'Quote Mode 下空输入或 Esc 均退出评论并恢复原草稿；插入引用后按 Ctrl+O 可展开原文与来源行，发送后对话流默认折叠原文。',
       '',
-      '## 3. 通用 Tab Sidebar 与最小宽度保护',
-      '按 Shift+→ 打开右侧通用 Sidebar（顶部内置 Quotes / Process 双 Tab），Shift+← 或 Esc 立即收起。宽屏（>=100 列）左右分栏，小视图（<100 列）自动整屏覆盖并保留顶部返回导航。',
+      '## 3. 过程抽屉',
+      '按 Shift+→ 打开仅含 Process 的右侧抽屉，Shift+← 或 Esc 立即收起。宽屏（>=100 列）贴右分栏，窄终端自动铺满宽度；引用不再出现在侧栏，统一在输入框内编辑。',
     ].join('\n'),
     tools: [
       {
@@ -101,16 +101,6 @@ const app = new DshTuiApp(engine, init, resumed, {
   onRequestExit: async () => {
     resolveExit?.()
   },
-})
-
-// 预置 2 条示例 Quote，打开即可体验底栏 view quote 提示与 Sidebar 交互
-app.quoteStore.add('在主对话中按 Ctrl+L 不再强行切屏，而是将底部输入框切换为琥珀色完整包裹框。', {
-  comment: '这个包裹框配色和主屏区分度可以再微调',
-  selected: true,
-})
-app.quoteStore.add('宽屏（>=100 列）左右分栏，小视图（<100 列）自动整屏覆盖并保留顶部返回导航。', {
-  comment: '小视图覆盖体验很顺',
-  selected: false,
 })
 
 app.start()

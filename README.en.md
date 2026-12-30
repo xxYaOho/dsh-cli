@@ -31,7 +31,7 @@ If you live in your terminal and want direct access to DeepSeek Harness with a c
 
 ### Quote & Annotate
 
-When a response is long and you want to comment on multiple excerpts without copying and stitching everything into one message, Quote lets you review the thread like inline code comments. Drag-select any text and press `Ctrl+L` (or `Cmd+L`) to stash a comment in the bottom quote box, then press `Shift+→` to review, edit, and dispatch selected quotes together with your main draft.
+When a response is long and you want to comment on multiple excerpts without copying and stitching everything into one message, Quote lets you review the thread like inline code comments. Drag-select or copy any text and press `Ctrl+L` (or `Cmd+L`) to enter a comment; the quote is inserted into the editor as a `[quote-N]` block with a one-line truncated preview and its own comment line directly below. Add as many quotes as you need and send once. The model receives a `[quote-map]` block with the original text and source, while the transcript collapses originals by default and toggles them with `Ctrl+O`; originals and sources stay in the transcript, and the `Shift+→` sidebar is dedicated to process details. Quote Mode is unavailable in a `!` shell draft until you send the command or remove the `!` prefix.
 
 ### Local Shell Commands
 

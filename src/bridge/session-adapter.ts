@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { ProtocolError } from '../protocol/types.js'
-import { parseImageMapBlock } from '../protocol/image-refs.js'
+import { parsePromptMapBlocks } from '../protocol/prompt-maps.js'
 import { stripShellContextBlocks } from '../protocol/shell-context.js'
 import { admitTurnImages } from './image-attachments.js'
 import { getOptionalService } from './dsh-types.js'
@@ -24,6 +24,7 @@ import type {
   SessionResumeResult,
   HistoryStep,
   ImageReference,
+  QuoteReference,
   SkillCatalogEntry,
   StatusSnapshot,
   TurnCancelParams,
@@ -344,15 +345,28 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
       const turn = ensureTurn(openTurn)
       // Each user message (initial prompt or steer) may start with its own
       // tagged local-shell context; strip it before concatenating into the turn.
-      const parsed = parseImageMapBlock(stripShellContextBlocks(messageText(message)))
+      const parsed = parsePromptMapBlocks(stripShellContextBlocks(messageText(message)))
       if (parsed.text !== '') {
         turn.userText = turn.userText === '' ? parsed.text : `${turn.userText}\n\n${parsed.text}`
       }
-      if (parsed.entries.length > 0) {
+      if (parsed.images.length > 0) {
         const images = turn.images ?? (turn.images = [])
-        for (const entry of parsed.entries) {
+        for (const entry of parsed.images) {
           if (!images.some((image) => image.index === entry.index)) {
             images.push({ index: entry.index, path: entry.path })
+          }
+        }
+      }
+      if (parsed.quotes.length > 0) {
+        const quotes = turn.quotes ?? (turn.quotes = [])
+        for (const entry of parsed.quotes) {
+          if (!quotes.some((quote) => quote.index === entry.index)) {
+            quotes.push({
+              index: entry.index,
+              text: entry.text,
+              source: entry.source,
+              ...(entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}),
+            })
           }
         }
       }
@@ -428,19 +442,27 @@ export function foldHistory(events: readonly DshSessionEvent[], maxRecentTurns: 
   }
   const recent = limit === 0 ? [] : ordered.slice(-limit)
   const catalog = new Map<number, string>()
+  const quoteCatalog = new Map<number, QuoteReference>()
   for (const turn of ordered) {
     for (const image of turn.images ?? []) {
       if (!catalog.has(image.index)) catalog.set(image.index, image.path)
+    }
+    for (const quote of turn.quotes ?? []) {
+      if (!quoteCatalog.has(quote.index)) quoteCatalog.set(quote.index, quote)
     }
   }
   const images: ImageReference[] = [...catalog.entries()]
     .sort((a, b) => a[0] - b[0])
     .map(([index, imagePath]) => ({ index, path: imagePath }))
+  const quotes: QuoteReference[] = [...quoteCatalog.entries()]
+    .sort((a, b) => a[0] - b[0])
+    .map(([, quote]) => quote)
   return {
     totalTurns,
     omittedTurns: Math.max(0, totalTurns - recent.length),
     turns: recent,
     ...(images.length > 0 ? { images } : {}),
+    ...(quotes.length > 0 ? { quotes } : {}),
   }
 }
 

@@ -71,14 +71,11 @@ export const drawerBg: Record<AppAppearance, string> = {
   light: '#e9edf2',
 }
 
-// Drawer header tokens: muted keycap and count badge that sit on the drawer surface
-// with enough contrast in both schemes.
-export const drawerHeaderTones: Record<
-  AppAppearance,
-  { keycapBg: string; keycapFg: string; badgeBg: string; badgeFg: string }
-> = {
-  dark: { keycapBg: '#303743', keycapFg: '#b8c1ce', badgeBg: '#283d66', badgeFg: '#a9c6ff' },
-  light: { keycapBg: '#d5dce6', keycapFg: '#4a5666', badgeBg: '#cfe0ff', badgeFg: '#1a56db' },
+// Drawer header tokens: muted keycap that sits on the drawer surface with enough
+// contrast in both schemes.
+export const drawerHeaderTones: Record<AppAppearance, { keycapBg: string; keycapFg: string }> = {
+  dark: { keycapBg: '#303743', keycapFg: '#b8c1ce' },
+  light: { keycapBg: '#d5dce6', keycapFg: '#4a5666' },
 }
 
 export function drawerBackgroundAnsi(appearance: AppAppearance): string {

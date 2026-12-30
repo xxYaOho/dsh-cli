@@ -1039,31 +1039,47 @@ test('shell input frame: Esc interrupts an active shell command before clearing 
   }
 })
 
-test('shell input frame: Quote Mode takes precedence and restores a ! draft with the frame', async () => {
-  const h = await createHarness({ locale: 'en', readClipboard: () => 'quoted text' })
+test('shell input frame: Ctrl+L is blocked on a ! draft with a localized hint and leaves the draft untouched', async () => {
+  const zh = await createHarness({ locale: 'zh', readClipboard: () => 'quoted text' })
   try {
-    h.app.editor.setText('! echo draft-before-quote')
-    assert.equal(hasShellFrame(h.app), true)
+    zh.app.editor.setText('! echo draft-before-quote')
+    assert.equal(hasShellFrame(zh.app), true)
 
-    h.mt.emitInput('\x0c')
-    assert.equal(h.app.isQuoteModeActive, true)
-    let plain = editorPlain(h.app)
-    assert.ok(plain[0]?.includes('Quote #1'), plain[0])
-    assert.ok(!plain.some((line) => line.includes('Shell')), 'Quote Mode must win while active')
+    zh.mt.emitInput('\x0c')
+    assert.equal(zh.app.isQuoteModeActive, false)
+    assert.equal(zh.app.editor.getText(), '! echo draft-before-quote')
+    assert.equal(hasShellFrame(zh.app), true, 'shell frame stays intact after blocked Ctrl+L')
+    const zhHint = zh.app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(zhHint.includes('Shell 命令不支持引用，请先发送或去掉 ! 前缀'), zhHint)
+    assert.equal(zh.engine.sentTurns.length, 0)
 
-    h.app.editor.setText('! note')
-    plain = editorPlain(h.app)
-    assert.ok(plain[0]?.includes('Quote #1'))
-    assert.ok(!plain.some((line) => line.includes('Shell')), '! comment inside Quote Mode keeps quote styling')
-
-    h.mt.emitInput('\r')
-    assert.equal(h.app.isQuoteModeActive, false)
-    assert.equal(h.app.quoteStore.items[0]?.comment, '! note')
-    assert.equal(h.app.editor.getText(), '! echo draft-before-quote')
-    assert.equal(hasShellFrame(h.app), true, 'restored ! draft returns to the shell frame')
-    assert.equal(h.engine.sentTurns.length, 0)
+    // Removing the leading ! makes the same draft eligible for Quote Mode again.
+    zh.app.editor.setText('echo draft-before-quote')
+    zh.mt.emitInput('\x0c')
+    assert.equal(zh.app.isQuoteModeActive, true)
+    zh.app.editor.setText('! note')
+    zh.mt.emitInput('\x0c')
+    assert.equal(zh.app.isQuoteModeActive, true, 'refreshing Quote Mode is not blocked by a ! comment')
+    zh.mt.emitInput('\r')
+    await sleep(10)
+    assert.equal(zh.app.isQuoteModeActive, false)
+    assert.equal(zh.app.editor.getText(), 'echo draft-before-quote\n\n[quote-1]\n! note')
+    assert.equal(zh.engine.sentTurns.length, 0)
   } finally {
-    await h.app.dispose()
+    await zh.app.dispose()
+  }
+
+  const en = await createHarness({ locale: 'en', readClipboard: () => 'quoted text' })
+  try {
+    en.app.editor.setText('! echo draft-before-quote')
+    en.mt.emitInput('\x0c')
+    assert.equal(en.app.isQuoteModeActive, false)
+    assert.equal(en.app.editor.getText(), '! echo draft-before-quote')
+    assert.equal(hasShellFrame(en.app), true)
+    const enHint = en.app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
+    assert.ok(enHint.includes('Shell commands do not support quotes'), enHint)
+  } finally {
+    await en.app.dispose()
   }
 })
 

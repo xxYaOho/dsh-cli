@@ -3,7 +3,6 @@ import test from 'node:test'
 import { stripTerminalSequences, visibleWidth, type TuiMouseEvent } from '@earendil-works/pi-tui'
 import type { HistoryToolEntry } from '../../dist/protocol/types.js'
 import type { ProcessStep, ProcessTurnRecord } from '../../dist/tui/process-store.js'
-import { QuoteStore } from '../../dist/tui/quote-store.js'
 import { SidebarPanel } from '../../dist/tui/sidebar.js'
 
 const DARK_BG = '\x1b[48;2;35;39;46m'
@@ -47,7 +46,7 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     cols,
     rows,
   }
-  const panel = new SidebarPanel(new QuoteStore(), {
+  const panel = new SidebarPanel({
     getTurns: () => state.turns,
     isRunning: () => state.running,
     getRows: () => state.rows,
@@ -57,14 +56,13 @@ function makeHarness(turns: ProcessTurnRecord[] = [], cols = 100, rows = 30) {
     onRequestClose: () => {
       state.closeCalls += 1
     },
-    onRequestSend: () => {},
     onToggleZoom: () => {},
   })
   return { panel, state }
 }
 
 function openZoom(h: ReturnType<typeof makeHarness>): void {
-  h.panel.open('process')
+  h.panel.open()
   h.panel.setZoomed(true)
   h.panel.render(h.state.cols)
 }
@@ -337,7 +335,7 @@ test('close and reopen keep the expanded set (shared lifecycle), reset focus and
   h.panel.handleInput('\x1b')
   assert.equal(h.state.closeCalls, 1)
   h.panel.closeState()
-  h.panel.open('process')
+  h.panel.open()
   h.panel.setZoomed(true)
 
   assert.deepEqual([...h.panel.expandedNodeIds].sort(), ['0:turn-i:0', '0:turn-i:1'])

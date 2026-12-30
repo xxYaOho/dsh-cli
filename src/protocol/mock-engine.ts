@@ -40,6 +40,7 @@ import {
   type McpStatusParams,
   type ProviderCatalogEntry,
   type ProviderDiscoverModelsParams,
+  type QuoteReference,
   type ProviderDiscoverModelsResult,
   type QuestionRespondParams,
   type ReasoningEffortOption,
@@ -63,7 +64,7 @@ import {
   type WorktreeEntry,
   type WorktreeListParams,
 } from './types.js'
-import { parseImageMapBlock } from './image-refs.js'
+import { parsePromptMapBlocks } from './prompt-maps.js'
 import { ModelEffortPolicy } from './model-effort-policy.js'
 
 export interface MockTurnContext {
@@ -129,6 +130,7 @@ interface MockSessionRecord {
   status: StatusSnapshot
   history: HistoryTurn[]
   images: Map<number, string>
+  quotes: Map<number, QuoteReference>
 }
 
 function uniqueImageReferences(entries: readonly ImageReference[]): ImageReference[] {
@@ -142,23 +144,58 @@ function uniqueImageReferences(entries: readonly ImageReference[]): ImageReferen
   return result
 }
 
-function normalizeStoredHistory(turns: readonly HistoryTurn[]): { turns: HistoryTurn[]; images: Map<number, string> } {
-  const catalog = new Map<number, string>()
+function uniqueQuoteReferences(entries: readonly QuoteReference[]): QuoteReference[] {
+  const seen = new Set<number>()
+  const result: QuoteReference[] = []
+  for (const entry of entries) {
+    if (
+      !Number.isSafeInteger(entry.index) ||
+      entry.index < 1 ||
+      entry.text.length === 0 ||
+      !['session', 'clipboard', 'snippet'].includes(entry.source) ||
+      (entry.sourceLine !== undefined && (!Number.isSafeInteger(entry.sourceLine) || entry.sourceLine < 1)) ||
+      seen.has(entry.index)
+    ) {
+      continue
+    }
+    seen.add(entry.index)
+    result.push({
+      index: entry.index,
+      text: entry.text,
+      source: entry.source,
+      ...(entry.sourceLine !== undefined ? { sourceLine: entry.sourceLine } : {}),
+    })
+  }
+  return result
+}
+
+function normalizeStoredHistory(turns: readonly HistoryTurn[]): {
+  turns: HistoryTurn[]
+  images: Map<number, string>
+  quotes: Map<number, QuoteReference>
+} {
+  const imageCatalog = new Map<number, string>()
+  const quoteCatalog = new Map<number, QuoteReference>()
   const normalized = turns.map((turn) => {
-    const parsed = parseImageMapBlock(turn.userText)
+    const parsed = parsePromptMapBlocks(turn.userText)
     const turnImages = uniqueImageReferences(
-      turn.images ?? parsed.entries.map(({ index, path }) => ({ index, path })),
+      turn.images ?? parsed.images.map(({ index, path }) => ({ index, path })),
     )
     for (const image of turnImages) {
-      if (!catalog.has(image.index)) catalog.set(image.index, image.path)
+      if (!imageCatalog.has(image.index)) imageCatalog.set(image.index, image.path)
+    }
+    const turnQuotes = uniqueQuoteReferences(turn.quotes ?? parsed.quotes)
+    for (const quote of turnQuotes) {
+      if (!quoteCatalog.has(quote.index)) quoteCatalog.set(quote.index, quote)
     }
     return {
       ...turn,
       userText: parsed.text,
       ...(turnImages.length > 0 ? { images: turnImages } : {}),
+      ...(turnQuotes.length > 0 ? { quotes: turnQuotes } : {}),
     }
   })
-  return { turns: normalized, images: catalog }
+  return { turns: normalized, images: imageCatalog, quotes: quoteCatalog }
 }
 
 interface ActiveTurnHistory {
@@ -311,7 +348,12 @@ export class MockEngine implements ClientEngine {
     if (options.initialHistory) {
       for (const [id, turns] of Object.entries(options.initialHistory)) {
         const normalized = normalizeStoredHistory(turns)
-        this.sessions.set(id, { status: { ...this.baseStatus }, history: normalized.turns, images: normalized.images })
+        this.sessions.set(id, {
+          status: { ...this.baseStatus },
+          history: normalized.turns,
+          images: normalized.images,
+          quotes: normalized.quotes,
+        })
       }
     }
 
@@ -421,7 +463,7 @@ export class MockEngine implements ClientEngine {
       planMode: false,
       planPending: undefined,
     }
-    this.sessions.set(sessionId, { status, history: [], images: new Map() })
+    this.sessions.set(sessionId, { status, history: [], images: new Map(), quotes: new Map() })
     if (status.effort !== undefined) {
       this.effortPolicy.rememberSelection(sessionId, {
         provider: status.provider,
@@ -482,6 +524,9 @@ export class MockEngine implements ClientEngine {
     const images: ImageReference[] = [...record.images.entries()]
       .sort((a, b) => a[0] - b[0])
       .map(([index, imagePath]) => ({ index, path: imagePath }))
+    const quotes: QuoteReference[] = [...record.quotes.entries()]
+      .sort((a, b) => a[0] - b[0])
+      .map(([, quote]) => structuredClone(quote))
     return {
       sessionId: params.sessionId,
       status: { ...record.status },
@@ -490,6 +535,7 @@ export class MockEngine implements ClientEngine {
         omittedTurns,
         turns: structuredClone(turns),
         ...(images.length > 0 ? { images } : {}),
+        ...(quotes.length > 0 ? { quotes } : {}),
       },
     }
   }
@@ -520,9 +566,9 @@ export class MockEngine implements ClientEngine {
     this.activeTurnId = turnId
 
     this.emit({ kind: 'turn.started', sessionId: params.sessionId, turnId })
-    const parsedTurn = parseImageMapBlock(params.text)
+    const parsedTurn = parsePromptMapBlocks(params.text)
     const turnImages = uniqueImageReferences(
-      parsedTurn.entries.map(({ index, path }) => ({ index, path })),
+      parsedTurn.images.map(({ index, path }) => ({ index, path })),
     )
     for (const image of turnImages) {
       if (!record.images.has(image.index)) record.images.set(image.index, image.path)
@@ -532,6 +578,10 @@ export class MockEngine implements ClientEngine {
         record.images.set(image.index, image.path)
       }
     }
+    const turnQuotes = uniqueQuoteReferences(parsedTurn.quotes)
+    for (const quote of turnQuotes) {
+      if (!record.quotes.has(quote.index)) record.quotes.set(quote.index, quote)
+    }
 
     const steps: HistoryStep[] = []
     const history: ActiveTurnHistory = {
@@ -540,6 +590,7 @@ export class MockEngine implements ClientEngine {
         turnId,
         userText: parsedTurn.text,
         ...(turnImages.length > 0 ? { images: turnImages } : {}),
+        ...(turnQuotes.length > 0 ? { quotes: turnQuotes } : {}),
         assistantText: '',
         tools: [],
         steps,

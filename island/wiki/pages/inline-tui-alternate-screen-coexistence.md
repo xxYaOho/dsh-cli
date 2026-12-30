@@ -2,7 +2,7 @@
 title: 主屏 TuiAltScreen 独立滚动区与共享 Alternate Screen 协同
 type: decision
 created: 2026-12-23
-updated: 2026-12-28
+updated: 2026-12-30
 sources: [raw/2026-12-23-tui-quote-review-plan.md]
 topic: TUI 架构
 tags: [tui, tui-alt-screen, scroll-view, alternate-screen, quote, stream-coalescer]
@@ -38,7 +38,7 @@ context: 3
 
 - 鼠标拖选由 `TuiAltScreen` 原生处理（字符/双击选词/三击选行/边缘自动滚动），松手通过 `copySelection` 回调调用 `writeSystemClipboard()`（macOS `pbcopy`，Linux `wl-copy` -> `xclip` -> `xsel`），失败时回退 OSC 52（`\x1b]52;c;...\x07`）。
 - 按 `Ctrl+L`（含 Kitty `Cmd+L`）调用 `enterOrRefreshQuoteMode()`：优先读取 `tui.readActiveSelectionText()`（内部对 `.d.ts` 标为 `private` 的 `getActiveSelectionText` 做单点运行时守卫读取），非空则作为 `source: 'session'` 直接进入底部输入框 Quote Mode 并清除选区防误复用；为空时依次回退系统剪贴板 `readSystemClipboard()` 与 `Ctrl+P`/`Ctrl+N` 历史段落拾取。
-- Quote 列表查看与批量发送经 `Shift+→` 打开贴右抽屉 overlay：`DrawerController` + `SidebarPanel`（顶部 `Esc 关闭` 键帽、`Quotes` 计数徽标与 `Quotes` / `Process` 胶囊 Tab，可点击头部，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', nonCapturing: true })` 合成在主视图之上，满高覆盖右侧一列并延伸到终端底行，不 suspend 主屏、不挤压 layout root；主视图 `StatusBar`/`HintBar` 通过 `getRightInset` 只占左侧主列。`f` 切 full-window（`top-left` + `100%` + margin 0），`g` 跳回引用来源行并 `tui.flash` 提示。触发键判定 `isQuoteTriggerKey()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
+- 引用统一在输入框内联完成，不再经侧栏查看或批量发送（2026-12-30 起 `Quotes` tab 与 `QuoteStore` 归档）；原文与来源行在对话流中按 `Ctrl+O` 展开，`TranscriptContainer.findQuoteLine()` 在创建引用时记录 `sourceLine` 并随 `[quote-map]` 发送。侧栏抽屉经 `Shift+→` 打开：`DrawerController` + `SidebarPanel`（顶部 `Esc 关闭` 键帽与 `Process` 单标签，仅关闭区可点击，`src/tui/sidebar.ts`），通过 `tui.showOverlay(..., { anchor: 'right-center', nonCapturing: true })` 合成在主视图之上，满高覆盖右侧一列并延伸到终端底行，不 suspend 主屏、不挤压 layout root；主视图 `StatusBar`/`HintBar` 通过 `getRightInset` 只占左侧主列。`f` 切 full-window（`top-left` + `100%` + margin 0）。触发键判定 `isQuoteTriggerKey()` 与 `!` Shell 草稿拦截 `isShellCommandDraft()` 位于 `src/tui/input-parser.ts`（旧 `quote-review.ts`、`QuoteReviewController` 与独立 `ProcessInspectorController` 均已删除）。
 
 ### 4. 抽屉为 overlay，仅 `/about` 副屏共享同一 Alternate Screen
 

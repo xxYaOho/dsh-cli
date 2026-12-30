@@ -1,5 +1,6 @@
 import path from 'node:path'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
+import { hasInlineQuoteBlock } from './quote-draft.js'
 
 export const BUILTINS = [
   'models',
@@ -92,14 +93,23 @@ export function normalizeFileToken(token: string, cwd?: string): string | null {
   return normalized
 }
 
+/**
+ * A leading `!` runs locally unless the draft contains a valid inline quote
+ * block; quote drafts are always prompts sent to the model.
+ */
+export function isShellCommandDraft(raw: string): boolean {
+  const leading = raw.replace(/^\s+/, '')
+  return leading.startsWith('!') && !hasInlineQuoteBlock(raw)
+}
+
 export function parseUserInput(
   raw: string,
   knownSkills: Iterable<string> = [],
   cwd?: string,
 ): ParsedUserInput {
-  const leading = raw.replace(/^\s+/, '')
-  if (leading.startsWith('!')) {
-    return { kind: 'shell', command: leading.slice(1).trim() }
+  if (isShellCommandDraft(raw)) {
+    const command = raw.replace(/^\s+/, '').slice(1).trim()
+    return { kind: 'shell', command }
   }
   const cmdMatch = raw.match(COMMAND_LINE_RE)
   if (cmdMatch && cmdMatch[1] && isBuiltin(cmdMatch[1])) {
