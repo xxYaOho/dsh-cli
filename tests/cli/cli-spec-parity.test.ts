@@ -35,7 +35,11 @@ import {
   generateCompletionScript,
 } from '../../dist/cli/completion.js'
 import * as languageModule from '../../dist/cli/language.js'
-import { formatLanguageHelpText } from '../../dist/cli/language.js'
+import {
+  formatLanguageHelpText,
+  formatLanguageStatusText,
+  resolveCliLanguage,
+} from '../../dist/cli/language.js'
 
 function makeTempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix))
@@ -524,4 +528,247 @@ test('golden: zsh/bash/fish completions keep key tokens and option snippets', ()
   assert.ok(fish.includes('-l language -r -a "auto chinese english"'))
   assert.equal(fish.split('--dsh-home').length - 1, 0)
   assert.equal(fish.split(' -l dsh-home').length - 1, 1)
+})
+
+// ---------------------------------------------------------------------------
+// Spec ↔ parse ↔ help ↔ completion parity (Task-2)
+// ---------------------------------------------------------------------------
+
+function assertNoCjk(label: string, text: string): void {
+  const cjk = /[\u3000-\u303F\u3400-\u9FFF\uFF00-\uFFEF]/
+  const match = cjk.exec(text)
+  assert.equal(match, null, `${label} contains CJK text: ${JSON.stringify(match?.[0])}`)
+}
+
+test('parity: cli-spec models all 8 commands, aliases, positionals and option syntax', async () => {
+  const spec = await import('../../dist/cli/cli-spec.js')
+  const copyMod = await import('../../dist/cli/cli-copy.js')
+
+  assert.deepEqual(
+    [...spec.CLI_COMMANDS.map((command) => command.id)].sort(),
+    ['about', 'chat', 'completion', 'language', 'login', 'logout', 'setting', 'update'],
+  )
+  const setting = spec.getCliCommandSpec('setting')
+  assert.deepEqual([...(setting.aliases ?? [])], ['settings'])
+  const section = setting.positionals?.[0]
+  assert.equal(section?.name, 'section')
+  assert.deepEqual({ ...(section?.aliases ?? {}) }, {
+    provider: 'provider',
+    providers: 'provider',
+    default: 'default',
+    defaults: 'default',
+    mcp: 'mcp',
+    path: 'path',
+    paths: 'path',
+  })
+  assert.deepEqual([...(section?.allowedValues ?? [])], ['provider', 'default', 'mcp', 'path'])
+
+  const languagePositional = spec.getCliCommandSpec('language').positionals?.[0]
+  assert.deepEqual([...(languagePositional?.allowedValues ?? [])], ['auto', 'chinese', 'english'])
+  const completionPositional = spec.getCliCommandSpec('completion').positionals?.[0]
+  assert.deepEqual([...(completionPositional?.allowedValues ?? [])], ['zsh', 'bash', 'fish'])
+
+  const multimodal = spec.CLI_OPTIONS.find((option) => option.long === '--multimodal')
+  assert.equal(multimodal?.valueKind, 'tri-bool')
+  assert.equal(multimodal?.allowInlineEquals, true)
+  assert.equal(multimodal?.negatedLong, '--no-multimodal')
+  const worktree = spec.CLI_OPTIONS.find((option) => option.long === '--worktree')
+  assert.equal(worktree?.valueKind, 'optional-string')
+  const language = spec.CLI_OPTIONS.find((option) => option.long === '--language')
+  assert.equal(language?.valueKind, 'enum')
+  assert.equal(language?.repeatable, true)
+  assert.deepEqual([...(language?.enumValues ?? [])], ['auto', 'chinese', 'english'])
+
+  for (const command of spec.CLI_COMMANDS) {
+    assert.equal(command.acceptsLeadingLanguage, true)
+    assert.ok(language!.commands.includes(command.id))
+    assert.ok(command.descriptionKey in copyMod.CLI_COPY.en)
+    assert.ok(command.descriptionKey in copyMod.CLI_COPY.zh)
+    if (command.helpTitleKey) {
+      assert.ok(command.helpTitleKey in copyMod.CLI_COPY.en)
+      assert.ok(command.helpTitleKey in copyMod.CLI_COPY.zh)
+    }
+  }
+  for (const option of spec.CLI_OPTIONS) {
+    assert.ok(option.descriptionKey in copyMod.CLI_COPY.en)
+    assert.ok(option.descriptionKey in copyMod.CLI_COPY.zh)
+    if (option.negatedDescriptionKey) {
+      assert.ok(option.negatedDescriptionKey in copyMod.CLI_COPY.en)
+      assert.ok(option.negatedDescriptionKey in copyMod.CLI_COPY.zh)
+    }
+  }
+  const aliases = ['provider', 'providers', 'default', 'defaults', 'mcp', 'path', 'paths']
+  assert.deepEqual(
+    aliases.map((alias) => spec.findCliCommandByInvocation('setting')?.positionals?.[0]?.aliases?.[alias]),
+    ['provider', 'provider', 'default', 'default', 'mcp', 'path', 'path'],
+  )
+})
+
+test('parity: spec options, positionals and aliases agree with parser, help and three-shell completion', async () => {
+  const spec = await import('../../dist/cli/cli-spec.js')
+  const copyMod = await import('../../dist/cli/cli-copy.js')
+  withTempDir((tmp) => {
+    const opts = baseOptions(tmp)
+    const version = readCliVersion()
+    const scripts = {
+      zsh: generateCompletionScript('zsh'),
+      bash: generateCompletionScript('bash'),
+      fish: generateCompletionScript('fish'),
+    } as const
+    const helpFor = (id: string, locale: 'en' | 'zh'): string => {
+      switch (id) {
+        case 'chat':
+          return formatHelpText(locale)
+        case 'login':
+          return formatAuthHelpText('login', locale)
+        case 'logout':
+          return formatAuthHelpText('logout', locale)
+        case 'setting':
+          return formatSettingHelpText(locale)
+        case 'about':
+          return formatAboutHelpText(locale)
+        case 'update':
+          return formatUpdateHelpText(locale)
+        case 'completion':
+          return formatCompletionHelpText(version, locale)
+        case 'language':
+          return formatLanguageHelpText(locale)
+        default:
+          throw new Error(`unexpected command ${id}`)
+      }
+    }
+
+    for (const command of spec.CLI_COMMANDS) {
+      for (const locale of ['en', 'zh'] as const) {
+        const help = helpFor(command.id, locale)
+        const t = copyMod.createCliCopy(locale)
+        for (const option of spec.cliOptionsForCommand(command.id)) {
+          for (const row of spec.cliOptionHelpRows(option)) {
+            assert.ok(help.includes(row.label), `${command.id}/${locale} help missing label ${row.label}`)
+            assert.ok(
+              help.includes(t(row.descriptionKey)),
+              `${command.id}/${locale} help missing description for ${row.label}`,
+            )
+          }
+          assert.ok(scripts.zsh.includes(option.long), `zsh missing ${option.long}`)
+          assert.ok(scripts.bash.includes(option.long), `bash missing ${option.long}`)
+          assert.ok(
+            scripts.fish.includes(`-l ${option.long.slice(2)}`),
+            `fish missing ${option.long}`,
+          )
+          if (option.negatedLong) {
+            assert.ok(scripts.zsh.includes(option.negatedLong), `zsh missing ${option.negatedLong}`)
+            assert.ok(scripts.bash.includes(option.negatedLong), `bash missing ${option.negatedLong}`)
+            assert.ok(
+              scripts.fish.includes(`-l ${option.negatedLong.slice(2)}`),
+              `fish missing ${option.negatedLong}`,
+            )
+          }
+          if (option.enumValues) {
+            for (const value of option.enumValues) {
+              for (const [shell, script] of Object.entries(scripts)) {
+                assert.ok(script.includes(value), `${shell} missing enum value ${value}`)
+              }
+            }
+          }
+        }
+        const positional = spec.getCliCommandSpec(command.id).positionals?.[0]
+        for (const value of positional?.allowedValues ?? []) {
+          assert.ok(help.includes(value), `${command.id}/${locale} help missing positional value ${value}`)
+          for (const [shell, script] of Object.entries(scripts)) {
+            assert.ok(script.includes(value), `${shell} missing positional value ${value}`)
+          }
+        }
+      }
+    }
+
+    for (const alias of ['provider', 'providers', 'default', 'defaults', 'mcp', 'path', 'paths']) {
+      const expected = spec.SETTING_SECTION_ALIASES[alias]
+      assert.equal(parseCliArgs(['setting', alias], opts).settingCommand?.section, expected)
+    }
+    for (const command of spec.CLI_COMMANDS.filter((item) => item.id !== 'chat')) {
+      assert.throws(
+        () => parseCliArgs([command.name!, '--provider', 'nope'], opts),
+        (err: unknown) => err instanceof CliArgError && err.code === 'UNKNOWN_ARG',
+        `${command.id} must reject option outside its spec`,
+      )
+    }
+    assert.throws(
+      () => parseCliArgs(['update', '--dsh-home', tmp], opts),
+      (err: unknown) => err instanceof CliArgError && err.code === 'UNKNOWN_ARG',
+    )
+    assert.deepEqual(parseCliArgs(['completion', 'ZSH'], opts).completionCommand, { shell: 'zsh' })
+  })
+})
+
+test('parity: parseCliArgsWithSelection exposes CLI over env selection override', async () => {
+  const args = await import('../../dist/cli/args.js')
+  withTempDir((tmp) => {
+    const opts = baseOptions(tmp)
+    const fromCli = args.parseCliArgsWithSelection(
+      ['--provider', 'p', '-m', 'm', '-e', 'high', '--language', 'english'],
+      { ...opts, env: { ...opts.env, DSH_CLI_PROVIDER: 'env-p' } },
+    )
+    assert.deepEqual(fromCli.cliSelectionOverride, { provider: 'p', model: 'm', effort: 'high' })
+    assert.equal(fromCli.config.selection.provider, 'p')
+
+    const fromEnv = args.parseCliArgsWithSelection([], {
+      ...opts,
+      env: { ...opts.env, DSH_CLI_PROVIDER: 'env-p', DSH_CLI_MODEL: 'env-m', DSH_CLI_EFFORT: 'low' },
+    })
+    assert.deepEqual(fromEnv.cliSelectionOverride, { provider: 'env-p', model: 'env-m', effort: 'low' })
+
+    const lastWins = args.parseCliArgsWithSelection(['-m', 'first', '--model', 'second'], opts)
+    assert.deepEqual(lastWins.cliSelectionOverride, { model: 'second' })
+  })
+})
+
+test('parity: shared yaml-utils scalar helpers keep comment and quote semantics', async () => {
+  const yaml = await import('../../dist/cli/yaml-utils.js')
+  assert.equal(yaml.stripYamlComment('preference: zh # comment').trim(), 'preference: zh')
+  assert.equal(yaml.stripYamlComment("key: 'a # b' # tail").trim(), "key: 'a # b'")
+  assert.equal(yaml.parseYamlScalar(" 'it''s' "), "it's")
+  assert.equal(yaml.parseYamlScalar(' ~ '), undefined)
+  assert.equal(yaml.parseYamlScalar(' null '), undefined)
+  assert.equal(yaml.unquoteYamlScalar('"a b"'), 'a b')
+  assert.equal(yaml.unquoteYamlScalar('plain'), 'plain')
+  assert.equal(yaml.parseYamlScalar('"unterminated'), undefined)
+})
+
+test('parity: locale en product copy contains no CJK characters', async () => {
+  withTempDir((tmp) => {
+    const version = readCliVersion()
+    const outputs: Array<[string, string]> = [
+      ['help root', formatHelpText('en')],
+      ['help update', formatUpdateHelpText('en')],
+      ['help setting', formatSettingHelpText('en')],
+      ['help login', formatAuthHelpText('login', 'en')],
+      ['help logout', formatAuthHelpText('logout', 'en')],
+      ['help about', formatAboutHelpText('en')],
+      ['help completion', formatCompletionHelpText(version, 'en')],
+      ['help language', formatLanguageHelpText('en')],
+      ...SUPPORTED_COMPLETION_SHELLS.map(
+        (shell) => [`completion ${shell}`, generateCompletionScript(shell)] as [string, string],
+      ),
+    ]
+    const configDir = path.join(tmp, 'config')
+    const dshHome = path.join(tmp, 'dsh')
+    fs.mkdirSync(configDir, { recursive: true })
+    fs.mkdirSync(dshHome, { recursive: true })
+    const states = [
+      ['auto system', resolveCliLanguage({ env: { LANG: 'en_US.UTF-8' }, configDir, dshHome })],
+      ['env english', resolveCliLanguage({ env: { LANG: 'en_US.UTF-8', DSH_CLI_LANGUAGE: 'english' }, configDir, dshHome })],
+      ['cli english', resolveCliLanguage({ env: { LANG: 'zh_CN.UTF-8' }, configDir, dshHome, cliLanguage: 'en' })],
+    ] as const
+    for (const [label, state] of states) {
+      outputs.push([`${label} status`, formatLanguageStatusText(state)])
+      outputs.push([`${label} status savedNow`, formatLanguageStatusText(state, { savedNow: true })])
+    }
+    fs.writeFileSync(path.join(dshHome, 'cordis.patch.yml'), '- id: locale\n  config:\n    preference: en\n')
+    outputs.push([
+      'auto dsh status',
+      formatLanguageStatusText(resolveCliLanguage({ env: { LANG: 'zh_CN.UTF-8' }, configDir, dshHome })),
+    ])
+    for (const [label, text] of outputs) assertNoCjk(label, text)
+  })
 })

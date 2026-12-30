@@ -1,5 +1,6 @@
 import fs from 'node:fs'
 import path from 'node:path'
+import { stripYamlComment, unquoteYamlScalar } from './yaml-utils.js'
 
 const WHITELIST_IDS = new Set([
   'auxiliary-model',
@@ -10,46 +11,6 @@ const WHITELIST_IDS = new Set([
 ])
 
 const ID_FIELD_PATTERN = /(?:^|[,{]\s*|\s+)(?:'id'|"id"|id)\s*:\s*('(?:[^']|'')*'|"(?:[^"\\]|\\.)*"|[^,}\]\s]+)/g
-
-function stripYamlComment(line: string): string {
-  let quote: "'" | '"' | undefined
-  for (let i = 0; i < line.length; i += 1) {
-    const ch = line[i]
-    if (quote === "'") {
-      if (ch === "'" && line[i + 1] === "'") i += 1
-      else if (ch === "'") quote = undefined
-      continue
-    }
-    if (quote === '"') {
-      if (ch === '\\') i += 1
-      else if (ch === '"') quote = undefined
-      continue
-    }
-    if (ch === "'" || ch === '"') {
-      quote = ch
-    } else if (ch === '#' && (i === 0 || /\s/.test(line[i - 1] ?? ''))) {
-      return line.slice(0, i)
-    }
-  }
-  return line
-}
-
-function unquoteYamlScalar(raw: string): string | undefined {
-  if (raw.startsWith("'")) {
-    if (!raw.endsWith("'") || raw.length < 2) return undefined
-    return raw.slice(1, -1).replace(/''/g, "'")
-  }
-  if (raw.startsWith('"')) {
-    if (!raw.endsWith('"') || raw.length < 2) return undefined
-    try {
-      const parsed: unknown = JSON.parse(raw)
-      return typeof parsed === 'string' ? parsed : undefined
-    } catch {
-      return raw.slice(1, -1)
-    }
-  }
-  return raw
-}
 
 export function collectUserConfiguredAuxiliaryRowIds(dshHome: string): Set<string> {
   const found = new Set<string>()
