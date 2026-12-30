@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+process.title = 'dsc'
 import { runCli } from '../dist/index.js'
 
 try {

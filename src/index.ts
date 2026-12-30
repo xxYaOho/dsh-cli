@@ -1362,6 +1362,7 @@ export async function runCli(
       homeDir: options.homedir,
       dshHome: activeConfig.dshHome,
       presetFiles: options.presetFiles,
+      ...(options.env ? { env: options.env } : {}),
       ...(startupNotices.length > 0 ? { startupNotices } : {}),
       onSavePrefs: (prefs) => {
         saveUserPrefs(activeConfig.configDir, prefs, {

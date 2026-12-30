@@ -361,6 +361,8 @@ export class DshSupervisor {
       DSH_HOME: config.dshHome,
       DSH_AGENTS_HOME: config.agentsHome,
     }
+    // OSC 7577 security: never pass the terminal's resume token to child processes.
+    delete childEnv.OSC7577_TOKEN
 
     const command = spawnSpec ? spawnSpec.command : config.dshBin
     const args = spawnSpec

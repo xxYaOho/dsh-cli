@@ -11,6 +11,7 @@
 - 新增 Ctrl+S 运行中插话，与 Ctrl+Enter 和 Ctrl+X Ctrl+S 并存。
 - 修复 Caps Lock 开启时 Ctrl 组合键无法识别的问题。
 - 优化 dsc update 下载代理检测与失败回退。
+- 支持向终端上报运行状态与会话恢复指令。
 
 ## v0.1.8 (2026-12-30)
 

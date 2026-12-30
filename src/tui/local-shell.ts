@@ -408,11 +408,15 @@ export function runLocalShellCommand(options: LocalShellRunOptions): LocalShellH
     appendClean(sanitizer.write(chunk))
   }
 
+  const childEnv: NodeJS.ProcessEnv = { ...env, PWD: options.cwd }
+  // OSC 7577 security: never pass the terminal's resume token to child processes.
+  delete childEnv.OSC7577_TOKEN
+
   let child: ChildProcess
   try {
     child = spawn(shell, ['-c', options.command], {
       cwd: options.cwd,
-      env: { ...env, PWD: options.cwd },
+      env: childEnv,
       stdio: ['ignore', 'pipe', 'pipe'],
       detached: true,
     })

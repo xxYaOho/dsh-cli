@@ -86,6 +86,10 @@ import {
   mapAccountStatusToAboutPhase,
 } from './about-screen.js'
 import {
+  TerminalProtocolReporter,
+  TERMINAL_STATUS_APP,
+} from './terminal-protocols.js'
+import {
   TurnProcessStore,
   type ProcessTurnEndReason,
   type SubagentActivityRecord,
@@ -149,6 +153,8 @@ export interface DshTuiAppOptions {
   startupNotices?: readonly string[]
   /** Environment for local `!` shell commands; defaults to process.env. */
   shellEnv?: NodeJS.ProcessEnv
+  /** Environment for terminal protocols (OSC 7501/7577); defaults to shellEnv ?? process.env. */
+  env?: NodeJS.ProcessEnv
   /** Shell binary override for local `!` commands; defaults to $SHELL or /bin/sh. */
   shell?: string
   /** Timeout override for local `!` commands in milliseconds. */
@@ -286,6 +292,7 @@ export class DshTuiApp {
   private imagePathsExpanded = false
   private activeHistoryAssistant: HistoryMessage | null = null
   private readonly drawer: DrawerController
+  private readonly terminalProtocols: TerminalProtocolReporter
   private drawerActive = false
   private appearance: AppAppearance = 'dark'
   private readonly unsubscribeColorScheme: () => void
@@ -353,6 +360,11 @@ export class DshTuiApp {
         }
         return true
       },
+    })
+    this.terminalProtocols = new TerminalProtocolReporter({
+      write: (seq) => this.tui.terminal.write(seq),
+      app: TERMINAL_STATUS_APP,
+      env: options.env ?? options.shellEnv ?? process.env,
     })
     this.unsubscribeColorScheme = this.tui.onTerminalColorSchemeChange((scheme) => {
       this.drawer.setSurfaceColors(undefined)
@@ -536,6 +548,8 @@ export class DshTuiApp {
     this.started = true
     this.applyBudget()
     this.tui.startWithoutClear()
+    this.terminalProtocols.reportStatus({ state: 'idle' })
+    this.terminalProtocols.reportResume(this.currentSessionId, this.currentStatus.cwd)
     this.tui.setTerminalColorSchemeNotifications(true)
     this.probeTerminalAppearance()
     this.tui.setFocus(this.editor)
@@ -574,6 +588,8 @@ export class DshTuiApp {
     this.drawerActive = false
     this.drawer.dispose()
     aboutView?.dispose()
+    this.terminalProtocols.clearStatus()
+    this.terminalProtocols.clearResume()
     if (hadSubscreen) {
       this.tui.forceExitAltScreen()
     } else {
@@ -713,6 +729,10 @@ export class DshTuiApp {
         this.resetTurnProcessViews()
         this.toolBox.setRunning(true)
         this.hintBar.setHint(null)
+        this.terminalProtocols.reportStatus({
+          state: 'working',
+          ...(userText.trim().length > 0 ? { msg: userText } : {}),
+        })
         this.scheduleRender()
         break
       }
@@ -827,12 +847,22 @@ export class DshTuiApp {
           {
             onRespond: (outcome) => {
               if (this.cardSlot.activeCard === card) this.closeCardAndRestoreFocus()
+              if (this.runningState && !this.disposed) {
+                this.terminalProtocols.reportStatus({ state: 'working' })
+              }
               void this.engine
                 .respondApproval({ requestId: event.requestId, outcome })
                 .catch((err: unknown) => this.appendRpcFailure(err))
             },
           },
         )
+        const approvalSummary =
+          event.displayReason?.trim() || event.reason?.trim() || event.toolName
+        this.terminalProtocols.reportStatus({
+          state: 'blocked',
+          kind: 'permission',
+          ...(approvalSummary ? { msg: approvalSummary } : {}),
+        })
         this.dispatchMainOp({ kind: 'card', card, hint: '审批待处理 · Esc 取消轮次' })
         this.scheduleRender()
         break
@@ -846,6 +876,9 @@ export class DshTuiApp {
           {
             onSubmit: (answer) => {
               if (this.cardSlot.activeCard === card) this.closeCardAndRestoreFocus()
+              if (this.runningState && !this.disposed) {
+                this.terminalProtocols.reportStatus({ state: 'working' })
+              }
               void this.engine
                 .respondQuestion({ requestId: event.requestId, answer })
                 .catch((err: unknown) => this.appendRpcFailure(err))
@@ -856,6 +889,12 @@ export class DshTuiApp {
             },
           },
         )
+        const firstQuestion = event.questions[0]?.question?.trim()
+        this.terminalProtocols.reportStatus({
+          state: 'blocked',
+          kind: 'question',
+          ...(firstQuestion ? { msg: firstQuestion } : {}),
+        })
         this.dispatchMainOp({ kind: 'card', card, hint: '问卷待回答 · Esc 取消轮次' })
         this.scheduleRender()
         break
@@ -878,7 +917,7 @@ export class DshTuiApp {
         if (finishKey === this.lastFinishedTurnId) break
         this.lastFinishedTurnId = finishKey
         if (event.reason === 'cancelled') this.discardPendingSteers()
-        this.settleLocalTurn(event.reason, event.metrics)
+        this.settleLocalTurn(event.reason, event.metrics, event.error)
         this.hintBar.setHint(null)
         if (event.reason === 'cancelled') {
           this.dispatchMainOp({ kind: 'notice', text: '本轮已取消' })
@@ -909,6 +948,10 @@ export class DshTuiApp {
           ...(event.label === undefined ? {} : { label: event.label }),
           depth: event.depth,
           mode: event.mode,
+        })
+        this.terminalProtocols.reportSubagent(event.agentSessionId, {
+          state: 'working',
+          title: event.label || event.name,
         })
         this.scheduleRender()
         break
@@ -948,6 +991,7 @@ export class DshTuiApp {
       case 'subagent.turn.started': {
         // A steer/queue follow-up restarts the child; the node must say running again.
         this.processStore.recordSubagentTurnStarted(event.agentSessionId)
+        this.terminalProtocols.reportSubagent(event.agentSessionId, { state: 'working' })
         this.scheduleRender()
         break
       }
@@ -960,6 +1004,10 @@ export class DshTuiApp {
         this.processStore.recordSubagentFinished(event.agentSessionId, {
           ...(event.closingText === undefined ? {} : { closingText: event.closingText }),
           ...(event.stopReason === undefined ? {} : { stopReason: event.stopReason }),
+        })
+        this.terminalProtocols.reportSubagent(event.agentSessionId, {
+          state: event.stopReason === 'error' ? 'error' : 'done',
+          ...(event.closingText ? { msg: event.closingText } : {}),
         })
         this.scheduleRender()
         break
@@ -977,6 +1025,11 @@ export class DshTuiApp {
   private handleDisconnect(info: DisconnectInfo): void {
     if (this.disposed || this.disconnecting) return
     this.disconnecting = true
+    this.terminalProtocols.clearSubagents()
+    this.terminalProtocols.reportStatus({
+      state: 'error',
+      ...(info.reason ? { msg: info.reason } : {}),
+    })
     this.flushPendingAssistantStream()
     this.finalizeThinkingRow()
     this.processStore.finishTurn('error')
@@ -2033,7 +2086,12 @@ export class DshTuiApp {
     }
   }
 
-  private settleLocalTurn(reason: ProcessTurnEndReason, metrics?: TurnMetrics): void {
+  private settleLocalTurn(
+    reason: ProcessTurnEndReason,
+    metrics?: TurnMetrics,
+    errorMessage?: string,
+  ): void {
+    const assistantSummary = this.assistantTurnText.trim()
     this.flushPendingAssistantStream()
     this.finalizeThinkingRow()
     this.processStore.finishTurn(reason, metrics)
@@ -2048,6 +2106,20 @@ export class DshTuiApp {
     this.toolBox.clear()
     this.closeCardAndRestoreFocus()
     this.dropDeferredCardOps()
+    this.terminalProtocols.clearSubagents()
+    if (reason === 'cancelled') {
+      this.terminalProtocols.reportStatus({ state: 'idle' })
+    } else if (reason === 'error') {
+      this.terminalProtocols.reportStatus({
+        state: 'error',
+        ...(errorMessage ? { msg: errorMessage } : {}),
+      })
+    } else {
+      this.terminalProtocols.reportStatus({
+        state: 'done',
+        ...(assistantSummary ? { msg: assistantSummary } : {}),
+      })
+    }
   }
 
   private flushNextQueuedTurn(): void {
@@ -2421,6 +2493,7 @@ export class DshTuiApp {
       this.autocompleteProvider.setCwd(this.currentStatus.cwd)
       this.syncSkills(res.skills)
       this.statusBar.setStatus(this.currentStatus)
+      this.terminalProtocols.reportResume(this.currentSessionId, this.currentStatus.cwd)
       this.scheduleRender()
     } catch (err) {
       this.appendRpcFailure(err)
@@ -2515,6 +2588,9 @@ export class DshTuiApp {
       this.tui.setFocus(this.editor)
       this.flushPendingAssistantStream()
       this.transcript.appendDivider(`切换模式: ${match.name} (${match.id}) · 已创建新会话 ${res.sessionId}`)
+      this.terminalProtocols.clearSubagents()
+      this.terminalProtocols.reportStatus({ state: 'idle' })
+      this.terminalProtocols.reportResume(this.currentSessionId, this.currentStatus.cwd)
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
@@ -2619,6 +2695,9 @@ export class DshTuiApp {
         this.flushPendingAssistantStream()
         this.transcript.appendDivider(`新会话 ${res.sessionId}`)
       }
+      this.terminalProtocols.clearSubagents()
+      this.terminalProtocols.reportStatus({ state: 'idle' })
+      this.terminalProtocols.reportResume(this.currentSessionId, this.currentStatus.cwd)
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
@@ -2675,6 +2754,9 @@ export class DshTuiApp {
       this.flushPendingAssistantStream()
       this.transcript.appendDivider(`恢复会话 ${res.sessionId}`)
       this.appendResumeHistory(res.history)
+      this.terminalProtocols.clearSubagents()
+      this.terminalProtocols.reportStatus({ state: 'idle' })
+      this.terminalProtocols.reportResume(this.currentSessionId, this.currentStatus.cwd)
       this.applyBudget()
       this.scheduleRender()
     } catch (err) {
