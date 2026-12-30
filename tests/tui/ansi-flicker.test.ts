@@ -165,6 +165,11 @@ function statusBarPlain(app: DshTuiApp): string {
   return app.statusBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
 
+function statusBarBadgeRowPlain(app: DshTuiApp): string {
+  const row = app.statusBar.render(120)[0]
+  return row ? stripTerminalSequences(row) : ''
+}
+
 function hintBarPlain(app: DshTuiApp): string {
   return app.hintBar.render(120).map((line) => stripTerminalSequences(line)).join('\n')
 }
@@ -524,17 +529,20 @@ test('State machine: MAJOR M-4 plan queued -> committed via /plan, Shift+Tab cyc
   const h = await createHarness({ cols: 100, rows: 24, driver: slowDriver })
   try {
     // Plan badge hidden when off
-    assert.ok(!statusBarPlain(h.app).includes('plan'))
+    assert.ok(!statusBarBadgeRowPlain(h.app).includes('plan'))
 
     await h.app.submitPrompt('长轮次以排队 plan')
     assert.equal(h.app.isRunning, true)
     await h.app.submitPrompt('/plan')
     await waitFor(() => h.app.status.planPending === true, 2000, 'plan pending set via /plan command')
-    await waitFor(() => statusBarPlain(h.app).includes('plan(queued)'), 1000, 'status bar shows plan(queued)')
+    await waitFor(() => statusBarBadgeRowPlain(h.app).includes('plan(queued)'), 1000, 'status bar shows plan(queued)')
 
     await waitFor(() => !h.app.isRunning, 3000, 'turn finished')
     await waitFor(
-      () => h.app.status.planPending === false && !statusBarPlain(h.app).includes('queued') && statusBarPlain(h.app).includes('plan'),
+      () =>
+        h.app.status.planPending === false &&
+        !statusBarBadgeRowPlain(h.app).includes('queued') &&
+        statusBarBadgeRowPlain(h.app).includes('plan'),
       2000,
       'status.updated refreshed plan to committed on',
     )
@@ -543,7 +551,7 @@ test('State machine: MAJOR M-4 plan queued -> committed via /plan, Shift+Tab cyc
     // /plan toggles plan off and hides badge again
     await h.app.submitPrompt('/plan')
     await waitFor(() => h.app.status.planMode === false, 1000, '/plan toggles plan off')
-    assert.ok(!statusBarPlain(h.app).includes('plan'))
+    assert.ok(!statusBarBadgeRowPlain(h.app).includes('plan'))
 
     // Shift+Tab cycles workspace-write -> auto -> read-only -> workspace-write (never danger-full-access)
     assert.equal(h.app.status.permission, 'workspace-write')
