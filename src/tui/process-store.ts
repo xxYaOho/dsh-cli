@@ -274,6 +274,12 @@ export class TurnProcessStore {
     return this.records
   }
 
+  getActiveThinking(turnId?: string): { text: string; startedAt: number } | null {
+    if (this.active === null || this.active.thinking === null) return null
+    if (turnId !== undefined && this.active.record.turnId !== turnId) return null
+    return { text: this.active.thinking.text, startedAt: this.active.thinking.startedAt }
+  }
+
   startTurn(turnId: string, userText = ''): void {
     const startedAt = this.now()
     const record: ProcessTurnRecord = {
@@ -495,15 +501,16 @@ export class TurnProcessStore {
     if (info.stopReason !== undefined) record.stopReason = info.stopReason
   }
 
-  recordTurnNotice(turnId: string, text: string): void {
-    if (text === '') return
+  recordTurnNotice(turnId: string, text: string): boolean {
+    if (text === '') return false
     for (let index = this.records.length - 1; index >= 0; index -= 1) {
       const record = this.records[index]
       if (record === undefined || record.turnId !== turnId) continue
       const notices = record.notices ?? (record.notices = [])
       notices.push(text)
-      return
+      return true
     }
+    return false
   }
 
   private findSubagentOwnerStep(agentSessionId: string, parentCallId: string | undefined): ProcessToolStep | undefined {

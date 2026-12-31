@@ -182,7 +182,7 @@ test('inline quotes: creation shows [quote-N] preview and comment input, sends q
     assert.ok(collapsed.includes('1 quote original collapsed · Ctrl+O expand'), collapsed)
     const collapsedLines = h.app.transcript.render(80).map((line) => stripTerminalSequences(line))
     assert.ok(
-      collapsedLines.some((line) => line.startsWith('  [quote-1]') && line.includes('…')),
+      collapsedLines.some((line) => line.trimStart().startsWith('[quote-1]') && line.includes('…')),
       'collapsed quote footer shows a single truncated preview line',
     )
     for (const width of [12, 20, 32, 40, 80]) {

@@ -1024,7 +1024,7 @@ test('process hint lives on the collapsed summary row and transient hints use th
     assert.equal(hintBarPlain(h.app).trim(), '', 'blank session hint bar stays empty')
 
     const running = h.app.submitPrompt('产生过程记录')
-    await waitFor(() => transcriptPlain(h.app).includes('Reading src/a.ts'), 2000, 'live tool row appears expanded')
+    await waitFor(() => transcriptPlain(h.app).includes('read · src/a.ts'), 2000, 'live tool row appears in process rail')
     assert.ok(!statusBarPlain(h.app).includes('ctrl+t'), 'process hint is not in bottom bar while running')
     assert.equal(h.app.statusBar.render(100).length, 2, 'status bar remains two fixed rows')
     hold.resolve()
@@ -1033,7 +1033,7 @@ test('process hint lives on the collapsed summary row and transient hints use th
     await h.flush()
     const collapsed = transcriptPlain(h.app)
     assert.ok(collapsed.includes('⇧→ process'), 'completed summary row carries the drawer hint')
-    assert.ok(!collapsed.includes('Reading src/a.ts'), 'live tool row folds after completion')
+    assert.ok(!collapsed.includes('read · src/a.ts'), 'live tool row folds after completion')
     assert.ok(!statusBarPlain(h.app).includes('cache hit --'), 'unreported cache stays hidden in the bottom bar')
 
     await h.app.submitPrompt('/clear')
@@ -1127,7 +1127,7 @@ test('Process pipeline: one-line phase summary, high-signal edits/failures, deta
     assert.ok(!beforeInspector.includes('SECOND_SECRET_THINKING'), 'every thinking segment stays out of the main screen')
     assert.match(
       beforeInspector,
-      /▸ Worked (?:<1s|\d+s) · 1 command · 2 reads · 1 search · 1 skill · 1 tool · 1 edit · 2 failed · ⇧→ process/,
+      /▸ Worked (?:<1s|\d+s) · 9 steps · 1 edit · 2 failed\s+Click to expand · ⇧→ process/,
       beforeInspector,
     )
     assert.ok(!beforeInspector.includes('• Edited src/a.ts +1 -1'), 'live edit rows collapse into the summary')
@@ -1243,7 +1243,7 @@ test('Resume history folds multi-step turns into phase summaries without replayi
     h.mt.emitInput('x')
     await h.flush()
     const main = transcriptPlain(h.app, 140)
-    assert.ok(main.includes('▸ Worked · 1 command · 1 read · 1 skill · 1 edit · 1 failed · ⇧→ process'), main)
+    assert.match(main, /▸ Worked · 5 steps · 1 edit · 1 failed\s+Click to expand · ⇧→ process/, main)
     assert.ok(main.includes('历史回答保留'), 'assistant history remains visible after its folded summary')
     assert.ok(!main.includes('• Edited src/a.ts +1 -1'), 'completed history rows stay folded')
     assert.ok(!main.includes('RESUME_SECRET_THINKING'))

@@ -6,13 +6,21 @@ import {
   visibleWidth,
   wrapTextWithAnsi,
   type Component,
+  type TuiMouseEvent,
+  type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
 import type { FileDiff, HistoryToolEntry, ImageReference, QuoteReference } from '../protocol/types.js'
 import type { BannerHeader } from './banner.js'
 import { formatQuoteSourceLabel, getQuoteCopy, quotePreviewLine } from './quote-copy.js'
 import { countDiffStats } from './diff-lines.js'
-import { foldProcessStepsForDisplay, type ProcessPhaseBlock, type ProcessTurnRecord } from './process-store.js'
+import {
+  foldProcessStepsForDisplay,
+  subagentStatusLabel,
+  type ProcessPhaseBlock,
+  type ProcessStep,
+  type ProcessTurnRecord,
+} from './process-store.js'
 import {
   advanceWavePhase,
   classifyToolActivity,
@@ -21,8 +29,19 @@ import {
   renderShimmerLabel,
   type ActivityGroup,
 } from './activity-wave.js'
+import { joinLeftRight, padVisibleRight } from './layout-utils.js'
+import { sanitizeProcessText } from './process-tree-model.js'
 import { formatTokensPerSecond } from './status-bar.js'
-import { markdownTheme, paint, semantic } from './theme.js'
+import {
+  markdownTheme,
+  paint,
+  paintRowBackground,
+  semantic,
+  userMessageBgAnsi,
+  userMessageFgAnsi,
+  type AppAppearance,
+  type TerminalSurfaceColors,
+} from './theme.js'
 import { createTuiCopy, type TuiCopyKey } from './tui-copy.js'
 
 export { computeLineChanges, type DiffLine } from './diff-lines.js'
@@ -118,15 +137,65 @@ export function renderScrollToEndIndicator(locale: UiLocale = detectTerminalLoca
   return paint(createTuiCopy(locale)('render.scrollToEnd'), { inverse: true, bold: true })
 }
 
+export interface TranscriptGrid {
+  readonly width: number
+  readonly padX: number
+  readonly bleed: number
+  readonly innerWidth: number
+  line(content: string, ellipsis?: string): string
+  band(content: string, bgAnsi: string): string
+}
+
+/**
+ * Shared horizontal grid for the main transcript (aligned with BannerHeader and SidebarPanel):
+ * `padX = 2` for wide terminals (>= 40 cols), `1` for 20..39 cols, `0` below 20 cols.
+ * Soft background bands bleed symmetrically by 1 col on each side when `padX >= 2`.
+ */
+export function createTranscriptGrid(width: number): TranscriptGrid {
+  const w = Math.max(1, safeFloor(width, 1))
+  const padX = w >= 40 ? 2 : w >= 20 ? 1 : 0
+  const bleed = padX >= 2 ? 1 : 0
+  const innerWidth = Math.max(1, w - padX * 2)
+  const leftMargin = ' '.repeat(padX)
+  const bandMargin = ' '.repeat(padX - bleed)
+  const bandPad = ' '.repeat(bleed)
+  return {
+    width: w,
+    padX,
+    bleed,
+    innerWidth,
+    line(content: string, ellipsis = ''): string {
+      return truncateToWidth(`${leftMargin}${truncateToWidth(content, innerWidth, ellipsis)}`, w, '')
+    },
+    band(content: string, bgAnsi: string): string {
+      const clipped = truncateToWidth(content, innerWidth, '')
+      const inner = `${bandPad}${padVisibleRight(clipped, innerWidth)}${bandPad}`
+      return `${bandMargin}${paintRowBackground(inner, bgAnsi)}${bandMargin}`
+    },
+  }
+}
+
+const SGR_BOLD = '\x1b[1m'
+const SGR_DIM = '\x1b[2m'
+const SGR_NORMAL = '\x1b[22m'
+const SGR_FG_DEFAULT = '\x1b[39m'
+const ANSI_MUTED = '\x1b[90m'
+const ANSI_GREEN = '\x1b[32m'
+const ANSI_RED = '\x1b[31m'
+const ANSI_YELLOW = '\x1b[33m'
+const ANSI_CYAN = '\x1b[36m'
+
 class ImmutableBlock implements Component {
   private readonly rawLines: readonly string[]
   private readonly wrap: boolean
+  private readonly aligned: boolean
   private cachedWidth = -1
   private cached: readonly string[] = []
 
-  constructor(rawLines: readonly string[], wrap = true) {
+  constructor(rawLines: readonly string[], wrap = true, aligned = true) {
     this.rawLines = rawLines
     this.wrap = wrap
+    this.aligned = aligned
   }
 
   invalidate(): void {
@@ -136,12 +205,16 @@ class ImmutableBlock implements Component {
   render(width: number): readonly string[] {
     const w = Math.max(1, safeFloor(width, 1))
     if (this.cachedWidth === w) return this.cached
+    const grid = this.aligned ? createTranscriptGrid(w) : null
+    const contentWidth = grid ? grid.innerWidth : w
     const out: string[] = []
     for (const line of this.rawLines) {
-      if (this.wrap && visibleWidth(line) > w) {
-        for (const seg of wrapTextWithAnsi(line, w)) out.push(truncateToWidth(seg, w, ''))
+      if (this.wrap && visibleWidth(line) > contentWidth) {
+        for (const seg of wrapTextWithAnsi(line, contentWidth)) {
+          out.push(grid ? grid.line(seg) : truncateToWidth(seg, w, ''))
+        }
       } else {
-        out.push(truncateToWidth(line, w, ''))
+        out.push(grid ? grid.line(line) : truncateToWidth(line, w, ''))
       }
     }
     if (out.length === 0) out.push('')
@@ -152,22 +225,23 @@ class ImmutableBlock implements Component {
 }
 
 class BlankSeparatorBlock extends ImmutableBlock {
-  constructor() {
-    super([''], false)
+  constructor(count = 1) {
+    super(Array.from({ length: Math.max(1, count) }, () => ''), false, false)
   }
 }
 
-function styleUserMessageSegment(segment: string): string {
-  if (!segment.includes('[image-') && !segment.includes('[quote-')) return semantic.bold(segment)
+function styleUserMessageSegment(segment: string, textFg: string): string {
+  const plain = (s: string): string => `${textFg}${s}${SGR_FG_DEFAULT}`
+  if (!segment.includes('[image-') && !segment.includes('[quote-')) return plain(segment)
   let out = ''
   let last = 0
   for (const match of segment.matchAll(/\[(?:image|quote)-[1-9]\d*\]/g)) {
     const at = match.index ?? 0
-    if (at > last) out += semantic.bold(segment.slice(last, at))
+    if (at > last) out += plain(segment.slice(last, at))
     out += semantic.accentBold(match[0])
     last = at + match[0].length
   }
-  if (last < segment.length) out += semantic.bold(segment.slice(last))
+  if (last < segment.length) out += plain(segment.slice(last))
   return out
 }
 
@@ -198,7 +272,10 @@ export class UserMessageBlock implements Component {
   private expanded: boolean
   private quotesExpanded: boolean
   private steerStatus: SteerMessageStatus | null = null
+  private appearance: AppAppearance
+  private surfaceColors: TerminalSurfaceColors | undefined
   private cachedWidth = -1
+  private cachedThemeKey = ''
   private cached: readonly string[] = []
 
   constructor(
@@ -208,6 +285,8 @@ export class UserMessageBlock implements Component {
     quotes: readonly QuoteReference[] = [],
     quotesExpanded = false,
     locale: UiLocale = 'en',
+    appearance: AppAppearance = 'dark',
+    surfaceColors?: TerminalSurfaceColors,
   ) {
     this.textLines = text.split('\n').map((line) => line.replace(/\t/g, '   '))
     this.images = images.map((image) => ({ ...image }))
@@ -215,10 +294,18 @@ export class UserMessageBlock implements Component {
     this.expanded = expanded
     this.quotesExpanded = quotesExpanded
     this.locale = locale
+    this.appearance = appearance
+    this.surfaceColors = surfaceColors
   }
 
   invalidate(): void {
     this.cachedWidth = -1
+  }
+
+  setSurfaceTheme(appearance: AppAppearance, surfaceColors?: TerminalSurfaceColors): void {
+    this.appearance = appearance
+    this.surfaceColors = surfaceColors
+    this.invalidate()
   }
 
   setSteerStatus(status: SteerMessageStatus): void {
@@ -241,100 +328,117 @@ export class UserMessageBlock implements Component {
 
   private pushWrapped(
     out: string[],
-    w: number,
+    innerW: number,
     text: string,
     firstPrefix: string,
     style: (segment: string) => string,
     continuationPrefix = firstPrefix,
   ): void {
-    const width = Math.max(1, w - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
+    const width = Math.max(1, innerW - Math.max(visibleWidth(firstPrefix), visibleWidth(continuationPrefix)))
     const wrapped = wrapTextWithAnsi(text, width)
     const segments = wrapped.length > 0 ? wrapped : ['']
     for (let index = 0; index < segments.length; index += 1) {
       const prefix = index === 0 ? firstPrefix : continuationPrefix
-      out.push(truncateToWidth(prefix + style(segments[index] ?? ''), w, ''))
+      out.push(truncateToWidth(prefix + style(segments[index] ?? ''), innerW, ''))
     }
   }
 
-  private appendImageFooter(out: string[], w: number): void {
+  private appendImageFooter(out: string[], innerW: number): void {
     if (this.images.length === 0) return
     const copy = createTuiCopy(this.locale)
     if (!this.expanded) {
       const hint = this.images.length === 1
         ? copy('image.collapsedOne')
         : copy('image.collapsedMany', { count: this.images.length })
-      this.pushWrapped(out, w, hint, '  ', (segment) => semantic.muted(segment))
+      this.pushWrapped(out, innerW, hint, '  ', (segment) => semantic.muted(segment))
       return
     }
     for (let index = 0; index < this.images.length; index += 1) {
       const image = this.images[index]
       if (image === undefined) continue
       const prefix = index === 0 ? '  ↳ ' : '    '
-      this.pushWrapped(out, w, `[image-${image.index}] ${image.path}`, prefix, (segment) => semantic.muted(segment), '    ')
+      this.pushWrapped(out, innerW, `[image-${image.index}] ${image.path}`, prefix, (segment) => semantic.muted(segment), '    ')
     }
-    this.pushWrapped(out, w, copy('image.collapseHint'), '    ', (segment) => semantic.processMuted(segment))
+    this.pushWrapped(out, innerW, copy('image.collapseHint'), '    ', (segment) => semantic.processMuted(segment))
   }
 
-  private appendQuoteFooter(out: string[], w: number): void {
+  private appendQuoteFooter(out: string[], innerW: number): void {
     if (this.quotes.length === 0) return
     const copy = getQuoteCopy(this.locale)
     if (!this.quotesExpanded) {
       for (const quote of this.quotes) {
         const token = `[quote-${quote.index}]`
-        const budget = w - 2 - visibleWidth(token) - 1
+        const budget = innerW - 2 - visibleWidth(token) - 1
         const preview = budget > 0 ? quotePreviewLine(quote.text, budget) : ''
         const raw = preview.length > 0 ? `  ${token} ${preview}` : `  ${token}`
-        out.push(truncateToWidth(semantic.muted(raw), w, '…'))
+        out.push(truncateToWidth(semantic.muted(raw), innerW, '…'))
       }
       const hint =
         this.quotes.length === 1
           ? copy('transcriptCollapsedOne')
           : copy('transcriptCollapsedMany', { count: this.quotes.length })
-      this.pushWrapped(out, w, hint, '  ', (segment) => semantic.muted(segment))
+      this.pushWrapped(out, innerW, hint, '  ', (segment) => semantic.muted(segment))
       return
     }
     for (let index = 0; index < this.quotes.length; index += 1) {
       const quote = this.quotes[index]
       if (quote === undefined) continue
       const header = `[quote-${quote.index}] · ${formatQuoteSourceLabel(quote, this.locale)}`
-      this.pushWrapped(out, w, header, '  ↳ ', (segment) => semantic.muted(segment), '      ')
+      this.pushWrapped(out, innerW, header, '  ↳ ', (segment) => semantic.muted(segment), '      ')
       for (const line of quote.text.split('\n')) {
-        this.pushWrapped(out, w, line.length > 0 ? line : ' ', '    │ ', (segment) => semantic.muted(segment), '    │ ')
+        this.pushWrapped(out, innerW, line.length > 0 ? line : ' ', '    │ ', (segment) => semantic.muted(segment), '    │ ')
       }
     }
-    this.pushWrapped(out, w, copy('transcriptExpandedHint'), '    ', (segment) => semantic.processMuted(segment))
+    this.pushWrapped(out, innerW, copy('transcriptExpandedHint'), '    ', (segment) => semantic.processMuted(segment))
   }
 
-  private appendSteerStatus(out: string[], w: number): void {
+  private appendSteerStatus(out: string[], innerW: number): void {
     if (this.steerStatus === null) return
     const text = createTuiCopy(this.locale)(STEER_STATUS_KEY[this.steerStatus])
     const failed = this.steerStatus === 'discarded' || this.steerStatus === 'failed'
     const style = failed
       ? (segment: string): string => paint(segment, { color: 1 })
       : (segment: string): string => semantic.muted(segment)
-    this.pushWrapped(out, w, text, '  ', style)
+    this.pushWrapped(out, innerW, text, '  ', style)
   }
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, safeFloor(width, 1))
-    if (this.cachedWidth === w) return this.cached
-    const contentWidth = Math.max(1, w - 2)
-    const out: string[] = []
+    const grid = createTranscriptGrid(width)
+    const bgAnsi = userMessageBgAnsi(this.appearance, this.surfaceColors)
+    const fgAnsi = userMessageFgAnsi(this.appearance)
+    const themeKey = `${this.appearance}|${bgAnsi}`
+    if (this.cachedWidth === grid.width && this.cachedThemeKey === themeKey) return this.cached
+
+    const innerW = grid.innerWidth
+    const contentWidth = Math.max(1, innerW - 2)
+    const innerLines: string[] = []
     let firstRow = true
     for (const line of this.textLines) {
       const wrapped = wrapTextWithAnsi(line, contentWidth)
       const segments = wrapped.length > 0 ? wrapped : ['']
       for (const seg of segments) {
-        const prefix = firstRow ? semantic.userPrefix('› ') : '  '
+        const prefix = innerW <= 2
+          ? ''
+          : firstRow
+            ? `${fgAnsi}${SGR_BOLD}›${SGR_NORMAL}${SGR_FG_DEFAULT} `
+            : '  '
         firstRow = false
-        out.push(truncateToWidth(prefix + styleUserMessageSegment(seg), w, ''))
+        innerLines.push(truncateToWidth(prefix + styleUserMessageSegment(seg, fgAnsi), innerW, ''))
       }
     }
-    this.appendSteerStatus(out, w)
-    this.appendQuoteFooter(out, w)
-    this.appendImageFooter(out, w)
-    if (out.length === 0) out.push('')
-    this.cachedWidth = w
+    this.appendSteerStatus(innerLines, innerW)
+    this.appendQuoteFooter(innerLines, innerW)
+    this.appendImageFooter(innerLines, innerW)
+    if (innerLines.length === 0) innerLines.push('')
+
+    const breathing = grid.width >= 6
+    const out: string[] = []
+    if (breathing) out.push(grid.band('', bgAnsi))
+    for (const row of innerLines) out.push(grid.band(row, bgAnsi))
+    if (breathing) out.push(grid.band('', bgAnsi))
+
+    this.cachedWidth = grid.width
+    this.cachedThemeKey = themeKey
     this.cached = out
     return out
   }
@@ -346,13 +450,8 @@ export class AssistantMarkdownBlock extends Markdown {
   }
 
   override render(width: number): readonly string[] {
-    const w = Math.max(1, safeFloor(width, 1))
-    if (w <= 2) {
-      return super.render(w).map((line) => truncateToWidth(line, w, ''))
-    }
-    return super
-      .render(w - 2)
-      .map((line, idx) => truncateToWidth((idx === 0 ? '• ' : '  ') + line, w, ''))
+    const grid = createTranscriptGrid(width)
+    return super.render(grid.innerWidth).map((line) => grid.line(line))
   }
 }
 
@@ -418,18 +517,25 @@ export class ProcessRowView implements Component {
   }
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, safeFloor(width, 1))
-    if (this.cachedWidth === w) return this.cached
-    this.cachedWidth = w
-    this.cached = this.lines.map((line) => truncateToWidth(line, w, '…'))
+    const grid = createTranscriptGrid(width)
+    if (this.cachedWidth === grid.width) return this.cached
+    this.cachedWidth = grid.width
+    this.cached = this.lines.map((line) => grid.line(line, '…'))
     return this.cached
   }
 }
 
-function formatDurationCompact(durationMs: number | undefined): string {
-  if (durationMs === undefined || !Number.isFinite(durationMs)) return ''
+export function formatDurationCompact(durationMs: number | undefined): string {
+  if (durationMs === undefined || !Number.isFinite(durationMs) || durationMs < 0) return ''
   if (durationMs < 1000) return '<1s'
-  return `${Math.max(1, Math.round(durationMs / 1000))}s`
+  const sec = Math.max(1, Math.round(durationMs / 1000))
+  if (sec < 60) return `${sec}s`
+  const min = Math.floor(sec / 60)
+  const remSec = sec % 60
+  if (min < 60) return remSec > 0 ? `${min}m ${remSec}s` : `${min}m`
+  const hr = Math.floor(min / 60)
+  const remMin = min % 60
+  return remMin > 0 ? `${hr}h ${remMin}m` : `${hr}h`
 }
 
 function pastTenseVerb(verb: string): string {
@@ -532,6 +638,412 @@ function aggregateTurnPhase(turn: ProcessTurnRecord): ProcessPhaseBlock {
   }
 }
 
+export interface SplitTurnSteps {
+  readonly processSteps: readonly ProcessStep[]
+  readonly finalAssistantSteps: readonly Extract<ProcessStep, { kind: 'assistant' }>[]
+}
+
+/**
+ * Deterministically partition a turn's steps into process activity (thinking, tools,
+ * and intermediate commentary messages followed by more work) vs. trailing final answer.
+ */
+export function splitTurnProcessSteps(
+  turn: ProcessTurnRecord,
+  options: { live?: boolean; excludeTrailingAssistant?: boolean } = {},
+): SplitTurnSteps {
+  if (options.live === true || turn.status === 'running') {
+    if (options.excludeTrailingAssistant === true) {
+      let end = turn.steps.length
+      while (end > 0 && turn.steps[end - 1]?.kind === 'assistant') end -= 1
+      return {
+        processSteps: turn.steps.slice(0, end),
+        finalAssistantSteps: turn.steps
+          .slice(end)
+          .filter((step): step is Extract<ProcessStep, { kind: 'assistant' }> => step.kind === 'assistant' && step.text !== ''),
+      }
+    }
+    return { processSteps: turn.steps, finalAssistantSteps: [] }
+  }
+
+  let lastNonAssistant = -1
+  for (let index = 0; index < turn.steps.length; index += 1) {
+    if (turn.steps[index]?.kind !== 'assistant') lastNonAssistant = index
+  }
+  if (lastNonAssistant === -1) {
+    return {
+      processSteps: [],
+      finalAssistantSteps: turn.steps.filter(
+        (step): step is Extract<ProcessStep, { kind: 'assistant' }> => step.kind === 'assistant' && step.text !== '',
+      ),
+    }
+  }
+  const trailing = turn.steps
+    .slice(lastNonAssistant + 1)
+    .filter((step): step is Extract<ProcessStep, { kind: 'assistant' }> => step.kind === 'assistant' && step.text !== '')
+  if (trailing.length === 0) {
+    return { processSteps: turn.steps, finalAssistantSteps: [] }
+  }
+  return {
+    processSteps: turn.steps.slice(0, lastNonAssistant + 1),
+    finalAssistantSteps: trailing,
+  }
+}
+
+function summarizeProcessSteps(
+  turn: ProcessTurnRecord,
+  steps: readonly ProcessStep[],
+  live: boolean,
+): {
+  hadThinking: boolean
+  commands: number
+  reads: number
+  searches: number
+  skills: number
+  tools: number
+  edits: number
+  failed: number
+  running: number
+  updates: number
+} {
+  let hadThinking = false
+  let commands = 0
+  let reads = 0
+  let searches = 0
+  let skills = 0
+  let tools = 0
+  let edits = 0
+  let failed = 0
+  let running = 0
+  let updates = 0
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      hadThinking = true
+      continue
+    }
+    if (step.kind === 'assistant') {
+      if (step.text.trim() !== '') updates += 1
+      continue
+    }
+    const tool = step.tool
+    if (tool.finished === false) {
+      if (live) running += 1
+      else failed += 1
+      continue
+    }
+    if (tool.ok !== true) {
+      failed += 1
+      continue
+    }
+    const activity = classifyToolActivity(tool.name, tool.argumentsJson)
+    if (activity.verb === 'Editing' && tool.diffs !== undefined && tool.diffs.length > 0) {
+      edits += 1
+      continue
+    }
+    const name = tool.name.trim().toLowerCase()
+    if (name === 'bash' || name === 'pwsh') commands += 1
+    else if (name === 'read' || name === 'read_image') reads += 1
+    else if (name === 'glob' || name === 'grep' || name === 'web_search' || name === 'web_fetch') searches += 1
+    else if (name === 'skill') skills += 1
+    else tools += 1
+  }
+  return { hadThinking, commands, reads, searches, skills, tools, edits, failed, running, updates }
+}
+
+function processStepGlyph(step: ProcessStep): string {
+  if (step.kind === 'thinking') return `${ANSI_MUTED}○${SGR_FG_DEFAULT}`
+  if (step.kind === 'assistant') return `${ANSI_MUTED}·${SGR_FG_DEFAULT}`
+  if (step.subagent !== undefined) {
+    const status = step.subagent.status
+    if (status === 'running') return `${ANSI_YELLOW}◇${SGR_FG_DEFAULT}`
+    if (status === 'error') return `${ANSI_RED}◇${SGR_FG_DEFAULT}`
+    if (status === 'cancelled') return `${ANSI_MUTED}◇${SGR_FG_DEFAULT}`
+    return `${ANSI_CYAN}◇${SGR_FG_DEFAULT}`
+  }
+  const tool = step.tool
+  if (tool.finished === false) return `${ANSI_YELLOW}◌${SGR_FG_DEFAULT}`
+  if (tool.ok === false) return `${ANSI_RED}✕${SGR_FG_DEFAULT}`
+  return `${ANSI_GREEN}✓${SGR_FG_DEFAULT}`
+}
+
+function renderProcessRailLines(
+  turn: ProcessTurnRecord,
+  steps: readonly ProcessStep[],
+  grid: TranscriptGrid,
+): string[] {
+  const rail = `${SGR_DIM}│${SGR_NORMAL} `
+  const contentW = Math.max(4, grid.innerWidth - 2)
+  const out: string[] = []
+
+  for (const step of steps) {
+    if (step.kind === 'thinking') {
+      const clean = sanitizeProcessText(step.text)
+      const headline = extractThinkingHeadline(clean) ?? compactInline(clean, 80)
+      const dur = step.durationMs > 0 ? formatDurationCompact(step.durationMs) : ''
+      const left = `${processStepGlyph(step)} ${ANSI_MUTED}Thought${SGR_FG_DEFAULT}${headline === '' ? '' : ` ${SGR_DIM}· ${headline}${SGR_NORMAL}`}`
+      const right = dur === '' ? '' : `${ANSI_MUTED}${dur}${SGR_FG_DEFAULT}`
+      out.push(grid.line(`${rail}${joinLeftRight(left, right, contentW, 2)}`, '…'))
+      continue
+    }
+
+    if (step.kind === 'assistant') {
+      const clean = sanitizeProcessText(step.text).trim()
+      if (clean === '') continue
+      const wrapW = Math.max(4, contentW - 2)
+      const wrapped = wrapTextWithAnsi(clean, wrapW)
+      wrapped.forEach((seg, idx) => {
+        const prefix = idx === 0 ? `${ANSI_MUTED}· ${SGR_FG_DEFAULT}` : '  '
+        out.push(grid.line(`${rail}${prefix}${ANSI_MUTED}${seg}${SGR_FG_DEFAULT}`, '…'))
+      })
+      continue
+    }
+
+    const tool = step.tool
+    if (step.subagent !== undefined) {
+      const sub = step.subagent
+      const statusLabel = subagentStatusLabel(sub.status)
+      const statusStyled = sub.status === 'running'
+        ? `${ANSI_YELLOW}${statusLabel}${SGR_FG_DEFAULT}`
+        : sub.status === 'error'
+          ? `${ANSI_RED}${statusLabel}${SGR_FG_DEFAULT}`
+          : `${ANSI_MUTED}${statusLabel}${SGR_FG_DEFAULT}`
+      const toolCount = sub.tools.length
+      const right = toolCount > 0
+        ? `${SGR_DIM}${formatCount(toolCount, 'tool', 'tools')}${SGR_NORMAL}`
+        : ''
+      const name = compactInline(sanitizeProcessText(sub.name), 40) || 'subagent'
+      const left = `${processStepGlyph(step)} Subagent · ${SGR_BOLD}${name}${SGR_NORMAL} ${SGR_DIM}·${SGR_NORMAL} ${statusStyled}`
+      out.push(grid.line(`${rail}${joinLeftRight(left, right, contentW, 2)}`, '…'))
+      if (sub.label !== undefined && sub.label.trim() !== '') {
+        const label = compactInline(sanitizeProcessText(sub.label), Math.max(8, contentW - 2))
+        out.push(grid.line(`${rail}  ${SGR_DIM}${label}${SGR_NORMAL}`, '…'))
+      }
+      continue
+    }
+
+    const activity = classifyToolActivity(tool.name, tool.argumentsJson ?? '')
+    const target = activity.target === undefined ? '' : compactInline(sanitizeProcessText(activity.target), 90)
+    let metric = ''
+    if (tool.diffs !== undefined && tool.diffs.length > 0) {
+      let adds = 0
+      let dels = 0
+      for (const diff of tool.diffs) {
+        const stats = countDiffStats(diff)
+        adds += stats.adds
+        dels += stats.dels
+      }
+      if (adds > 0 || dels > 0) {
+        metric = `${ANSI_GREEN}+${adds}${SGR_FG_DEFAULT} ${ANSI_RED}-${dels}${SGR_FG_DEFAULT}`
+      }
+    } else if (tool.finished === false) {
+      metric = `${ANSI_YELLOW}running${SGR_FG_DEFAULT}`
+    } else if (step.durationMs >= 100) {
+      const dur = formatDurationCompact(step.durationMs)
+      if (dur !== '') metric = `${SGR_DIM}${dur}${SGR_NORMAL}`
+    }
+
+    const cleanName = compactInline(sanitizeProcessText(tool.name), 40) || 'tool'
+    const nameStyled = tool.finished !== false && tool.ok === false
+      ? `${ANSI_RED}${cleanName}${SGR_FG_DEFAULT}`
+      : `${ANSI_MUTED}${cleanName}${SGR_FG_DEFAULT}`
+    const targetPart = target === '' ? '' : ` ${SGR_DIM}· ${target}${SGR_NORMAL}`
+    const left = `${processStepGlyph(step)} ${nameStyled}${targetPart}`
+    out.push(grid.line(`${rail}${joinLeftRight(left, metric, contentW, 2)}`, '…'))
+
+    if (tool.finished !== false && tool.ok === false && tool.error !== undefined && tool.error.trim() !== '') {
+      const errText = compactInline(sanitizeProcessText(tool.error), Math.max(8, contentW - 2))
+      out.push(grid.line(`${rail}  ${ANSI_RED}${errText}${SGR_FG_DEFAULT}`, '…'))
+    }
+  }
+
+  for (const notice of turn.notices ?? []) {
+    const clean = compactInline(sanitizeProcessText(notice), Math.max(8, contentW - 2))
+    if (clean !== '') {
+      out.push(grid.line(`${rail}${SGR_DIM}ℹ ${clean}${SGR_NORMAL}`, '…'))
+    }
+  }
+
+  return out
+}
+
+export interface TurnProcessBlockOptions {
+  live?: boolean
+  expanded?: boolean
+  onToggle?: () => void
+  getLiveThinking?: () => { text: string; startedAt: number } | null
+}
+
+/**
+ * Turn-scoped hierarchical process block matching the Sidebar visual language:
+ * renders a live │-rail tree while running, collapses into a single clickable
+ * summary header on completion, and expands in-place on summary click without
+ * intercepting selection on body lines.
+ */
+export class TurnProcessBlock implements Component {
+  private readonly turn: ProcessTurnRecord
+  private readonly locale: UiLocale
+  private readonly onToggle: (() => void) | undefined
+  private readonly getLiveThinking: (() => { text: string; startedAt: number } | null) | undefined
+  private live: boolean
+  private expanded: boolean
+  private excludeTrailingAssistant = false
+  private revision = 0
+  private cachedKey = ''
+  private cached: readonly string[] = []
+
+  constructor(
+    turn: ProcessTurnRecord,
+    locale: UiLocale = detectTerminalLocale(),
+    options: TurnProcessBlockOptions = {},
+  ) {
+    this.turn = turn
+    this.locale = locale
+    this.live = options.live ?? turn.status === 'running'
+    this.expanded = options.expanded ?? this.live
+    this.onToggle = options.onToggle
+    this.getLiveThinking = options.getLiveThinking
+  }
+
+  get isExpanded(): boolean {
+    return this.expanded
+  }
+
+  get isLive(): boolean {
+    return this.live
+  }
+
+  setLive(live: boolean): void {
+    if (this.live === live) return
+    this.live = live
+    if (!live) {
+      this.expanded = false
+      this.excludeTrailingAssistant = false
+    }
+    this.markDirty()
+  }
+
+  setExpanded(expanded: boolean): void {
+    if (this.expanded === expanded) return
+    this.expanded = expanded
+    this.markDirty()
+  }
+
+  setExcludeTrailingAssistant(exclude: boolean): void {
+    if (this.excludeTrailingAssistant === exclude) return
+    this.excludeTrailingAssistant = exclude
+    this.markDirty()
+  }
+
+  markDirty(): void {
+    this.revision += 1
+    this.cachedKey = ''
+  }
+
+  invalidate(): void {
+    this.cachedKey = ''
+  }
+
+  handleMouse(event: TuiMouseEvent): TuiMouseEventResult | undefined {
+    if (this.live || event.y !== 0) return undefined
+    if (event.type === 'press' && event.button === 'left') {
+      return { handled: true, render: false }
+    }
+    if (event.type === 'click' && event.button === 'left') {
+      this.expanded = !this.expanded
+      this.markDirty()
+      this.onToggle?.()
+      return { handled: true, render: true }
+    }
+    return undefined
+  }
+
+  private buildSummaryHeader(
+    grid: TranscriptGrid,
+    processSteps: readonly ProcessStep[],
+  ): string {
+    const copy = createTuiCopy(this.locale)
+    const s = summarizeProcessSteps(this.turn, processSteps, this.live)
+    const totalOps = s.commands + s.reads + s.searches + s.skills + s.tools + s.edits + s.failed + s.running
+    const countParts: string[] = []
+    if (totalOps > 0) countParts.push(formatCount(totalOps, 'step', 'steps'))
+    if (s.edits > 0) countParts.push(formatCount(s.edits, 'edit', 'edits'))
+    if (s.updates > 0) countParts.push(formatCount(s.updates, 'update', 'updates'))
+    if (s.running > 0) countParts.push(`${s.running} running`)
+
+    const durationMs = !this.live && this.turn.endedAt !== undefined && this.turn.startedAt > 0
+      ? Math.max(0, this.turn.endedAt - this.turn.startedAt)
+      : undefined
+    const duration = formatDurationCompact(durationMs)
+    const speed = !this.live ? this.turn.metrics?.tokensPerSecond : undefined
+    const speedPart = typeof speed === 'number' && Number.isFinite(speed) && speed > 0
+      ? `${formatTokensPerSecond(speed)} tok/s`
+      : ''
+
+    const metaParts: string[] = []
+    if (speedPart !== '') metaParts.push(speedPart)
+    metaParts.push(...countParts)
+
+    const chevron = this.expanded ? '▾' : '▸'
+    const hasWork = totalOps > 0 || s.updates > 0 || (this.turn.notices?.length ?? 0) > 0
+    const statusLabel = this.live
+      ? `${ANSI_YELLOW}Working${SGR_FG_DEFAULT}`
+      : s.hadThinking && !hasWork
+        ? `${ANSI_MUTED}Thought${duration === '' ? '' : ` ${duration}`}${SGR_FG_DEFAULT}`
+        : `${ANSI_MUTED}Worked${duration === '' ? '' : ` ${duration}`}${SGR_FG_DEFAULT}`
+    const meta = metaParts.length > 0 ? `${ANSI_MUTED} · ${metaParts.join(' · ')}${SGR_FG_DEFAULT}` : ''
+    const failedPart = s.failed > 0 ? ` · ${ANSI_RED}${s.failed} failed${SGR_FG_DEFAULT}` : ''
+    const left = `${ANSI_MUTED}${chevron}${SGR_FG_DEFAULT} ${statusLabel}${meta}${failedPart}`
+
+    const fullHint = this.live
+      ? copy('render.summaryLiveHint')
+      : this.expanded
+        ? copy('render.summaryCollapseHint')
+        : copy('render.summaryExpandHint')
+    const compactHint = copy('render.summaryDrawerHint')
+    const chosenHint = visibleWidth(left) + visibleWidth(fullHint) + 2 <= grid.innerWidth
+      ? fullHint
+      : visibleWidth(left) + visibleWidth(compactHint) + 2 <= grid.innerWidth
+        ? compactHint
+        : ''
+    const right = chosenHint === '' ? '' : `${SGR_DIM}${chosenHint}${SGR_NORMAL}`
+    return grid.line(joinLeftRight(left, right, grid.innerWidth, 2), '…')
+  }
+
+  render(width: number): readonly string[] {
+    const grid = createTranscriptGrid(width)
+    const { processSteps } = splitTurnProcessSteps(this.turn, {
+      live: this.live,
+      excludeTrailingAssistant: this.live && this.excludeTrailingAssistant,
+    })
+    const liveThinking = this.live ? this.getLiveThinking?.() ?? null : null
+    const liveThinkingHeadline = liveThinking === null
+      ? ''
+      : extractThinkingHeadline(sanitizeProcessText(liveThinking.text)) ?? compactInline(sanitizeProcessText(liveThinking.text), 80)
+    const key = `${grid.width}|${this.revision}|${this.live ? 1 : 0}|${this.expanded ? 1 : 0}|${processSteps.length}|${this.turn.notices?.length ?? 0}|${liveThinking === null ? 0 : 1}|${liveThinkingHeadline}`
+    if (key === this.cachedKey) return this.cached
+
+    if (processSteps.length === 0 && (this.turn.notices?.length ?? 0) === 0 && liveThinking === null) {
+      this.cachedKey = key
+      this.cached = []
+      return this.cached
+    }
+
+    const lines: string[] = [this.buildSummaryHeader(grid, processSteps)]
+    if (this.expanded) {
+      lines.push(...renderProcessRailLines(this.turn, processSteps, grid))
+      if (liveThinking !== null) {
+        const rail = `${SGR_DIM}│${SGR_NORMAL} `
+        const contentW = Math.max(4, grid.innerWidth - 2)
+        const suffix = liveThinkingHeadline === '' ? '' : ` ${SGR_DIM}· ${liveThinkingHeadline}${SGR_NORMAL}`
+        const left = `${ANSI_MUTED}○ Thinking…${SGR_FG_DEFAULT}${suffix}`
+        lines.push(grid.line(`${rail}${truncateToWidth(left, contentW, '…')}`, '…'))
+      }
+    }
+    this.cachedKey = key
+    this.cached = lines
+    return lines
+  }
+}
+
 /** Single collapsed summary row for a completed turn (expandable via the Shift+→ drawer). */
 export function formatTurnSummaryLine(turn: ProcessTurnRecord, locale: UiLocale = detectTerminalLocale()): string {
   const aggregate = aggregateTurnPhase(turn)
@@ -563,30 +1075,54 @@ export function createTurnSummaryView(turn: ProcessTurnRecord, locale: UiLocale 
 
 export class TranscriptContainer extends Container {
   private logicalBlocks = 0
-  private lastLogicalKind: 'content' | 'process' | null = null
-  private logicalEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
+  private lastLogicalKind: 'user' | 'content' | 'process' | null = null
+  private logicalEntries: Array<{ view: Component; kind: 'user' | 'content' | 'process' }> = []
   private imagePathsExpanded = false
   private quotePathsExpanded = false
+  private readonly userBlocks = new Set<UserMessageBlock>()
   private readonly userImageBlocks = new Set<UserMessageBlock>()
   private readonly userQuoteBlocks = new Set<UserMessageBlock>()
   private readonly locale: UiLocale
+  private appearance: AppAppearance = 'dark'
+  private surfaceColors: TerminalSurfaceColors | undefined
 
-  constructor(locale: UiLocale = 'en') {
+  constructor(locale: UiLocale = 'en', appearance: AppAppearance = 'dark', surfaceColors?: TerminalSurfaceColors) {
     super()
     this.locale = locale
+    this.appearance = appearance
+    this.surfaceColors = surfaceColors
   }
 
   get blockCount(): number {
     return this.logicalBlocks
   }
 
+  setSurfaceTheme(appearance: AppAppearance, surfaceColors?: TerminalSurfaceColors): void {
+    this.appearance = appearance
+    this.surfaceColors = surfaceColors
+    for (const block of this.userBlocks) block.setSurfaceTheme(appearance, surfaceColors)
+    this.invalidate()
+  }
+
+  private separatorLinesBefore(
+    index: number,
+    prevKind: 'user' | 'content' | 'process' | null,
+    nextKind: 'user' | 'content' | 'process',
+  ): number {
+    if (prevKind === null) return 0
+    if (prevKind === 'process' && nextKind === 'process') return 0
+    // Give subsequent user turns extra vertical breathing room to separate turns clearly.
+    if (nextKind === 'user' && index > 1) return 2
+    return 1
+  }
+
   private rebuild(): void {
     super.clear()
-    let lastKind: 'content' | 'process' | null = null
-    for (const entry of this.logicalEntries) {
-      if (lastKind !== null && !(lastKind === 'process' && entry.kind === 'process')) {
-        this.addChild(new BlankSeparatorBlock())
-      }
+    let lastKind: 'user' | 'content' | 'process' | null = null
+    for (let index = 0; index < this.logicalEntries.length; index += 1) {
+      const entry = this.logicalEntries[index]!
+      const gap = this.separatorLinesBefore(index, lastKind, entry.kind)
+      if (gap > 0) this.addChild(new BlankSeparatorBlock(gap))
       this.addChild(entry.view)
       lastKind = entry.kind
     }
@@ -594,10 +1130,9 @@ export class TranscriptContainer extends Container {
     this.lastLogicalKind = lastKind
   }
 
-  private appendLogical(view: Component, kind: 'content' | 'process' = 'content'): void {
-    if (this.lastLogicalKind !== null && !(this.lastLogicalKind === 'process' && kind === 'process')) {
-      super.addChild(new BlankSeparatorBlock())
-    }
+  private appendLogical(view: Component, kind: 'user' | 'content' | 'process' = 'content'): void {
+    const gap = this.separatorLinesBefore(this.logicalEntries.length, this.lastLogicalKind, kind)
+    if (gap > 0) super.addChild(new BlankSeparatorBlock(gap))
     super.addChild(view)
     this.logicalEntries.push({ view, kind })
     this.logicalBlocks = this.logicalEntries.length
@@ -617,6 +1152,7 @@ export class TranscriptContainer extends Container {
     this.logicalEntries = []
     this.logicalBlocks = 0
     this.lastLogicalKind = null
+    this.userBlocks.clear()
     this.userImageBlocks.clear()
     this.userQuoteBlocks.clear()
     super.clear()
@@ -643,6 +1179,12 @@ export class TranscriptContainer extends Container {
   removeLogical(view: Component): boolean {
     const index = this.logicalEntries.findIndex((entry) => entry.view === view)
     if (index === -1) return false
+    const removed = this.logicalEntries[index]?.view
+    if (removed instanceof UserMessageBlock) {
+      this.userBlocks.delete(removed)
+      this.userImageBlocks.delete(removed)
+      this.userQuoteBlocks.delete(removed)
+    }
     this.logicalEntries.splice(index, 1)
     this.rebuild()
     return true
@@ -656,7 +1198,7 @@ export class TranscriptContainer extends Container {
     const targets = new Set(views)
     const firstIndex = this.logicalEntries.findIndex((entry) => targets.has(entry.view))
     if (firstIndex === -1) return false
-    const nextEntries: Array<{ view: Component; kind: 'content' | 'process' }> = []
+    const nextEntries: Array<{ view: Component; kind: 'user' | 'content' | 'process' }> = []
     for (let index = 0; index < this.logicalEntries.length; index += 1) {
       const entry = this.logicalEntries[index]!
       if (targets.has(entry.view)) {
@@ -691,10 +1233,13 @@ export class TranscriptContainer extends Container {
       quotes,
       this.quotePathsExpanded,
       this.locale,
+      this.appearance,
+      this.surfaceColors,
     )
+    this.userBlocks.add(block)
     if (images.length > 0) this.userImageBlocks.add(block)
     if (quotes.length > 0) this.userQuoteBlocks.add(block)
-    this.appendLogical(block)
+    this.appendLogical(block, 'user')
     return block
   }
 

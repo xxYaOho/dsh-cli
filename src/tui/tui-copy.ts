@@ -128,6 +128,9 @@ const TUI_EN = {
 
   'render.scrollToEnd': ' ↓ To latest ',
   'render.summaryDrawerHint': '⇧→ process',
+  'render.summaryExpandHint': 'Click to expand · ⇧→ process',
+  'render.summaryCollapseHint': 'Click to collapse · ⇧→ process',
+  'render.summaryLiveHint': 'live · ⇧→ process',
   'steer.submitting': 'Steer submitting…',
   'steer.pending': 'Steer queued · applies after the current step',
   'steer.received': 'Steer received · preparing for next step',
@@ -285,6 +288,9 @@ const TUI_ZH: Record<TuiCopyKey, string> = {
 
   'render.scrollToEnd': ' ↓ 回到最新 ',
   'render.summaryDrawerHint': '⇧→ 过程',
+  'render.summaryExpandHint': '点击展开 · ⇧→ 过程',
+  'render.summaryCollapseHint': '点击收起 · ⇧→ 过程',
+  'render.summaryLiveHint': '运行中 · ⇧→ 过程',
   'steer.submitting': '插话提交中…',
   'steer.pending': '插话已提交 · 当前步骤结束后生效',
   'steer.received': '插话已接收 · 准备进入下一步',

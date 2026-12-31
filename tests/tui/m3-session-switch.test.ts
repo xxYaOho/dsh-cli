@@ -44,8 +44,8 @@ interface Internals {
   sessionEpoch: number
   overlayRequestSeq: number
   followUpQueue: Array<{ text: string }>
-  toolRowViews: Map<string, unknown>
-  liveProcessEntries: unknown[]
+  runningState: boolean
+  activeTurnProcessBlock: unknown | null
   activeOverlay: { close(): void; list: { render(width: number): readonly string[] } } | null
   sessionHistory: Array<{ role: string; text: string }>
   applyModelChoice(provider: string, model: string, effort?: string): Promise<void>
@@ -120,13 +120,14 @@ test('M3-1a: resumeById clears followUpQueue, cards, tool rows/activity, and res
   try {
     const internals = internalsOf(h.app)
     internals.followUpQueue.push({ text: 'stale queued follow-up' })
+    h.engine.emit({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'dirty-turn' })
     h.engine.emit({ kind: 'tool.started', turnId: 'dirty-turn', callId: 'dirty-call-1', name: 'bash', argumentsJson: '{"command":"ls"}' })
     h.engine.emit({ kind: 'approval.requested', requestId: 'dirty-approval', toolName: 'bash' })
+    internals.runningState = false
     h.app.tui.renderNow()
     assert.equal(h.app.queuedCount, 1)
     assert.equal(h.app.hasActiveCard(), true)
-    assert.equal(internals.toolRowViews.size, 1)
-    assert.ok(internals.liveProcessEntries.length > 0)
+    assert.ok(internals.activeTurnProcessBlock !== null)
     assert.ok(h.app.toolBox.activeCount > 0)
     assert.notEqual(h.app.tui.getFocusedComponent(), h.app.editor)
 
@@ -137,8 +138,7 @@ test('M3-1a: resumeById clears followUpQueue, cards, tool rows/activity, and res
     assert.equal(h.app.queuedCount, 0)
     assert.equal(h.app.hasActiveCard(), false)
     assert.equal(h.app.editor.disableSubmit, false)
-    assert.equal(internals.toolRowViews.size, 0)
-    assert.equal(internals.liveProcessEntries.length, 0)
+    assert.equal(internals.activeTurnProcessBlock, null)
     assert.equal(h.app.toolBox.activeCount, 0)
     assert.equal(h.app.tui.getFocusedComponent(), h.app.editor)
     assert.equal(h.app.editor.getText(), '')

@@ -19,6 +19,7 @@ import {
 import { createCopyTranslator, type CopyTranslator } from '../cli/i18n.js'
 import type { UiLocale } from '../protocol/locale.js'
 import { padFullLine } from './layout-utils.js'
+import { createTranscriptGrid } from './renderers.js'
 import { paint, semantic } from './theme.js'
 
 export const DEFAULT_SHELL_TIMEOUT_MS = 120_000
@@ -698,12 +699,12 @@ export class ShellCommandBlock implements Component {
   }
 
   render(width: number): readonly string[] {
-    const w = Math.max(1, Math.floor(width) || 1)
-    const key = `${w}|${this.record.revision}|${this.record.status}`
+    const grid = createTranscriptGrid(width)
+    const key = `${grid.width}|${this.record.revision}|${this.record.status}`
     if (key === this.cachedKey) return this.cached
     this.cachedKey = key
     this.cached = formatShellBlockLines(this.record, this.locale).map((line) =>
-      truncateToWidth(line, w, '…'),
+      grid.line(line, '…'),
     )
     return this.cached
   }

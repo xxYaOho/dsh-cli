@@ -95,6 +95,15 @@ const DEFAULT_SURFACE_COLORS: Record<AppAppearance, { background: RgbColor; fore
 /** Alpha ratio for mixing terminal foreground into terminal background for neutral selection highlights. */
 export const DRAWER_SELECTION_BLEND_ALPHA = 0.11
 
+/** Alpha ratio for subtle neutral band behind user messages in the main transcript. */
+export const USER_MESSAGE_BG_BLEND_ALPHA = 0.045
+
+/** Appearance-tuned brand blue foreground for user messages so both light and dark surfaces stay crisp. */
+export const USER_MESSAGE_FG_HEX: Record<AppAppearance, string> = {
+  light: '#1b52c4',
+  dark: '#6ea4ff',
+}
+
 export function blendRgb(base: RgbColor, overlay: RgbColor, alpha: number): RgbColor {
   const t = Math.max(0, Math.min(1, alpha))
   return {
@@ -120,6 +129,32 @@ export function drawerSelectionBgAnsi(
 ): string {
   const { r, g, b } = drawerSelectionBgRgb(appearance, surface)
   return `\x1b[48;2;${r};${g};${b}m`
+}
+
+export function userMessageBgRgb(
+  appearance: AppAppearance,
+  surface?: TerminalSurfaceColors,
+): RgbColor {
+  const fallback = DEFAULT_SURFACE_COLORS[appearance]
+  const bg = surface?.background ?? fallback.background
+  const fg = surface?.foreground ?? fallback.foreground
+  return blendRgb(bg, fg, USER_MESSAGE_BG_BLEND_ALPHA)
+}
+
+export function userMessageBgAnsi(
+  appearance: AppAppearance,
+  surface?: TerminalSurfaceColors,
+): string {
+  const { r, g, b } = userMessageBgRgb(appearance, surface)
+  return `\x1b[48;2;${r};${g};${b}m`
+}
+
+export function userMessageFgAnsi(appearance: AppAppearance): string {
+  const hex = USER_MESSAGE_FG_HEX[appearance]
+  const r = parseInt(hex.slice(1, 3), 16)
+  const g = parseInt(hex.slice(3, 5), 16)
+  const b = parseInt(hex.slice(5, 7), 16)
+  return `\x1b[38;2;${r};${g};${b}m`
 }
 
 const SGR_RESET = '\x1b[0m'

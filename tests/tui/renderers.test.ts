@@ -13,11 +13,16 @@ import {
   ProcessRowView,
   computeLineChanges,
   computeMutableBandBudget,
+  createTranscriptGrid,
+  formatDurationCompact,
   renderScrollToEndIndicator,
+  splitTurnProcessSteps,
   TranscriptContainer,
+  TurnProcessBlock,
   WAITING_HOLD_MS,
   type MutableBandBudget,
 } from '../../dist/tui/renderers.js'
+import { USER_MESSAGE_FG_HEX, userMessageBgAnsi, userMessageFgAnsi } from '../../dist/tui/theme.js'
 import { computeLineChanges as computeDiffLinesRef } from '../../dist/tui/diff-lines.js'
 import {
   classifyToolActivity,
@@ -696,8 +701,11 @@ test('TranscriptContainer keeps adjacent process blocks gap-free while preservin
   for (const w of [10, 20, 40, 80, 120]) assertWidths(t.render(w), w, `gap-free process transcript w=${w}`)
 })
 
-test('Codex layout blocks: user bg band + › anchor and AssistantMarkdownBlock hanging indent', () => {
-  const t = new TranscriptContainer()
+test('Transcript layout blocks: aligned horizontal grid, subtle adaptive user band, clean AssistantMarkdownBlock', () => {
+  const t = new TranscriptContainer('zh', 'light', {
+    background: { r: 251, g: 246, b: 238 },
+    foreground: { r: 43, g: 42, b: 39 },
+  })
   const banner = new BannerHeader({ version: '0.1.0', status, init })
   t.appendBanner(banner)
 
@@ -706,19 +714,40 @@ test('Codex layout blocks: user bg band + › anchor and AssistantMarkdownBlock 
     const lines = userBlock.render(w)
     assertWidths(lines, w, `userBlock w=${w}`)
     assert.ok(lines.length >= 2, `expected multi-line or wrapped user lines at w=${w}`)
-    for (const l of lines) assert.ok(!l.includes('\x1b[48'), `user block must not hardcode dark bg: ${JSON.stringify(l)}`)
   }
-  const userPlain = userBlock.render(80).map(stripTerminalSequences)
-  assert.ok(userPlain[0]?.startsWith('› 你好世界🚀'), userPlain[0])
-  assert.ok(userPlain.slice(1).every((l) => l.startsWith('  ')), `hanging continuation indent: ${userPlain.join('|')}`)
+  const user80Raw = userBlock.render(80)
+  const expectedLightBg = userMessageBgAnsi('light', {
+    background: { r: 251, g: 246, b: 238 },
+    foreground: { r: 43, g: 42, b: 39 },
+  })
+  const expectedLightFg = userMessageFgAnsi('light')
+  assert.equal(USER_MESSAGE_FG_HEX.light, '#1b52c4')
+  assert.equal(USER_MESSAGE_FG_HEX.dark, '#6ea4ff')
+  assert.ok(user80Raw.every((l) => l.includes(expectedLightBg)), 'all user rows share subtle 0.045 neutral band')
+  assert.ok(user80Raw.some((l) => l.includes(expectedLightFg)), 'user text uses appearance-tuned brand blue')
+  // Symmetric bleed=1 inside padX=2 leaves 1 transparent space on left and right edges at w=80.
+  assert.ok(user80Raw.every((l) => l.startsWith(' \x1b[48;2;') && l.endsWith('\x1b[0m ')), 'symmetric 1-col outer margin')
+  const userPlain = user80Raw.map(stripTerminalSequences)
+  assert.equal(userPlain[0]?.trim(), '', 'top breathing row inside subtle band')
+  assert.equal(userPlain[userPlain.length - 1]?.trim(), '', 'bottom breathing row inside subtle band')
+  assert.ok(userPlain[1]?.startsWith('  › 你好世界🚀'), userPlain[1])
+  assert.ok(userPlain[2]?.startsWith('    第二行补充说明'), userPlain[2])
 
-  const md = t.appendAssistantMarkdown('第一段中文与 English 混排文本用于验证圆点挂缩进与自动折行行为。\n\n第二段 **加粗** 内容。')
+  // Switching appearance dynamically updates user text blue and neutral surface band.
+  t.setSurfaceTheme('dark', {
+    background: { r: 24, g: 26, b: 31 },
+    foreground: { r: 230, g: 230, b: 230 },
+  })
+  const userDarkRaw = userBlock.render(80)
+  assert.ok(userDarkRaw.some((l) => l.includes(userMessageFgAnsi('dark'))), 'switches to dark-surface brand blue')
+
+  const md = t.appendAssistantMarkdown('第一段中文与 English 混排文本用于验证统一网格对齐与自动折行行为。\n\n第二段 **加粗** 内容。')
   assert.ok(md instanceof Markdown)
   assert.ok(md instanceof AssistantMarkdownBlock)
   const md80 = md.render(80)
   assert.ok(md80.length > 2, `expected wrapped multi-line markdown: ${md80.length}`)
-  assert.ok(stripTerminalSequences(md80[0] ?? '').startsWith('• '), stripTerminalSequences(md80[0] ?? ''))
-  for (const l of md80.slice(1)) assert.ok(stripTerminalSequences(l).startsWith('  '), `hanging 2-space indent: ${stripTerminalSequences(l)}`)
+  assert.ok(stripTerminalSequences(md80[0] ?? '').startsWith('  第一段中文'), stripTerminalSequences(md80[0] ?? ''))
+  assert.ok(!stripTerminalSequences(md80[0] ?? '').includes('• '), 'final assistant reply drops bullet prefix')
   for (const w of [1, 2, 3, 20, 40, 80, 120]) {
     assertWidths(md.render(w), w, `AssistantMarkdownBlock w=${w}`)
   }
@@ -726,17 +755,106 @@ test('Codex layout blocks: user bg band + › anchor and AssistantMarkdownBlock 
     const emptyMd = new AssistantMarkdownBlock(text)
     for (const w of [1, 2, 3, 20, 40]) assertWidths(emptyMd.render(w), w, `empty md w=${w}`)
   }
-  const narrowMd = new AssistantMarkdownBlock('ab')
-  for (const w of [1, 2]) {
-    const lines = narrowMd.render(w)
-    assertWidths(lines, w, `narrow md w=${w}`)
-    assert.ok(!stripTerminalSequences(lines.join('')).includes('•'), 'width<=2 must not force bullet prefix')
-  }
+
+  // Subsequent user turns get 2 blank separator lines for clear turn grouping.
+  t.appendUserMessage('第二轮提问')
+  const secondUserSep = t.children[t.children.length - 2]
+  assert.equal(secondUserSep?.render(80).length, 2, 'subsequent user turn gets 2-line turn breathing gap')
 
   t.appendProcessRow(new ProcessRowView(['▸ Thought 6s']))
   t.appendProcessRow(new ProcessRowView(['• Edited src/tui/renderers.ts +3 -2']))
 
   for (const w of [1, 2, 3, 20, 40, 80, 120]) assertWidths(t.render(w), w, `transcript full w=${w}`)
+})
+
+test('TurnProcessBlock: live │-rail, commentary folding, click-only summary toggle, and human duration formatting', () => {
+  assert.equal(formatDurationCompact(500), '<1s')
+  assert.equal(formatDurationCompact(45_000), '45s')
+  assert.equal(formatDurationCompact(197_000), '3m 17s')
+  assert.equal(formatDurationCompact(62_091_000), '17h 14m')
+
+  const grid = createTranscriptGrid(80)
+  assert.equal(grid.padX, 2)
+  assert.equal(grid.bleed, 1)
+  assert.equal(grid.innerWidth, 76)
+
+  const turn = {
+    turnId: 't-proc',
+    userText: '检查架构',
+    status: 'completed' as const,
+    startedAt: 1_000,
+    endedAt: 198_000,
+    metrics: { tokensPerSecond: 215, outputTokens: 1200, decodeMs: 5580 },
+    notices: ['Background subagent librarian finished.'],
+    steps: [
+      { kind: 'thinking' as const, text: '## 核对边界\n先看源码', durationMs: 3200 },
+      { kind: 'assistant' as const, text: '中间播报：先核对核心模块。' },
+      {
+        kind: 'tool' as const,
+        durationMs: 420,
+        tool: {
+          callId: 'c1',
+          name: 'read',
+          argumentsJson: '{"path":"src/tui/app.ts"}',
+          finished: true,
+          ok: true,
+          summary: 'ok',
+        },
+      },
+      { kind: 'assistant' as const, text: '最终答复：架构边界清晰。' },
+    ],
+  }
+
+  const split = splitTurnProcessSteps(turn, { live: false })
+  assert.equal(split.processSteps.length, 3, 'thinking + commentary + tool belong to process layer')
+  assert.equal(split.finalAssistantSteps.length, 1, 'trailing assistant step stays as final answer')
+  assert.equal(split.finalAssistantSteps[0]?.text, '最终答复：架构边界清晰。')
+
+  let toggled = 0
+  const block = new TurnProcessBlock(turn, 'zh', {
+    live: false,
+    expanded: false,
+    onToggle: () => {
+      toggled += 1
+    },
+  })
+
+  const collapsedLines = block.render(100).map(stripTerminalSequences)
+  assert.equal(collapsedLines.length, 1)
+  assert.ok(collapsedLines[0]?.includes('▸ Worked 3m 17s · 215 tok/s · 1 step · 1 update'), collapsedLines[0])
+  assert.ok(collapsedLines[0]?.includes('点击展开 · ⇧→ 过程'), collapsedLines[0])
+
+  // Click on summary row (y=0) expands in-place with sidebar-aligned │ rail.
+  const mouseBase = {
+    button: 'left' as const,
+    x: 5,
+    y: 0,
+    screenX: 5,
+    screenY: 0,
+    width: 100,
+    height: 1,
+    shift: false,
+    alt: false,
+    ctrl: false,
+  }
+  assert.equal(block.handleMouse({ ...mouseBase, type: 'press' })?.handled, true)
+  assert.equal(block.handleMouse({ ...mouseBase, type: 'click' })?.render, true)
+  assert.equal(block.isExpanded, true)
+  assert.equal(toggled, 1)
+
+  const expandedLines = block.render(100).map(stripTerminalSequences)
+  assert.ok(expandedLines[0]?.includes('▾ Worked 3m 17s'), expandedLines[0])
+  assert.ok(expandedLines.some((l) => l.includes('│ ○ Thought · 核对边界')), expandedLines.join('\n'))
+  assert.ok(expandedLines.some((l) => l.includes('│ · 中间播报：先核对核心模块。')), expandedLines.join('\n'))
+  assert.ok(expandedLines.some((l) => l.includes('│ ✓ read · src/tui/app.ts')), expandedLines.join('\n'))
+  assert.ok(expandedLines.some((l) => l.includes('│ ℹ Background subagent librarian finished.')), expandedLines.join('\n'))
+  assert.ok(!expandedLines.some((l) => l.includes('最终答复')), 'final answer never duplicates inside process rail')
+
+  // Body lines (y > 0) must NOT intercept mouse events so text selection keeps working.
+  assert.equal(block.handleMouse({ ...mouseBase, y: 2, type: 'press' }), undefined)
+  assert.equal(block.handleMouse({ ...mouseBase, y: 2, type: 'click' }), undefined)
+
+  for (const w of [10, 20, 40, 80, 120]) assertWidths(block.render(w), w, `TurnProcessBlock w=${w}`)
 })
 
 test('LiveActivityBar: B1 6-cell wave, 4 semantic rhythms, thinking headline, parallel A/B out-of-order recency, clock timer and 0-row gates', () => {
