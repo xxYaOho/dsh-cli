@@ -9,6 +9,7 @@ export type ExecFileLike = (
 export interface OpenUrlInBrowserOptions {
   platform?: NodeJS.Platform | string
   execFile?: ExecFileLike
+  env?: NodeJS.ProcessEnv
 }
 
 const LOOPBACK_HTTP_HOSTNAMES = new Set(['localhost', '127.0.0.1', '[::1]'])
@@ -48,6 +49,11 @@ export function openUrlInBrowser(
   options: OpenUrlInBrowserOptions = {},
 ): Promise<boolean> {
   if (!isAllowedBrowserUrl(url)) return Promise.resolve(false)
+
+  const env = options.env ?? process.env
+  if (options.execFile === undefined && env.DSC_DISABLE_BROWSER_OPEN === '1') {
+    return Promise.resolve(false)
+  }
 
   const command = resolveBrowserCommand(options.platform ?? process.platform, url)
   if (!command) return Promise.resolve(false)

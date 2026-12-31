@@ -86,3 +86,14 @@ test('openUrlInBrowser degrades to false on exec error, sync throw, or unsupport
     false,
   )
 })
+
+test('openUrlInBrowser honors DSC_DISABLE_BROWSER_OPEN=1 when no custom execFile is injected', async () => {
+  assert.equal(
+    await openUrlInBrowser('http://127.0.0.1:9/authorize', {
+      platform: 'darwin',
+      env: { DSC_DISABLE_BROWSER_OPEN: '1' },
+    }),
+    false,
+  )
+  assert.equal(process.env.DSC_DISABLE_BROWSER_OPEN, '1', 'test preload suppresses host browser launches by default')
+})

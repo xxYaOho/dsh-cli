@@ -53,6 +53,10 @@ if (!process.env.DSH_AGENTS_HOME) {
   process.env.DSH_AGENTS_HOME = agentsHome
 }
 
+if (!process.env.DSC_DISABLE_BROWSER_OPEN) {
+  process.env.DSC_DISABLE_BROWSER_OPEN = '1'
+}
+
 if (process.env.DSC_TEST_PRESERVE_LOCALE !== '1') {
   delete process.env.LC_ALL
   delete process.env.LC_MESSAGES
