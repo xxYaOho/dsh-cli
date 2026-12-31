@@ -102,6 +102,37 @@ export interface TurnMetrics {
   tokensPerSecond: number
 }
 
+export interface ContextBreakdownSnapshot {
+  /** Heuristic tokens of surviving system messages (excluding extracted skill catalog). */
+  systemTokens: number
+  /** Heuristic tokens of built-in (non-MCP) tool schemas. */
+  builtinToolsTokens: number
+  /** Heuristic tokens of MCP (`mcp__*`) tool schemas. */
+  mcpToolsTokens: number
+  /** Heuristic tokens of skill catalog and loaded `<skill_content>` blocks. */
+  skillsTokens: number
+  /** Heuristic tokens of remaining visible conversation messages. */
+  messageTokens: number
+}
+
+export interface TokenUsageSnapshot {
+  uncachedInputTokens: number
+  cacheReadTokens: number
+  cacheWriteTokens: number
+  outputTokens: number
+}
+
+export interface SessionRhythmSnapshot {
+  turns: number
+  steps: number
+  llmMs: number
+  toolMs: number
+  ttftMs: number
+  ttftSteps: number
+  decodeMs: number
+  decodeTokens: number
+}
+
 export interface StatusSnapshot {
   provider: string
   model: string
@@ -116,8 +147,20 @@ export interface StatusSnapshot {
   branch?: string
   worktreePath?: string
   contextTokens?: number
+  /** Next-request projected prompt tokens when available (drops immediately after compaction). */
+  projectedContextTokens?: number
   contextWindow?: number
   contextPercent?: number
+  /** Auto-compaction threshold ratio (e.g. 0.8), present when compaction is active. */
+  compactThresholdRatio?: number
+  /** Cumulative number of compactions recorded in the session. */
+  compactionCount?: number
+  /** Heuristic composition of the next request's context. */
+  contextBreakdown?: ContextBreakdownSnapshot
+  /** Cumulative provider-reported token usage buckets for the session. */
+  tokenUsage?: TokenUsageSnapshot
+  /** Whole-session turn/step counts, LLM/tool wall time, TTFT and decode metrics. */
+  sessionRhythm?: SessionRhythmSnapshot
   /** Cumulative session cache-hit share of prompt-side billed input, 0..100. */
   cacheHitPercent?: number
 }

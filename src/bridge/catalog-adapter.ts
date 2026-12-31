@@ -21,6 +21,7 @@ import type {
   ConfigSetPermissionResult,
   ConfigSetPlanModeParams,
   ConfigSetPlanModeResult,
+  ContextBreakdownSnapshot,
   CredentialDescribeItem,
   CredentialsDescribeParams,
   CredentialsDescribeResult,
@@ -38,11 +39,13 @@ import type {
   RuntimeCapabilities,
   RuntimeInitResult,
   RuntimeRefreshProvidersResult,
+  SessionRhythmSnapshot,
   SkillCatalogEntry,
   StatusSnapshot,
+  TokenUsageSnapshot,
 } from '../protocol/types.js'
 import type { ModelInputModality } from '../protocol/shared-types.js'
-import { mapBridgeError, mapMcpServers, type BuildStatusOptions } from './bridge-utils.js'
+import { mapBridgeError, mapMcpServers, record, type BuildStatusOptions } from './bridge-utils.js'
 import type {
   DshAgent,
   DshAgentPresets,
@@ -55,6 +58,7 @@ import type {
   DshPlanMode,
   DshSession,
   DshSessionEvent,
+  DshSessionProjections,
   DshTokenMeter,
   DshWorktrees,
 } from './dsh-types.js'
@@ -292,11 +296,102 @@ export function createCatalogAdapter(ctx: DshContext, deps: CatalogAdapterDeps):
     const presets = agentPresetsService()
     const mode = presets?.composedPreset(agent.ctx) ?? presets?.presetForSession(session) ?? undefined
     const plan = planServiceFor(agent)?.get(agent)
-    const pressure = tokenService()?.contextPressure(session)
-    const contextWindow = pressure?.contextWindow
-    const contextTokens = pressure?.pressureTokens
-    const contextPercent = contextWindow !== undefined && contextWindow > 0 && contextTokens !== undefined
-      ? contextTokens / contextWindow * 100
+    const telemetry = deps.sessions.getTelemetry?.(session)
+
+    let projValues: Record<string, unknown> | undefined
+    try {
+      const projections = getOptionalService<DshSessionProjections>(ctx, 'sessionProjections')
+      projValues = projections?.getProjections?.(session, [
+        'contextPressure',
+        'contextBreakdown',
+        'tokenUsage',
+        'sessionStats',
+      ])?.values
+    } catch {
+      projValues = undefined
+    }
+
+    const projPressure = record(projValues?.contextPressure)
+    const meterPressure = tokenService()?.contextPressure(session)
+    const finiteNonNeg = (v: unknown): number | undefined =>
+      typeof v === 'number' && Number.isFinite(v) && v >= 0 ? v : undefined
+
+    const contextWindow = finiteNonNeg(projPressure?.contextWindow) ?? finiteNonNeg(meterPressure?.contextWindow)
+    const contextTokens = finiteNonNeg(projPressure?.pressureTokens) ?? finiteNonNeg(meterPressure?.pressureTokens)
+    const projectedContextTokens = finiteNonNeg(projPressure?.projectedTokens)
+    const effectiveTokens = projectedContextTokens ?? contextTokens
+    const contextPercent = contextWindow !== undefined && contextWindow > 0 && effectiveTokens !== undefined
+      ? effectiveTokens / contextWindow * 100
+      : undefined
+
+    const compaction = compactionServiceFor(agent)
+    const rawThreshold = finiteNonNeg(compaction?.config?.thresholdRatio)
+    const compactThresholdRatio = compaction !== undefined
+      ? (rawThreshold !== undefined && rawThreshold > 0 && rawThreshold < 1 ? rawThreshold : 0.8)
+      : undefined
+
+    const projBreakdown = record(projValues?.contextBreakdown)
+    let contextBreakdown: ContextBreakdownSnapshot | undefined
+    if (projBreakdown !== undefined) {
+      const rawSystem = finiteNonNeg(projBreakdown.systemTokens) ?? 0
+      const rawTools = finiteNonNeg(projBreakdown.toolsTokens) ?? 0
+      const rawMessages = finiteNonNeg(projBreakdown.messageTokens) ?? 0
+      if (rawSystem + rawTools + rawMessages > 0) {
+        let builtinToolsTokens = rawTools
+        let mcpToolsTokens = 0
+        const split = telemetry?.toolSchemaSplit
+        if (split !== undefined && split.builtinToolsTokens + split.mcpToolsTokens > 0) {
+          const splitSum = split.builtinToolsTokens + split.mcpToolsTokens
+          mcpToolsTokens = Math.round((split.mcpToolsTokens / splitSum) * rawTools)
+          builtinToolsTokens = Math.max(0, rawTools - mcpToolsTokens)
+        }
+        const catalogSkills = Math.min(rawSystem, telemetry?.skillTokens.catalogTokens ?? 0)
+        const loadedSkills = Math.min(rawMessages, telemetry?.skillTokens.loadedTokens ?? 0)
+        contextBreakdown = {
+          systemTokens: Math.max(0, rawSystem - catalogSkills),
+          builtinToolsTokens,
+          mcpToolsTokens,
+          skillsTokens: catalogSkills + loadedSkills,
+          messageTokens: Math.max(0, rawMessages - loadedSkills),
+        }
+      }
+    }
+
+    const projUsage = record(projValues?.tokenUsage)
+    let tokenUsage: TokenUsageSnapshot | undefined
+    if (projUsage !== undefined) {
+      const uncachedInputTokens = finiteNonNeg(projUsage.uncachedInputTokens) ?? 0
+      const cacheReadTokens = finiteNonNeg(projUsage.cacheReadTokens) ?? 0
+      const cacheWriteTokens = finiteNonNeg(projUsage.cacheWriteTokens) ?? 0
+      const outputTokens = finiteNonNeg(projUsage.outputTokens) ?? 0
+      if (uncachedInputTokens + cacheReadTokens + cacheWriteTokens + outputTokens > 0) {
+        tokenUsage = { uncachedInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens }
+      }
+    }
+    tokenUsage ??= telemetry?.tokenUsage
+
+    const projStats = record(projValues?.sessionStats)
+    let sessionRhythm: SessionRhythmSnapshot | undefined
+    if (projStats !== undefined) {
+      const turns = finiteNonNeg(projStats.turns) ?? 0
+      const steps = finiteNonNeg(projStats.steps) ?? 0
+      if (turns > 0 || steps > 0) {
+        sessionRhythm = {
+          turns,
+          steps,
+          llmMs: finiteNonNeg(projStats.llmMs) ?? 0,
+          toolMs: finiteNonNeg(projStats.toolMs) ?? 0,
+          ttftMs: finiteNonNeg(projStats.ttftMs) ?? 0,
+          ttftSteps: finiteNonNeg(projStats.ttftSteps) ?? 0,
+          decodeMs: finiteNonNeg(projStats.decodeMs) ?? 0,
+          decodeTokens: finiteNonNeg(projStats.decodeTokens) ?? 0,
+        }
+      }
+    }
+    sessionRhythm ??= telemetry?.sessionRhythm
+
+    const compactionCount = telemetry !== undefined && telemetry.compactionCount > 0
+      ? telemetry.compactionCount
       : undefined
     const cacheHitPercent = deps.sessions.getCacheHitPercent?.(session)
     return {
@@ -312,8 +407,14 @@ export function createCatalogAdapter(ctx: DshContext, deps: CatalogAdapterDeps):
       ...(branch === undefined || branch === '' || branch === 'HEAD' ? {} : { branch }),
       ...(worktreePath === undefined ? {} : { worktreePath }),
       ...(contextTokens === undefined ? {} : { contextTokens }),
+      ...(projectedContextTokens === undefined ? {} : { projectedContextTokens }),
       ...(contextWindow === undefined ? {} : { contextWindow }),
       ...(contextPercent === undefined ? {} : { contextPercent }),
+      ...(compactThresholdRatio === undefined ? {} : { compactThresholdRatio }),
+      ...(compactionCount === undefined ? {} : { compactionCount }),
+      ...(contextBreakdown === undefined ? {} : { contextBreakdown }),
+      ...(tokenUsage === undefined ? {} : { tokenUsage }),
+      ...(sessionRhythm === undefined ? {} : { sessionRhythm }),
       ...(cacheHitPercent === undefined ? {} : { cacheHitPercent }),
     }
   }

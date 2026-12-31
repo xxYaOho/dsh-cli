@@ -58,7 +58,7 @@ import {
 } from './dsh-event-normalizer.js'
 import { foldHistory } from './history-fold.js'
 import { createSubagentTracker } from './subagent-tracker.js'
-import { SessionMetricsTracker } from './session-metrics.js'
+import { SessionMetricsTracker, type SessionTelemetrySnapshot } from './session-metrics.js'
 
 export { foldHistory } from './history-fold.js'
 export { mapTurnEndReason } from './dsh-event-normalizer.js'
@@ -91,6 +91,7 @@ export interface SessionAdapter {
   active(): ActiveSession | undefined
   requireActive(sessionId: string): ActiveSession
   getCacheHitPercent?(session: DshSession): number | undefined
+  getTelemetry?(session: DshSession): SessionTelemetrySnapshot | undefined
   dispose(): Promise<void>
 }
 
@@ -409,6 +410,10 @@ export function createSessionAdapter(ctx: DshContext, deps: SessionAdapterDeps):
     getCacheHitPercent: (session) => {
       if (activeSession === undefined || activeSession.session !== session) return undefined
       return metrics.cacheHitPercent()
+    },
+    getTelemetry: (session) => {
+      if (activeSession === undefined || activeSession.session !== session) return undefined
+      return metrics.telemetry()
     },
 
     async create(params) {

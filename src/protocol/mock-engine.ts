@@ -321,8 +321,14 @@ export class MockEngine implements ClientEngine {
       cwd: options.initialStatus?.cwd ?? '/tmp/mock-repo',
       branch: options.initialStatus?.branch ?? 'main',
       contextTokens: options.initialStatus?.contextTokens,
+      ...(options.initialStatus?.projectedContextTokens === undefined ? {} : { projectedContextTokens: options.initialStatus.projectedContextTokens }),
       contextWindow: options.initialStatus?.contextWindow ?? firstModel?.contextWindow,
       contextPercent: options.initialStatus?.contextPercent,
+      ...(options.initialStatus?.compactThresholdRatio === undefined ? {} : { compactThresholdRatio: options.initialStatus.compactThresholdRatio }),
+      ...(options.initialStatus?.compactionCount === undefined ? {} : { compactionCount: options.initialStatus.compactionCount }),
+      ...(options.initialStatus?.contextBreakdown === undefined ? {} : { contextBreakdown: { ...options.initialStatus.contextBreakdown } }),
+      ...(options.initialStatus?.tokenUsage === undefined ? {} : { tokenUsage: { ...options.initialStatus.tokenUsage } }),
+      ...(options.initialStatus?.sessionRhythm === undefined ? {} : { sessionRhythm: { ...options.initialStatus.sessionRhythm } }),
       ...(options.initialStatus?.cacheHitPercent === undefined ? {} : { cacheHitPercent: options.initialStatus.cacheHitPercent }),
     }
 

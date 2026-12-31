@@ -79,7 +79,13 @@ import { QuoteDraftController } from './controllers/quote-controller.js'
 import { ImageDraftController } from './controllers/image-controller.js'
 import { ACTIVE_STEER_STATES, SteerTracker, type SteerRecord } from './controllers/steer-tracker.js'
 import { LocalShellController } from './controllers/local-shell-controller.js'
-import { DrawerController, drawerWidthFor, isSidebarCloseKey, isSidebarOpenKey } from './sidebar.js'
+import {
+  DrawerController,
+  drawerWidthFor,
+  isSidebarCloseKey,
+  isSidebarOpenKey,
+  type SidebarTab,
+} from './sidebar.js'
 import {
   computeMutableBandBudget,
   renderScrollToEndIndicator,
@@ -90,7 +96,7 @@ import {
   type MutableBandBudget,
 } from './renderers.js'
 import { StreamCoalescer } from './stream-coalescer.js'
-import { HintBar, McpStatusView, StatusBar, StatusDetailView } from './status-bar.js'
+import { HintBar, McpStatusView, StatusBar } from './status-bar.js'
 import {
   ApprovalCard,
   InlineCardSlot,
@@ -306,6 +312,13 @@ export class DshTuiApp {
       onClosed: () => this.handleDrawerClosed(),
       onSubagentPrompt: (record, text) => this.sendSubagentPrompt(record, text),
       onSubagentInterrupt: (record) => this.interruptSubagent(record),
+      getStatus: () => this.currentStatus,
+      getSessionId: () => this.currentSessionId,
+      getMcpServers: () => this.mcpServers,
+      getSkills: () => this.skillsCatalog,
+      getHomeDir: () => options.homeDir,
+      onRefreshStatus: () => this.refreshSidebarStatus(),
+      onReconnectMcp: (serverName) => this.reconnectSidebarMcp(serverName),
     })
     this.transcript = new TranscriptContainer(this.locale, this.appearance, this.surfaceColors)
     this.streamCoalescer = new StreamCoalescer((chunk) => {
@@ -941,6 +954,7 @@ export class DshTuiApp {
 
       case 'mcp.updated':
         this.mcpServers = event.servers.map((s) => ({ ...s }))
+        this.drawer.markDirty()
         this.scheduleRender()
         break
 
@@ -948,6 +962,7 @@ export class DshTuiApp {
         this.currentStatus = { ...event.status }
         if (!event.status.planPending) this.pendingPlanTarget = null
         this.statusBar.setStatus(this.currentStatus)
+        this.drawer.markDirty()
         this.scheduleRender()
         break
 
@@ -1395,6 +1410,9 @@ export class DshTuiApp {
 
   private prepareQuoteInsertion(): void {
     this.localShell.closeViewer()
+    if (this.drawerActive) {
+      this.drawer.close()
+    }
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null
@@ -1404,7 +1422,27 @@ export class DshTuiApp {
     this.editor.closeAutocomplete()
   }
 
-  openSidebar(): void {
+  private async refreshSidebarStatus(): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
+    const res = await this.engine.getMcpStatus()
+    if (!this.isCurrentSessionOp(expectedEpoch)) return
+    this.mcpServers = res.servers.map((s) => ({ ...s }))
+    this.drawer.markDirty()
+    this.scheduleRender()
+  }
+
+  private async reconnectSidebarMcp(serverName: string): Promise<void> {
+    if (this.disposed || this.sessionSwitching) return
+    const expectedEpoch = this.sessionEpoch
+    const res = await this.engine.getMcpStatus({ restart: serverName })
+    if (!this.isCurrentSessionOp(expectedEpoch)) return
+    this.mcpServers = res.servers.map((s) => ({ ...s }))
+    this.drawer.markDirty()
+    this.scheduleRender()
+  }
+
+  openSidebar(tab?: SidebarTab): void {
     if (this.disposed || this.aboutActive) return
     this.localShell.closeViewer()
     if (this.activeOverlay) {
@@ -1413,8 +1451,12 @@ export class DshTuiApp {
       overlay.close()
     }
     if (this.drawerActive) {
-      if (!this.drawer.isFocused()) {
-        this.editor.closeAutocomplete()
+      this.editor.closeAutocomplete()
+      this.flushPendingAssistantStream()
+      if (tab !== undefined) {
+        this.drawer.open(tab)
+        this.scheduleRender()
+      } else if (!this.drawer.isFocused()) {
         this.drawer.focus()
       }
       return
@@ -1422,7 +1464,9 @@ export class DshTuiApp {
     this.editor.closeAutocomplete()
     this.flushPendingAssistantStream()
     this.drawerActive = true
-    this.drawer.open()
+    this.drawer.open(tab)
+    this.applyBudget()
+    this.scheduleRender()
   }
 
   private handleDrawerClosed(): void {
@@ -1435,7 +1479,10 @@ export class DshTuiApp {
   }
 
   openAboutScreen(): void {
-    if (this.disposed || this.drawerActive || this.aboutActive) return
+    if (this.disposed || this.aboutActive) return
+    if (this.drawerActive) {
+      this.drawer.close()
+    }
     this.localShell.closeViewer()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
@@ -1912,10 +1959,10 @@ export class DshTuiApp {
         return
       }
       case 'status':
+        this.openSidebar('status')
+        return
       case 'context':
-        this.flushPendingAssistantStream()
-        this.transcript.appendView(new StatusDetailView(this.currentStatus, this.initResult, this.locale))
-        this.scheduleRender()
+        this.openSidebar('context')
         return
       case 'mcp': {
         if (this.disposed || this.sessionSwitching) return
@@ -2155,6 +2202,7 @@ export class DshTuiApp {
     this.sessionSwitching = true
     this.sessionEpoch += 1
     this.overlayRequestSeq += 1
+    this.drawer.resetForSessionSwitch()
     if (this.activeOverlay) {
       const overlay = this.activeOverlay
       this.activeOverlay = null

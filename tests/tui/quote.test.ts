@@ -331,8 +331,10 @@ test('DshTuiApp: /status keeps inline quote drafts; /new /clear /mode /resume cl
   try {
     await createQuote(h, (text) => (clip = text), '保留引用', '保留评论')
     await h.app.submitPrompt('/status')
+    assert.equal(h.app.isSidebarOpen, true, '/status opens sidebar')
     assert.equal(h.app.editor.getText(), '[quote-1]\n保留评论', '/status keeps draft')
     assert.equal(h.engine.sentTurns.length, 0)
+    h.mt.emitInput('\x1b')
 
     await h.app.submitPrompt('/new')
     assert.equal(h.app.editor.getText(), '', '/new clears draft')

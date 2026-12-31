@@ -420,6 +420,7 @@ export interface DshCompactionResult {
 }
 
 export interface DshCompaction {
+  readonly config?: { readonly thresholdRatio?: number }
   compactNow(agent: DshAgent, signal: AbortSignal, sourceCommandId?: string): Promise<DshCompactionResult | null>
 }
 
@@ -456,6 +457,10 @@ export interface DshCredentials {
 
 export interface DshSessionProjections {
   get?(session: DshSession, key: string): unknown
+  getProjections?(
+    session: DshSession,
+    keys?: readonly string[],
+  ): { readonly values?: Record<string, unknown> } | undefined
 }
 
 export interface DshAssistantChunk {

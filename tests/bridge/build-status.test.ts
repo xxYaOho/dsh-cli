@@ -414,3 +414,131 @@ test('session.create and session.resume request fresh status probes', async () =
     await adapter.dispose()
   }
 })
+
+test('buildStatus populates context breakdown, projected tokens, compaction threshold, usage, and rhythm from sessionProjections', async () => {
+  const fixture = createGitFixture()
+  try {
+    const compactionConfig = { thresholdRatio: 0.75 }
+    const sessionProjections = {
+      getProjections: (_session: DshSession, ids: readonly string[]) => {
+        assert.deepEqual(ids, ['contextPressure', 'contextBreakdown', 'tokenUsage', 'sessionStats'])
+        return {
+          values: {
+            contextPressure: {
+              contextWindow: 128_000,
+              pressureTokens: 96_000,
+              projectedTokens: 32_000,
+            },
+            contextBreakdown: {
+              systemTokens: 5_000,
+              toolsTokens: 10_000,
+              messageTokens: 20_000,
+            },
+            tokenUsage: {
+              uncachedInputTokens: 12_000,
+              cacheReadTokens: 88_000,
+              cacheWriteTokens: 4_000,
+              outputTokens: 6_000,
+            },
+            sessionStats: {
+              turns: 4,
+              steps: 9,
+              llmMs: 14_000,
+              toolMs: 6_000,
+              ttftMs: 5_400,
+              ttftSteps: 9,
+              decodeMs: 10_000,
+              decodeTokens: 500,
+            },
+          },
+        }
+      },
+    }
+    const services = new Map<string, unknown>([
+      ['sessionProjections', sessionProjections],
+      ['compaction', { config: compactionConfig }],
+    ])
+    const session: DshSession = { id: 's-proj' }
+    const selection = { provider: 'deepseek', model: 'deepseek-flash' }
+    const agent = {
+      id: 's-proj',
+      ctx: {},
+      session,
+      status: 'idle',
+      model: { current: () => selection, select: () => {} },
+      followup: () => {},
+      steer: () => {},
+      cancel: () => {},
+      whenIdle: async () => {},
+    } as unknown as DshAgent
+    const ctx = {
+      on: () => () => {},
+      get: (name: string) => services.get(name),
+      agentDefaultModel: { currentSelection: () => undefined },
+      workingDirectory: { get: () => fixture.plain, ensure: async () => fixture.plain, set: async () => {} },
+      llm: {
+        listProviders: () => [],
+        listModels: async () => [],
+        resolveModelInfo: async (provider: string, model: string) => ({ provider, id: model, name: model }),
+      },
+      skills: { list: async () => [] },
+      credentials: {},
+    } as unknown as DshContext
+    const control = createControlAdapter(ctx, {
+      sessions: {
+        active: () => ({ sessionId: 's-proj', session, agent }),
+        requireActive: () => ({ sessionId: 's-proj', session, agent }),
+        getCacheHitPercent: () => 84.6,
+        getTelemetry: () => ({
+          compactionCount: 2,
+          toolSchemaSplit: { builtinToolsTokens: 600, mcpToolsTokens: 400 },
+          skillTokens: { catalogTokens: 800, loadedTokens: 1_200 },
+        }),
+      } as never,
+      emit: () => {},
+      routeSource: 'test',
+      dshVersion: '0.4.0',
+    })
+    try {
+      const status = await control.buildStatus(agent, session, { fresh: true })
+      assert.equal(status.contextWindow, 128_000)
+      assert.equal(status.contextTokens, 96_000)
+      assert.equal(status.projectedContextTokens, 32_000)
+      assert.equal(status.contextPercent, 25, 'contextPercent uses projectedTokens when available')
+      assert.equal(status.compactThresholdRatio, 0.75)
+      assert.equal(status.compactionCount, 2)
+      assert.deepEqual(status.contextBreakdown, {
+        systemTokens: 4_200,
+        builtinToolsTokens: 6_000,
+        mcpToolsTokens: 4_000,
+        skillsTokens: 2_000,
+        messageTokens: 18_800,
+      })
+      assert.deepEqual(status.tokenUsage, {
+        uncachedInputTokens: 12_000,
+        cacheReadTokens: 88_000,
+        cacheWriteTokens: 4_000,
+        outputTokens: 6_000,
+      })
+      assert.deepEqual(status.sessionRhythm, {
+        turns: 4,
+        steps: 9,
+        llmMs: 14_000,
+        toolMs: 6_000,
+        ttftMs: 5_400,
+        ttftSteps: 9,
+        decodeMs: 10_000,
+        decodeTokens: 500,
+      })
+
+      // Without compaction service, compactThresholdRatio stays undefined.
+      services.delete('compaction')
+      const noCompact = await control.buildStatus(agent, session, { fresh: true })
+      assert.equal(noCompact.compactThresholdRatio, undefined)
+    } finally {
+      control.dispose()
+    }
+  } finally {
+    fixture.cleanup()
+  }
+})

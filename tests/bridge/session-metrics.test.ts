@@ -307,3 +307,100 @@ test('assistantStreamFirstTokenTime reads raw chunks and packed runs', () => {
     750,
   )
 })
+
+test('session metrics: telemetry folds usage, rhythm, compaction count, MCP tool split, and skill shadowing', () => {
+  const tracker = new SessionMetricsTracker()
+  assert.deepEqual(tracker.telemetry(), {
+    compactionCount: 0,
+    skillTokens: { catalogTokens: 0, loadedTokens: 0 },
+  })
+
+  // request/header separates mcp__* tools from built-in tools.
+  tracker.onEvent(event('request/header', 900, {
+    header: {
+      tools: [
+        { name: 'read_file', description: 'Read a file from disk', inputSchema: { type: 'object' } },
+        { name: 'bash', description: 'Run a command', inputSchema: { type: 'object' } },
+        { name: 'mcp__github__list_issues', description: 'List GitHub issues', inputSchema: { type: 'object' } },
+        { name: 'mcp__github__get_pr', description: 'Get GitHub pull request details', inputSchema: { type: 'object' } },
+      ],
+    },
+  }))
+
+  // System catalog skill block & loaded skill block tracked by seq.
+  tracker.onEvent({
+    type: 'system/message',
+    seq: 1,
+    time: 950,
+    data: {
+      message: {
+        role: 'system',
+        content: [{ type: 'text', text: '<available_skills>alpha beta gamma delta</available_skills>' }],
+      },
+    },
+  })
+  tracker.onEvent({
+    type: 'tool/result',
+    seq: 5,
+    time: 2600,
+    data: {
+      callId: 'c1',
+      message: {
+        role: 'tool',
+        content: `<skill_content name="alpha">${'x'.repeat(200)}</skill_content>`,
+      },
+    },
+  })
+
+  tracker.onEvent(turnStart(1, 1000))
+  tracker.onEvent(stepStart(1, 1, 1000))
+  tracker.onEvent(assistantMessage(1, 1, 1800, {
+    usage: { inputTokens: 1000, outputTokens: 80, cacheReadTokens: 4000, cacheWriteTokens: 500 },
+    stream: textStream(1200, [0, 100], ['hello', ' world']),
+  }))
+  tracker.onEvent(stepEnd(1, 1, 1850))
+  tracker.onEvent(event('tool/call', 2000, { turn: 1, step: 1, callId: 'c2', name: 'bash' }))
+  tracker.onEvent(event('tool/result', 3500, { turn: 1, step: 1, callId: 'c2', message: { role: 'tool', content: 'ok' } }))
+  tracker.onEvent(turnEnd(1, 3600))
+
+  const beforeCompact = tracker.telemetry()
+  assert.deepEqual(beforeCompact.tokenUsage, {
+    uncachedInputTokens: 1000,
+    cacheReadTokens: 4000,
+    cacheWriteTokens: 500,
+    outputTokens: 80,
+  })
+  assert.deepEqual(beforeCompact.sessionRhythm, {
+    turns: 1,
+    steps: 1,
+    llmMs: 800,
+    toolMs: 1500,
+    ttftMs: 200,
+    ttftSteps: 1,
+    decodeMs: 600,
+    decodeTokens: 80,
+  })
+  assert.equal(beforeCompact.compactionCount, 0)
+  assert.ok((beforeCompact.toolSchemaSplit?.builtinToolsTokens ?? 0) > 0)
+  assert.ok((beforeCompact.toolSchemaSplit?.mcpToolsTokens ?? 0) > 0)
+  assert.ok(beforeCompact.skillTokens.catalogTokens > 0)
+  assert.ok(beforeCompact.skillTokens.loadedTokens > 0)
+
+  // Compaction shadows seq 5 (loaded skill) but preserves seq 1 (catalog) and increments compactionCount.
+  tracker.onEvent(event('compaction/summary', 4000, { shadowedSeqs: [5] }))
+  const afterCompact = tracker.telemetry()
+  assert.equal(afterCompact.compactionCount, 1)
+  assert.equal(afterCompact.skillTokens.loadedTokens, 0, 'shadowed skill_content is removed after compaction')
+  assert.ok(afterCompact.skillTokens.catalogTokens > 0, 'unshadowed available_skills catalog remains')
+
+  // compaction/prune removes shadowed seqs without incrementing compactionCount.
+  tracker.onEvent(event('compaction/prune', 4100, { shadowedSeqs: [1] }))
+  assert.equal(tracker.telemetry().compactionCount, 1)
+  assert.equal(tracker.telemetry().skillTokens.catalogTokens, 0)
+
+  tracker.reset()
+  assert.deepEqual(tracker.telemetry(), {
+    compactionCount: 0,
+    skillTokens: { catalogTokens: 0, loadedTokens: 0 },
+  })
+})

@@ -14,7 +14,12 @@ import {
   type TuiMouseEventResult,
 } from '@earendil-works/pi-tui'
 import { detectTerminalLocale, type UiLocale } from '../protocol/locale.js'
-import type { HistoryToolEntry } from '../protocol/types.js'
+import type {
+  HistoryToolEntry,
+  McpServerStatus,
+  SkillCatalogEntry,
+  StatusSnapshot,
+} from '../protocol/types.js'
 import { countDiffStats, formatFullDiffLines } from './diff-lines.js'
 import {
   buildProcessTreeNodes,
@@ -27,6 +32,14 @@ import {
 import { classifyToolActivity, extractThinkingHeadline } from './activity-wave.js'
 import { subagentStatusLabel, type ProcessTurnRecord, type SubagentActivityRecord } from './process-store.js'
 import { joinLeftRight, padVisibleRight } from './layout-utils.js'
+import {
+  buildContextTabRows,
+  buildStatusTabRows,
+  classifyMcpServerState,
+  clamp01,
+  easeOutCubic,
+  effectiveContextPercent,
+} from './sidebar-telemetry.js'
 import { createTuiCopy, type TuiCopy } from './tui-copy.js'
 import {
   BRAND_PRIMARY_HEX,
@@ -36,6 +49,12 @@ import {
   type AppAppearance,
   type TerminalSurfaceColors,
 } from './theme.js'
+
+export type SidebarTab = 'process' | 'context' | 'status'
+
+const SIDEBAR_TABS: readonly SidebarTab[] = ['process', 'context', 'status']
+const CONTEXT_MOTION_DURATION_MS = 600
+const CONTEXT_MOTION_FRAME_MS = 33
 
 export const DRAWER_WIDTH_RATIO = 0.3
 export const DRAWER_MIN_WIDTH = 30
@@ -107,6 +126,22 @@ export interface SidebarPanelOptions {
   onSubagentPrompt?: (record: SubagentActivityRecord, text: string) => Promise<void> | void
   /** Ask the focused subagent to stop its current execution. */
   onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
+  /** Current session status snapshot for Context / Status tabs. */
+  getStatus?: () => StatusSnapshot
+  /** Active session id shown in the Status tab. */
+  getSessionId?: () => string
+  /** Current MCP server list shown in the Status tab. */
+  getMcpServers?: () => readonly McpServerStatus[]
+  /** Loaded skills catalog shown in the Status tab. */
+  getSkills?: () => readonly SkillCatalogEntry[]
+  /** Optional home directory for home-relative path formatting in Status. */
+  getHomeDir?: () => string | undefined
+  /** Refresh live status/MCP state when the user presses `r`. */
+  onRefreshStatus?: () => Promise<void> | void
+  /** Reconnect one MCP server when the user presses Enter on its row. */
+  onReconnectMcp?: (serverName: string) => Promise<void> | void
+  /** Skip entrance animation timer (for deterministic snapshot tests). */
+  disableMotion?: boolean
   appearance?: AppAppearance
   surfaceColors?: TerminalSurfaceColors
   locale?: UiLocale
@@ -121,6 +156,14 @@ export interface DrawerOptions {
   onClosed: () => void
   onSubagentPrompt?: (record: SubagentActivityRecord, text: string) => Promise<void> | void
   onSubagentInterrupt?: (record: SubagentActivityRecord) => Promise<void> | void
+  getStatus?: () => StatusSnapshot
+  getSessionId?: () => string
+  getMcpServers?: () => readonly McpServerStatus[]
+  getSkills?: () => readonly SkillCatalogEntry[]
+  getHomeDir?: () => string | undefined
+  onRefreshStatus?: () => Promise<void> | void
+  onReconnectMcp?: (serverName: string) => Promise<void> | void
+  disableMotion?: boolean
   appearance?: AppAppearance
   surfaceColors?: TerminalSurfaceColors
   locale?: UiLocale
@@ -208,12 +251,15 @@ export class SidebarPanel implements Component {
   toast = ''
 
   private readonly options: SidebarPanelOptions
+  private tab: SidebarTab = 'process'
   private cache: {
     width: number
     height: number
     zoomed: boolean
     focused: boolean
     selectionBgAnsi: string
+    tab: SidebarTab
+    motionT: number
     lines: readonly string[]
   } | null = null
   private dirty = true
@@ -222,6 +268,9 @@ export class SidebarPanel implements Component {
   private selectionBgAnsi: string
   private readonly t: TuiCopy
   private toastTimer: ReturnType<typeof setTimeout> | null = null
+
+  private tabHitBoxes: Array<{ id: SidebarTab; x0: number; x1: number }> = []
+  private headerRowY = 0
 
   private processNodes: ProcessTreeNode[] = []
   private processExpanded = new Set<string>()
@@ -234,12 +283,31 @@ export class SidebarPanel implements Component {
   private processInputText = ''
   private processInterruptConfirm = false
 
+  private contextScroll = 0
+  private contextMaxScroll = 0
+  private motionT = 1
+  private motionFromPct = 0
+  private motionStartMs = 0
+  private motionTimer: ReturnType<typeof setInterval> | null = null
+
+  private statusScroll = 0
+  private statusMaxScroll = 0
+  private statusFocusId: string | undefined
+  private statusFocusOrder: string[] = []
+  private statusExpandedGroups = new Set<string>(['mcp'])
+  private statusRevealFocus = false
+  private reconnectingMcp = new Set<string>()
+
   constructor(options: SidebarPanelOptions) {
     this.options = options
     this.t = createTuiCopy(options.locale ?? detectTerminalLocale())
     this.appearance = options.appearance ?? 'dark'
     this.surfaceColors = options.surfaceColors
     this.selectionBgAnsi = drawerSelectionBgAnsi(this.appearance, this.surfaceColors)
+  }
+
+  get activeTab(): SidebarTab {
+    return this.tab
   }
 
   setAppearance(appearance: AppAppearance): void {
@@ -261,6 +329,7 @@ export class SidebarPanel implements Component {
     if (this.zoomed === zoomed) return
     this.zoomed = zoomed
     this.processRevealFocus = true
+    this.statusRevealFocus = true
     this.markDirty()
   }
 
@@ -281,11 +350,17 @@ export class SidebarPanel implements Component {
     return this.processFocusId
   }
 
+  get focusedStatusId(): string | undefined {
+    return this.statusFocusId
+  }
+
   get expandedNodeIds(): ReadonlySet<string> {
     return this.processExpanded
   }
 
   get scrollOffset(): number {
+    if (this.tab === 'context') return this.contextScroll
+    if (this.tab === 'status') return this.statusScroll
     return this.processScroll
   }
 
@@ -297,23 +372,69 @@ export class SidebarPanel implements Component {
     this.dirty = true
   }
 
-  open(): void {
+  setTab(next: SidebarTab): void {
+    if (this.tab === next) return
+    this.resetProcessModal()
+    this.stopMotion()
+    this.tab = next
+    if (next === 'context') {
+      this.contextScroll = 0
+      this.startContextMotion(0)
+    } else if (next === 'status') {
+      this.statusScroll = 0
+      this.statusRevealFocus = true
+      this.markDirty()
+    } else {
+      this.processRevealFocus = true
+      this.markDirty()
+    }
+  }
+
+  open(tab: SidebarTab = 'process'): void {
     this.active = true
     this.toast = ''
+    this.tab = tab
     this.resetProcessModal()
     this.processScroll = 0
     this.processMaxScroll = 0
     this.processRevealFocus = true
     this.processNodes = buildProcessTreeNodes(this.options.getTurns())
     this.processFocusId = this.processNodes[this.processNodes.length - 1]?.id
+    this.contextScroll = 0
+    this.contextMaxScroll = 0
+    this.statusScroll = 0
+    this.statusMaxScroll = 0
+    this.statusRevealFocus = true
     this.clearTimers()
-    this.markDirty()
+    if (tab === 'context') {
+      this.startContextMotion(0)
+    } else {
+      this.motionT = 1
+      this.markDirty()
+    }
   }
 
   closeState(): void {
     this.active = false
     this.resetProcessModal()
     this.clearTimers()
+    this.markDirty()
+  }
+
+  resetForSessionSwitch(): void {
+    this.resetProcessModal()
+    this.stopMotion()
+    this.motionT = 1
+    this.motionFromPct = 0
+    this.processScroll = 0
+    this.processMaxScroll = 0
+    this.processRevealFocus = true
+    this.contextScroll = 0
+    this.contextMaxScroll = 0
+    this.statusScroll = 0
+    this.statusMaxScroll = 0
+    this.statusFocusId = undefined
+    this.reconnectingMcp.clear()
     this.markDirty()
   }
 
@@ -324,11 +445,46 @@ export class SidebarPanel implements Component {
     this.processInterruptConfirm = false
   }
 
+  private stopMotion(): void {
+    if (this.motionTimer) {
+      clearInterval(this.motionTimer)
+      this.motionTimer = null
+    }
+  }
+
+  private startContextMotion(fromPct: number): void {
+    this.stopMotion()
+    if (this.options.disableMotion === true) {
+      this.motionFromPct = fromPct
+      this.motionT = 1
+      this.markDirty()
+      return
+    }
+    this.motionFromPct = fromPct
+    this.motionStartMs = Date.now()
+    this.motionT = 0
+    this.motionTimer = setInterval(() => {
+      if (!this.active || this.tab !== 'context') {
+        this.stopMotion()
+        return
+      }
+      const elapsed = Date.now() - this.motionStartMs
+      this.motionT = clamp01(elapsed / CONTEXT_MOTION_DURATION_MS)
+      this.repaint()
+      if (this.motionT >= 1) {
+        this.stopMotion()
+      }
+    }, CONTEXT_MOTION_FRAME_MS)
+    this.motionTimer.unref()
+    this.markDirty()
+  }
+
   private clearTimers(): void {
     if (this.toastTimer) {
       clearTimeout(this.toastTimer)
       this.toastTimer = null
     }
+    this.stopMotion()
   }
 
   private repaint(): void {
@@ -353,20 +509,108 @@ export class SidebarPanel implements Component {
     contentW: number,
     nodeCount: number,
     rightAccessory = '',
+    padOffset = 0,
   ): { headerLine: string; railLine: string } {
-    const label = 'Process'
-    const countText = nodeCount > 0 ? ` ${nodeCount}` : ''
-    const segWidth = visibleWidth(`${label}${countText}`)
-    const tabRow = `${BOLD}${label}${NORMAL_INTENSITY}${countText ? `${ANSI_MUTED}${countText}${FG_DEFAULT}` : ''}`
-    const rightWidth = visibleWidth(rightAccessory)
-    const tabsBudget = rightWidth > 0 ? Math.max(4, contentW - rightWidth - 2) : contentW
-    const headerLine = rightAccessory === ''
-      ? padVisibleRight(truncateToWidth(tabRow, contentW, ''), contentW)
-      : joinLeftRight(tabRow, rightAccessory, contentW, 2)
+    const status = this.options.getStatus?.()
+    const targetPct = effectiveContextPercent(status)
+    const shownPct = targetPct === undefined
+      ? undefined
+      : Math.round(this.motionFromPct + (targetPct - this.motionFromPct) * easeOutCubic(this.motionT))
+    const ctxBadge = shownPct !== undefined ? `${shownPct}%` : ''
 
-    const railMid = Math.max(0, Math.min(contentW, segWidth, tabsBudget))
-    const railPost = Math.max(0, contentW - railMid)
+    const fullTabs: Array<{ id: SidebarTab; full: string; short: string; count: string }> = [
+      {
+        id: 'process',
+        full: this.t('sidebar.tabProcess'),
+        short: this.t('sidebar.tabProcessShort'),
+        count: nodeCount > 0 ? String(nodeCount) : '',
+      },
+      {
+        id: 'context',
+        full: this.t('sidebar.tabContext'),
+        short: this.t('sidebar.tabContextShort'),
+        count: ctxBadge,
+      },
+      {
+        id: 'status',
+        full: this.t('sidebar.tabStatus'),
+        short: this.t('sidebar.tabStatusShort'),
+        count: '',
+      },
+    ]
+
+    const measure = (labels: readonly string[], g: number): number =>
+      labels.reduce((sum, label, idx) => sum + visibleWidth(label) + (idx > 0 ? g : 0), 0)
+
+    const fullLabels = fullTabs.map((tab) => `${tab.full}${tab.count !== '' ? ` ${tab.count}` : ''}`)
+    const activeFullLabels = fullTabs.map((tab) => {
+      const name = tab.id === this.tab ? tab.full : tab.short
+      return `${name}${tab.count !== '' ? ` ${tab.count}` : ''}`
+    })
+    const shortLabels = fullTabs.map((tab) => `${tab.short}${tab.count !== '' ? ` ${tab.count}` : ''}`)
+
+    let chosenMode: 'full' | 'active-full' | 'short' = 'short'
+    let gap = 1
+    if (measure(fullLabels, 3) <= contentW) {
+      chosenMode = 'full'
+      gap = 3
+    } else if (measure(fullLabels, 2) <= contentW) {
+      chosenMode = 'full'
+      gap = 2
+    } else if (measure(fullLabels, 1) <= contentW) {
+      chosenMode = 'full'
+      gap = 1
+    } else if (measure(activeFullLabels, 2) <= contentW) {
+      chosenMode = 'active-full'
+      gap = 2
+    } else if (measure(activeFullLabels, 1) <= contentW) {
+      chosenMode = 'active-full'
+      gap = 1
+    } else if (measure(shortLabels, 2) <= contentW) {
+      chosenMode = 'short'
+      gap = 2
+    }
+
+    let cursor = 0
+    const parts: string[] = []
+    let activeStart = 0
+    let activeLen = 0
+    this.tabHitBoxes = []
+
+    for (let i = 0; i < fullTabs.length; i += 1) {
+      if (i > 0) {
+        parts.push(' '.repeat(gap))
+        cursor += gap
+      }
+      const tab = fullTabs[i]!
+      const isActive = this.tab === tab.id
+      const label = chosenMode === 'full' || (chosenMode === 'active-full' && isActive) ? tab.full : tab.short
+      const countText = tab.count !== '' ? ` ${tab.count}` : ''
+      const segW = visibleWidth(`${label}${countText}`)
+      this.tabHitBoxes.push({ id: tab.id, x0: padOffset + cursor, x1: padOffset + cursor + segW })
+      if (isActive) {
+        activeStart = cursor
+        activeLen = segW
+        parts.push(`${BOLD}${label}${NORMAL_INTENSITY}${countText ? `${ANSI_MUTED}${countText}${FG_DEFAULT}` : ''}`)
+      } else {
+        parts.push(`${ANSI_MUTED}${label}${countText}${FG_DEFAULT}`)
+      }
+      cursor += segW
+    }
+
+    const tabRow = parts.join('')
+    const tabRowW = visibleWidth(tabRow)
+    const rightWidth = visibleWidth(rightAccessory)
+    const showRight = rightWidth > 0 && tabRowW + rightWidth + 2 <= contentW
+    const headerLine = showRight
+      ? joinLeftRight(tabRow, rightAccessory, contentW, 2)
+      : padVisibleRight(truncateToWidth(tabRow, contentW, ''), contentW)
+
+    const railPre = Math.max(0, Math.min(contentW, activeStart))
+    const railMid = Math.max(0, Math.min(contentW - railPre, activeLen))
+    const railPost = Math.max(0, contentW - railPre - railMid)
     const railLine =
+      (railPre > 0 ? `${DIM}${'─'.repeat(railPre)}${NORMAL_INTENSITY}` : '') +
       (railMid > 0 ? `${BRAND_RAIL_FG}${'━'.repeat(railMid)}${FG_DEFAULT}` : '') +
       (railPost > 0 ? `${DIM}${'─'.repeat(railPost)}${NORMAL_INTENSITY}` : '')
 
@@ -571,49 +815,112 @@ export class SidebarPanel implements Component {
   }
 
   private buildFooterHint(contentW: number): string {
-    if (this.processInputMode) return this.buildSubagentPromptLine(contentW)
-    const focusedSubagent = this.focusedSubagentRecord()
-    if (focusedSubagent !== undefined && this.processInterruptConfirm) {
-      return this.buildSubagentInterruptLine(focusedSubagent, contentW)
-    }
-    if (this.toast !== '') {
-      return truncateToWidth(`${ANSI_YELLOW}${this.toast}${FG_DEFAULT}`, contentW, '…')
-    }
-    if (focusedSubagent !== undefined) {
-      return firstFitting(
-        contentW,
-        subagentActionHints(focusedSubagent, this.canPromptFocusedSubagent(focusedSubagent), this.zoomed),
-      )
-    }
-    const zoomLabel = this.zoomed ? 'drawer' : 'full'
-    if (this.processNodes.length === 0) {
+    if (this.tab === 'process') {
+      if (this.processInputMode) return this.buildSubagentPromptLine(contentW)
+      const focusedSubagent = this.focusedSubagentRecord()
+      if (focusedSubagent !== undefined && this.processInterruptConfirm) {
+        return this.buildSubagentInterruptLine(focusedSubagent, contentW)
+      }
+      if (this.toast !== '') {
+        return truncateToWidth(`${ANSI_YELLOW}${this.toast}${FG_DEFAULT}`, contentW, '…')
+      }
+      if (focusedSubagent !== undefined) {
+        return firstFitting(
+          contentW,
+          subagentActionHints(focusedSubagent, this.canPromptFocusedSubagent(focusedSubagent), this.zoomed),
+        )
+      }
+      const zoomLabel = this.zoomed ? 'drawer' : 'full'
+      if (this.processNodes.length === 0) {
+        return firstFitting(contentW, [
+          formatKeyHint([
+            ['tab', this.t('sidebar.hintTab')],
+            ['f', zoomLabel],
+            ['esc', 'close'],
+          ]),
+          formatKeyHint([
+            ['f', zoomLabel],
+            ['esc', 'close'],
+          ]),
+          formatKeyHint([
+            ['f', ''],
+            ['esc', ''],
+          ]),
+        ])
+      }
       return firstFitting(contentW, [
         formatKeyHint([
+          ['↑↓', 'move'],
+          ['space', 'expand'],
+          ...(this.zoomed ? ([['pgup/dn', 'scroll']] as const) : []),
           ['f', zoomLabel],
           ['esc', 'close'],
         ]),
         formatKeyHint([
+          ['↑↓', 'move'],
+          ['space', 'expand'],
+          ['f', zoomLabel],
+          ['esc', ''],
+        ]),
+        formatKeyHint([
+          ['↑↓/space', ''],
           ['f', ''],
           ['esc', ''],
         ]),
       ])
     }
+
+    if (this.toast !== '') {
+      return truncateToWidth(`${ANSI_YELLOW}${this.toast}${FG_DEFAULT}`, contentW, '…')
+    }
+
+    const zoomLabel = this.zoomed ? this.t('sidebar.hintDrawer') : this.t('sidebar.hintFull')
+    if (this.tab === 'status') {
+      const onMcpItem = this.statusFocusId !== undefined && this.statusFocusId.startsWith('mcp:')
+      const primaryAction: readonly [string, string] | null = onMcpItem
+        ? ['↵', this.t('sidebar.hintReconnect')]
+        : !this.zoomed
+          ? ['space', this.t('sidebar.hintExpand')]
+          : null
+      return firstFitting(contentW, [
+        formatKeyHint([
+          ['tab', this.t('sidebar.hintTab')],
+          ...(primaryAction !== null ? [primaryAction] : []),
+          ['r', this.t('sidebar.hintRefresh')],
+          ['f', zoomLabel],
+          ['esc', this.t('sidebar.hintClose')],
+        ]),
+        formatKeyHint([
+          ...(primaryAction !== null ? [primaryAction] : [['tab', this.t('sidebar.hintTab')] as const]),
+          ['r', this.t('sidebar.hintRefresh')],
+          ['f', zoomLabel],
+          ['esc', ''],
+        ]),
+        formatKeyHint([
+          ['tab', ''],
+          ...(onMcpItem ? [['↵', ''] as const] : []),
+          ['f', ''],
+          ['esc', ''],
+        ]),
+      ])
+    }
+
     return firstFitting(contentW, [
       formatKeyHint([
-        ['↑↓', 'move'],
-        ['space', 'expand'],
-        ...(this.zoomed ? ([['pgup/dn', 'scroll']] as const) : []),
+        ['tab', this.t('sidebar.hintTab')],
+        ['r', this.t('sidebar.hintRefresh')],
         ['f', zoomLabel],
-        ['esc', 'close'],
+        ['esc', this.t('sidebar.hintClose')],
       ]),
       formatKeyHint([
-        ['↑↓', 'move'],
-        ['space', 'expand'],
+        ['tab', this.t('sidebar.hintTab')],
+        ['r', this.t('sidebar.hintRefresh')],
         ['f', zoomLabel],
         ['esc', ''],
       ]),
       formatKeyHint([
-        ['↑↓/space', ''],
+        ['tab', ''],
+        ['r', ''],
         ['f', ''],
         ['esc', ''],
       ]),
@@ -807,24 +1114,28 @@ export class SidebarPanel implements Component {
       return BG_DEFAULT + truncateToWidth(line, width, '') + RESET
     }
 
-    const built = this.zoomed
-      ? this.buildZoomProcessRows(contentW)
-      : this.buildDrawerProcessRows(contentW)
-
     const topBreathing = H >= 12 ? 1 : 0
+    this.headerRowY = topBreathing
+    const processNodesNow = buildProcessTreeNodes(this.options.getTurns())
+    this.processNodes = processNodesNow
+
     let rightAccessory = ''
-    if (this.zoomed) {
+    if (this.tab === 'process' && this.zoomed) {
+      if (!this.processFocusId || !processNodesNow.some((n) => n.id === this.processFocusId)) {
+        this.processFocusId = processNodesNow[processNodesNow.length - 1]?.id
+      }
       const focusIndex =
         this.processFocusId === undefined
           ? -1
-          : this.processNodes.findIndex((node) => node.id === this.processFocusId)
-      const focus = focusIndex >= 0 ? `${focusIndex + 1}/${this.processNodes.length}` : `0/${this.processNodes.length}`
+          : processNodesNow.findIndex((node) => node.id === this.processFocusId)
+      const focus = focusIndex >= 0 ? `${focusIndex + 1}/${processNodesNow.length}` : `0/${processNodesNow.length}`
       rightAccessory = `${ANSI_MUTED}nodes ${focus}${FG_DEFAULT}`
     }
     const { headerLine, railLine } = this.renderHeader(
       contentW,
-      this.processNodes.length,
+      processNodesNow.length,
       rightAccessory,
+      dividerCols + padL,
     )
 
     if (H === 1) return [frameRow(headerLine)]
@@ -836,23 +1147,107 @@ export class SidebarPanel implements Component {
     const bodyH = Math.max(0, H - headerRows - footerRows)
     this.lastProcessBodyH = Math.max(1, bodyH)
 
-    const focusedRange = this.processFocusId === undefined ? undefined : built.ranges.get(this.processFocusId)
-    const reveal = this.processRevealFocus
-    const viewport = computeProcessViewportScroll({
-      scroll: this.processScroll,
-      bodyHeight: bodyH,
-      lineCount: built.rows.length,
-      focusRange: focusedRange,
-      revealFocus: reveal,
-    })
-    let scroll = viewport.scroll
-    // Keep a two-line focused row pair together in view when revealing focus.
-    if (reveal && focusedRange !== undefined && bodyH >= 2 && focusedRange.headerEnd >= scroll + bodyH) {
-      scroll = Math.min(viewport.maxScroll, focusedRange.headerEnd - bodyH + 1)
+    let rows: RenderableRow[]
+    let scroll = 0
+
+    if (this.tab === 'process') {
+      const built = this.zoomed
+        ? this.buildZoomProcessRows(contentW)
+        : this.buildDrawerProcessRows(contentW)
+      rows = built.rows
+      const focusedRange = this.processFocusId === undefined ? undefined : built.ranges.get(this.processFocusId)
+      const reveal = this.processRevealFocus
+      const viewport = computeProcessViewportScroll({
+        scroll: this.processScroll,
+        bodyHeight: bodyH,
+        lineCount: built.rows.length,
+        focusRange: focusedRange,
+        revealFocus: reveal,
+      })
+      scroll = viewport.scroll
+      // Keep a two-line focused row pair together in view when revealing focus.
+      if (reveal && focusedRange !== undefined && bodyH >= 2 && focusedRange.headerEnd >= scroll + bodyH) {
+        scroll = Math.min(viewport.maxScroll, focusedRange.headerEnd - bodyH + 1)
+      }
+      this.processScroll = scroll
+      this.processMaxScroll = viewport.maxScroll
+      this.processRevealFocus = false
+    } else if (this.tab === 'context') {
+      const built = buildContextTabRows({
+        width: contentW,
+        zoomed: this.zoomed,
+        status: this.options.getStatus?.(),
+        appearance: this.appearance,
+        t: this.t,
+        motionT: this.motionT,
+        fromPct: this.motionFromPct,
+      })
+      rows = built.rows
+      this.contextMaxScroll = Math.max(0, rows.length - bodyH)
+      this.contextScroll = Math.max(0, Math.min(this.contextMaxScroll, this.contextScroll))
+      scroll = this.contextScroll
+    } else {
+      const mcpServers = this.options.getMcpServers?.() ?? []
+      const skills = this.options.getSkills?.() ?? []
+      // Pre-resolve default focus onto first errored MCP item when focus is unset or invalid.
+      const built = buildStatusTabRows({
+        width: contentW,
+        zoomed: this.zoomed,
+        status: this.options.getStatus?.(),
+        sessionId: this.options.getSessionId?.() ?? '',
+        mcpServers,
+        skills,
+        homeDir: this.options.getHomeDir?.(),
+        appearance: this.appearance,
+        selectionBgAnsi: this.selectionBgAnsi,
+        t: this.t,
+        focusId: this.statusFocusId,
+        expandedGroups: this.statusExpandedGroups,
+        reconnectingServers: this.reconnectingMcp,
+      })
+      this.statusFocusOrder = built.focusOrder
+      let resolvedBuilt = built
+      if (
+        this.statusFocusOrder.length > 0
+        && (this.statusFocusId === undefined || !this.statusFocusOrder.includes(this.statusFocusId))
+      ) {
+        const firstErr = mcpServers.find((s) => classifyMcpServerState(s, this.reconnectingMcp) === 'error')
+        const preferred = firstErr !== undefined ? `mcp:${firstErr.name}` : this.statusFocusOrder[0]
+        this.statusFocusId = preferred !== undefined && this.statusFocusOrder.includes(preferred)
+          ? preferred
+          : this.statusFocusOrder[0]
+        resolvedBuilt = buildStatusTabRows({
+          width: contentW,
+          zoomed: this.zoomed,
+          status: this.options.getStatus?.(),
+          sessionId: this.options.getSessionId?.() ?? '',
+          mcpServers,
+          skills,
+          homeDir: this.options.getHomeDir?.(),
+          appearance: this.appearance,
+          selectionBgAnsi: this.selectionBgAnsi,
+          t: this.t,
+          focusId: this.statusFocusId,
+          expandedGroups: this.statusExpandedGroups,
+          reconnectingServers: this.reconnectingMcp,
+        })
+      } else if (this.statusFocusOrder.length === 0) {
+        this.statusFocusId = undefined
+      }
+      rows = resolvedBuilt.rows
+      const focusedRange = this.statusFocusId === undefined ? undefined : resolvedBuilt.ranges.get(this.statusFocusId)
+      const viewport = computeProcessViewportScroll({
+        scroll: this.statusScroll,
+        bodyHeight: bodyH,
+        lineCount: rows.length,
+        focusRange: focusedRange,
+        revealFocus: this.statusRevealFocus,
+      })
+      this.statusScroll = viewport.scroll
+      this.statusMaxScroll = viewport.maxScroll
+      this.statusRevealFocus = false
+      scroll = this.statusScroll
     }
-    this.processScroll = scroll
-    this.processMaxScroll = viewport.maxScroll
-    this.processRevealFocus = false
 
     const footerLine = this.buildFooterHint(contentW)
     const out: string[] = []
@@ -860,7 +1255,7 @@ export class SidebarPanel implements Component {
     out.push(frameRow(headerLine))
     out.push(frameRow(railLine))
     for (let y = 0; y < bodyH; y += 1) {
-      out.push(frameRow(built.rows[scroll + y] ?? ''))
+      out.push(frameRow(rows[scroll + y] ?? ''))
     }
     if (footerBreathing > 0) out.push(frameRow(''))
     out.push(frameRow(footerLine))
@@ -879,7 +1274,9 @@ export class SidebarPanel implements Component {
       cache.height === height &&
       cache.focused === this.focused &&
       cache.zoomed === this.zoomed &&
-      cache.selectionBgAnsi === this.selectionBgAnsi
+      cache.selectionBgAnsi === this.selectionBgAnsi &&
+      cache.tab === this.tab &&
+      cache.motionT === this.motionT
     ) {
       return cache.lines
     }
@@ -891,6 +1288,8 @@ export class SidebarPanel implements Component {
       zoomed: this.zoomed,
       focused: this.focused,
       selectionBgAnsi: this.selectionBgAnsi,
+      tab: this.tab,
+      motionT: this.motionT,
       lines,
     }
     return lines
@@ -900,12 +1299,29 @@ export class SidebarPanel implements Component {
     if (!this.active) return undefined
     // Register the press target so the terminal can synthesize the click on release.
     if (event.type === 'press' && event.button === 'left') return { handled: true, render: false }
+    if (event.type === 'click' && event.button === 'left' && event.y === this.headerRowY) {
+      for (const box of this.tabHitBoxes) {
+        if (event.x >= box.x0 && event.x < box.x1) {
+          if (box.id === this.tab) return undefined
+          this.setTab(box.id)
+          return { handled: true, render: true }
+        }
+      }
+      return undefined
+    }
     if (event.type === 'wheel') {
       const raw = event.wheelDelta ?? 0
       if (raw === 0) return undefined
       const delta = raw < 0 ? -3 : 3
-      this.processScroll = Math.max(0, Math.min(this.processMaxScroll, this.processScroll + delta))
-      this.processRevealFocus = false
+      if (this.tab === 'context') {
+        this.contextScroll = Math.max(0, Math.min(this.contextMaxScroll, this.contextScroll + delta))
+      } else if (this.tab === 'status') {
+        this.statusScroll = Math.max(0, Math.min(this.statusMaxScroll, this.statusScroll + delta))
+        this.statusRevealFocus = false
+      } else {
+        this.processScroll = Math.max(0, Math.min(this.processMaxScroll, this.processScroll + delta))
+        this.processRevealFocus = false
+      }
       this.markDirty()
       return { handled: true, render: true }
     }
@@ -915,25 +1331,40 @@ export class SidebarPanel implements Component {
   handleInput(data: string): void {
     if (!this.active || data === '' || isKeyRelease(data)) return
 
-    if (this.processInputMode) {
-      this.handleSubagentPromptKey(data)
-      return
-    }
-
-    if (this.processInterruptConfirm) {
-      const decoded = decodePrintableKey(data) ?? data
-      if (decoded === 'x' || decoded === 'X') {
-        this.requestSubagentInterrupt()
+    if (this.tab === 'process') {
+      if (this.processInputMode) {
+        this.handleSubagentPromptKey(data)
         return
       }
-      this.processInterruptConfirm = false
-      this.showToast('Interrupt cancelled')
-      this.repaint()
-      return
+
+      if (this.processInterruptConfirm) {
+        const decoded = decodePrintableKey(data) ?? data
+        if (decoded === 'x' || decoded === 'X') {
+          this.requestSubagentInterrupt()
+          return
+        }
+        this.processInterruptConfirm = false
+        this.showToast('Interrupt cancelled')
+        this.repaint()
+        return
+      }
     }
 
     if (isSidebarCloseKey(data) || data === '\x1b' || matchesKey(data, 'escape')) {
       this.options.onRequestClose()
+      return
+    }
+
+    if (data === '\t' || matchesKey(data, 'tab') || data === '\x1b[C' || matchesKey(data, 'right')) {
+      const idx = SIDEBAR_TABS.indexOf(this.tab)
+      this.setTab(SIDEBAR_TABS[(idx + 1) % SIDEBAR_TABS.length]!)
+      this.options.requestRender()
+      return
+    }
+    if (data === '\x1b[Z' || matchesKey(data, 'shift+tab') || data === '\x1b[D' || matchesKey(data, 'left')) {
+      const idx = SIDEBAR_TABS.indexOf(this.tab)
+      this.setTab(SIDEBAR_TABS[(idx - 1 + SIDEBAR_TABS.length) % SIDEBAR_TABS.length]!)
+      this.options.requestRender()
       return
     }
 
@@ -945,7 +1376,152 @@ export class SidebarPanel implements Component {
       return
     }
 
+    if (this.tab === 'context') {
+      this.handleContextKey(data, key)
+      return
+    }
+    if (this.tab === 'status') {
+      this.handleStatusKey(data, key)
+      return
+    }
+
     this.handleProcessKey(data, key)
+  }
+
+  private triggerRefresh(): void {
+    if (this.tab === 'context') this.startContextMotion(0)
+    if (this.options.onRefreshStatus === undefined) {
+      this.showToast(this.t('sidebar.refreshToast'))
+      return
+    }
+    void Promise.resolve(this.options.onRefreshStatus()).then(
+      () => {
+        if (!this.active) return
+        this.showToast(this.t('sidebar.refreshToast'))
+      },
+      (error: unknown) => {
+        if (!this.active) return
+        const message = error instanceof Error ? error.message : String(error)
+        this.showToast(this.t('sidebar.refreshFailedToast', { message }))
+      },
+    )
+  }
+
+  private triggerMcpReconnect(serverName: string): void {
+    if (this.reconnectingMcp.has(serverName) || this.options.onReconnectMcp === undefined) return
+    this.reconnectingMcp.add(serverName)
+    this.showToast(this.t('sidebar.reconnectingToast', { name: serverName }), 1800)
+    void Promise.resolve(this.options.onReconnectMcp(serverName)).then(
+      () => {
+        this.reconnectingMcp.delete(serverName)
+        if (!this.active) return
+        this.showToast(this.t('sidebar.reconnectedToast', { name: serverName }))
+      },
+      (error: unknown) => {
+        this.reconnectingMcp.delete(serverName)
+        if (!this.active) return
+        const message = error instanceof Error ? error.message : String(error)
+        this.showToast(this.t('sidebar.reconnectFailedToast', { name: serverName, message }))
+      },
+    )
+  }
+
+  private handleContextKey(data: string, key: string): void {
+    if (key === 'r' || key === 'R') {
+      this.triggerRefresh()
+      return
+    }
+    if (data === '\x1b[5~' || matchesKey(data, 'pageUp')) {
+      this.contextScroll = Math.max(0, this.contextScroll - Math.max(1, this.lastProcessBodyH - 1))
+      this.repaint()
+      return
+    }
+    if (data === '\x1b[6~' || matchesKey(data, 'pageDown')) {
+      this.contextScroll = Math.min(this.contextMaxScroll, this.contextScroll + Math.max(1, this.lastProcessBodyH - 1))
+      this.repaint()
+      return
+    }
+    if (key === '\x1b[A' || matchesKey(data, 'up') || key === 'k') {
+      this.contextScroll = Math.max(0, this.contextScroll - 2)
+      this.repaint()
+      return
+    }
+    if (key === '\x1b[B' || matchesKey(data, 'down') || key === 'j') {
+      this.contextScroll = Math.min(this.contextMaxScroll, this.contextScroll + 2)
+      this.repaint()
+    }
+  }
+
+  private handleStatusKey(data: string, key: string): void {
+    if (key === 'r' || key === 'R') {
+      this.triggerRefresh()
+      return
+    }
+    if (data === '\x1b[5~' || matchesKey(data, 'pageUp')) {
+      this.statusScroll = Math.max(0, this.statusScroll - Math.max(1, this.lastProcessBodyH - 1))
+      this.statusRevealFocus = false
+      this.repaint()
+      return
+    }
+    if (data === '\x1b[6~' || matchesKey(data, 'pageDown')) {
+      this.statusScroll = Math.min(this.statusMaxScroll, this.statusScroll + Math.max(1, this.lastProcessBodyH - 1))
+      this.statusRevealFocus = false
+      this.repaint()
+      return
+    }
+    if (key === '\x1b[A' || matchesKey(data, 'up') || key === 'k') {
+      if (this.statusFocusOrder.length > 0) {
+        const idx = this.statusFocusId === undefined ? -1 : this.statusFocusOrder.indexOf(this.statusFocusId)
+        if (idx > 0) {
+          this.statusFocusId = this.statusFocusOrder[idx - 1]
+          this.statusRevealFocus = true
+          this.repaint()
+          return
+        }
+      }
+      this.statusScroll = Math.max(0, this.statusScroll - 2)
+      this.statusRevealFocus = false
+      this.repaint()
+      return
+    }
+    if (key === '\x1b[B' || matchesKey(data, 'down') || key === 'j') {
+      if (this.statusFocusOrder.length > 0) {
+        const idx = this.statusFocusId === undefined ? -1 : this.statusFocusOrder.indexOf(this.statusFocusId)
+        if (idx >= 0 && idx < this.statusFocusOrder.length - 1) {
+          this.statusFocusId = this.statusFocusOrder[idx + 1]
+          this.statusRevealFocus = true
+          this.repaint()
+          return
+        }
+      }
+      this.statusScroll = Math.min(this.statusMaxScroll, this.statusScroll + 2)
+      this.statusRevealFocus = false
+      this.repaint()
+      return
+    }
+    if (key === ' ') {
+      if (this.statusFocusId === 'group:mcp' || this.statusFocusId === 'group:skills') {
+        const groupKey = this.statusFocusId.slice(6)
+        if (this.statusExpandedGroups.has(groupKey)) this.statusExpandedGroups.delete(groupKey)
+        else this.statusExpandedGroups.add(groupKey)
+        this.statusRevealFocus = true
+        this.repaint()
+      }
+      return
+    }
+    if (data === '\r' || data === '\n' || matchesKey(data, 'enter')) {
+      if (this.statusFocusId !== undefined && this.statusFocusId.startsWith('mcp:')) {
+        this.triggerMcpReconnect(this.statusFocusId.slice(4))
+        return
+      }
+      if (this.statusFocusId === 'group:mcp' || this.statusFocusId === 'group:skills') {
+        const groupKey = this.statusFocusId.slice(6)
+        if (this.statusExpandedGroups.has(groupKey)) this.statusExpandedGroups.delete(groupKey)
+        else this.statusExpandedGroups.add(groupKey)
+        this.statusRevealFocus = true
+        this.repaint()
+      }
+    }
   }
 
   private handleProcessKey(data: string, key: string): void {
@@ -1136,6 +1712,14 @@ export class DrawerController {
       ...(options.locale === undefined ? {} : { locale: options.locale }),
       ...(options.onSubagentPrompt === undefined ? {} : { onSubagentPrompt: options.onSubagentPrompt }),
       ...(options.onSubagentInterrupt === undefined ? {} : { onSubagentInterrupt: options.onSubagentInterrupt }),
+      ...(options.getStatus === undefined ? {} : { getStatus: options.getStatus }),
+      ...(options.getSessionId === undefined ? {} : { getSessionId: options.getSessionId }),
+      ...(options.getMcpServers === undefined ? {} : { getMcpServers: options.getMcpServers }),
+      ...(options.getSkills === undefined ? {} : { getSkills: options.getSkills }),
+      ...(options.getHomeDir === undefined ? {} : { getHomeDir: options.getHomeDir }),
+      ...(options.onRefreshStatus === undefined ? {} : { onRefreshStatus: options.onRefreshStatus }),
+      ...(options.onReconnectMcp === undefined ? {} : { onReconnectMcp: options.onReconnectMcp }),
+      ...(options.disableMotion === undefined ? {} : { disableMotion: options.disableMotion }),
       onRequestClose: () => this.close(),
       onToggleZoom: () => this.toggleZoom(),
     })
@@ -1143,6 +1727,10 @@ export class DrawerController {
 
   get active(): boolean {
     return this.handle !== null
+  }
+
+  get activeTab(): SidebarTab {
+    return this.panel.activeTab
   }
 
   get isZoomed(): boolean {
@@ -1166,6 +1754,10 @@ export class DrawerController {
     this.panel.markDirty()
   }
 
+  resetForSessionSwitch(): void {
+    this.panel.resetForSessionSwitch()
+  }
+
   setAppearance(appearance: AppAppearance): void {
     this.panel.setAppearance(appearance)
   }
@@ -1174,14 +1766,18 @@ export class DrawerController {
     this.panel.setSurfaceColors(surfaceColors)
   }
 
-  open(): void {
+  open(tab?: SidebarTab): void {
     if (this.handle) {
+      if (tab !== undefined && tab !== this.panel.activeTab) {
+        this.panel.setTab(tab)
+        this.options.requestRender()
+      }
       if (!this.handle.isFocused()) this.handle.focus()
       return
     }
     this.zoomed = false
     this.panel.setZoomed(false)
-    this.panel.open()
+    this.panel.open(tab ?? 'process')
     this.showOverlay(true)
   }
 

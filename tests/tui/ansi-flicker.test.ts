@@ -766,9 +766,13 @@ test('Commands & prefs: /resume truncation, /models & /effort overlays, /status 
 
     const beforeStatusBlocks = h.app.transcript.blockCount
     await h.app.submitPrompt('/status')
+    assert.equal(h.app.isSidebarOpen, true, '/status opens sidebar on Status tab')
     await h.app.submitPrompt('/context')
+    assert.equal(h.app.isSidebarOpen, true, '/context switches sidebar to Context tab')
+    h.mt.emitInput('\x1b')
+    assert.equal(h.app.isSidebarOpen, false, 'Esc closes sidebar')
     await h.app.submitPrompt('/mcp')
-    assert.equal(h.app.transcript.blockCount, beforeStatusBlocks + 3)
+    assert.equal(h.app.transcript.blockCount, beforeStatusBlocks + 1)
     assert.ok(transcriptPlain(h.app, 200).includes('mock-mcp'))
   } finally {
     await h.close()
@@ -1694,19 +1698,19 @@ test('AltScreen local cancel, send failure and running /status /mode flush pendi
     assert.equal(countOccurrences(transcriptPlain(h.app, 200), 'SEND_FAIL_PARTIAL'), 1)
     assert.equal(h.app.transcript.blockCount, blocksAfterFail)
 
-    // 3) running /status and /mode notices flush pending assistant text before appending their views
+    // 3) running /status and /mode notices flush pending assistant text before opening sidebar / appending notice
     h.app.handleEvent({ kind: 'turn.started', sessionId: h.app.sessionId, turnId: 'running-cmd-turn' })
     h.app.handleEvent({ kind: 'text.delta', turnId: 'running-cmd-turn', channel: 'assistant', text: 'RUN_CMD_BUFFERED_TEXT' })
     await h.app.submitPrompt('/status')
+    assert.equal(h.app.isSidebarOpen, true, '/status opens sidebar while running')
+    h.mt.emitInput('\x1b')
     await h.app.submitPrompt('/mode chat')
     const children = h.app.transcript.children
     const deltaChildIdx = children.findIndex((child) =>
       child.render(200).some((line) => stripTerminalSequences(line).includes('RUN_CMD_BUFFERED_TEXT')),
     )
-    const statusChildIdx = children.findIndex((child) => child instanceof StatusDetailView)
     const noticeIdx = transcriptPlain(h.app, 200).indexOf('运行中不可切换模式')
     assert.ok(deltaChildIdx >= 0, 'buffered delta landed in transcript')
-    assert.ok(statusChildIdx > deltaChildIdx, `/status view must come after flushed text (delta=${deltaChildIdx}, status=${statusChildIdx})`)
     assert.ok(noticeIdx > transcriptPlain(h.app, 200).indexOf('RUN_CMD_BUFFERED_TEXT'), '/mode running notice must follow flushed text')
     h.app.handleEvent({ kind: 'turn.finished', turnId: 'running-cmd-turn', reason: 'completed' })
     await sleep(60)

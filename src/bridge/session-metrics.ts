@@ -4,9 +4,32 @@
  * packages so the CLI/bridge boundary remains a plain protocol contract.
  */
 
-import type { TurnMetrics } from '../protocol/types.js'
+import type { SessionRhythmSnapshot, TokenUsageSnapshot, TurnMetrics } from '../protocol/types.js'
 import type { DshSessionEvent } from './dsh-types.js'
 import { record, type RecordLike } from './bridge-utils.js'
+
+const CHARS_PER_TOKEN = 4
+const BLOCK_OVERHEAD = 4
+const AVAILABLE_SKILLS_RE = /<available_skills>[\s\S]*?<\/available_skills>/g
+const SKILL_CONTENT_RE = /<skill_content\b[^>]*>[\s\S]*?<\/skill_content>/g
+
+export interface ToolSchemaSplit {
+  readonly builtinToolsTokens: number
+  readonly mcpToolsTokens: number
+}
+
+export interface SkillTokenSplit {
+  readonly catalogTokens: number
+  readonly loadedTokens: number
+}
+
+export interface SessionTelemetrySnapshot {
+  readonly tokenUsage?: TokenUsageSnapshot
+  readonly sessionRhythm?: SessionRhythmSnapshot
+  readonly compactionCount: number
+  readonly toolSchemaSplit?: ToolSchemaSplit
+  readonly skillTokens: SkillTokenSplit
+}
 
 interface UsageBuckets {
   uncachedInputTokens: number
@@ -151,9 +174,41 @@ export function assistantStreamFirstTokenTime(stream: unknown): number | undefin
   return undefined
 }
 
+function estimateJsonToolsTokens(tools: readonly unknown[]): number {
+  if (tools.length === 0) return 0
+  return Math.ceil(JSON.stringify(tools).length / CHARS_PER_TOKEN) + BLOCK_OVERHEAD
+}
+
+function extractMessageTexts(data: UnknownRecord | undefined): string[] {
+  const message = record(data?.message)
+  if (message === undefined) return []
+  const content = message.content
+  if (typeof content === 'string') return [content]
+  if (!Array.isArray(content)) return []
+  const out: string[] = []
+  for (const block of content) {
+    const b = record(block)
+    if (typeof b?.text === 'string' && b.text !== '') out.push(b.text)
+  }
+  return out
+}
+
+function estimateTagTokens(texts: readonly string[], pattern: RegExp): number {
+  let chars = 0
+  for (const text of texts) {
+    pattern.lastIndex = 0
+    let match: RegExpExecArray | null
+    while ((match = pattern.exec(text)) !== null) {
+      chars += match[0].length
+    }
+  }
+  return chars > 0 ? Math.ceil(chars / CHARS_PER_TOKEN) : 0
+}
+
 /**
- * Folds session events into cumulative prompt cache-hit data and exact
- * per-turn decode throughput (`outputTokens / decodeMs`).
+ * Folds session events into cumulative prompt cache-hit data, exact
+ * per-turn decode throughput (`outputTokens / decodeMs`), session rhythm,
+ * compaction count, and MCP/Skill context breakdown hints.
  */
 export class SessionMetricsTracker {
   private totals: UsageBuckets = {
@@ -169,6 +224,22 @@ export class SessionMetricsTracker {
   private turnDecodeMs = 0
   private turnDecodeTokens = 0
 
+  private closedTurns = new Set<string | number>()
+  private closedSteps = 0
+  private totalLlmMs = 0
+  private totalToolMs = 0
+  private totalTtftMs = 0
+  private totalTtftSteps = 0
+  private totalDecodeMs = 0
+  private totalDecodeTokens = 0
+  private openTools = new Map<string, number>()
+
+  private compactions = 0
+  private latestToolSplit: ToolSchemaSplit | undefined
+  private skillCatalogBySeq = new Map<number, number>()
+  private skillLoadedBySeq = new Map<number, number>()
+  private syntheticSeq = -1
+
   reset(): void {
     this.totals = {
       uncachedInputTokens: 0,
@@ -182,6 +253,20 @@ export class SessionMetricsTracker {
     this.openStep = undefined
     this.turnDecodeMs = 0
     this.turnDecodeTokens = 0
+    this.closedTurns.clear()
+    this.closedSteps = 0
+    this.totalLlmMs = 0
+    this.totalToolMs = 0
+    this.totalTtftMs = 0
+    this.totalTtftSteps = 0
+    this.totalDecodeMs = 0
+    this.totalDecodeTokens = 0
+    this.openTools.clear()
+    this.compactions = 0
+    this.latestToolSplit = undefined
+    this.skillCatalogBySeq.clear()
+    this.skillLoadedBySeq.clear()
+    this.syntheticSeq = -1
   }
 
   /**
@@ -198,6 +283,63 @@ export class SessionMetricsTracker {
     return Math.max(0, Math.min(100, percent))
   }
 
+  tokenUsage(): TokenUsageSnapshot | undefined {
+    if (this.sampleCount === 0) return undefined
+    const total = this.totals.uncachedInputTokens
+      + this.totals.cacheReadTokens
+      + this.totals.cacheWriteTokens
+      + this.totals.outputTokens
+    if (total <= 0) return undefined
+    return {
+      uncachedInputTokens: this.totals.uncachedInputTokens,
+      cacheReadTokens: this.totals.cacheReadTokens,
+      cacheWriteTokens: this.totals.cacheWriteTokens,
+      outputTokens: this.totals.outputTokens,
+    }
+  }
+
+  sessionRhythm(): SessionRhythmSnapshot | undefined {
+    if (this.closedTurns.size === 0 && this.closedSteps === 0) return undefined
+    return {
+      turns: this.closedTurns.size,
+      steps: this.closedSteps,
+      llmMs: this.totalLlmMs,
+      toolMs: this.totalToolMs,
+      ttftMs: this.totalTtftMs,
+      ttftSteps: this.totalTtftSteps,
+      decodeMs: this.totalDecodeMs,
+      decodeTokens: this.totalDecodeTokens,
+    }
+  }
+
+  compactionCount(): number {
+    return this.compactions
+  }
+
+  toolSchemaSplit(): ToolSchemaSplit | undefined {
+    return this.latestToolSplit
+  }
+
+  skillTokenUsage(): SkillTokenSplit {
+    let catalogTokens = 0
+    for (const v of this.skillCatalogBySeq.values()) catalogTokens += v
+    let loadedTokens = 0
+    for (const v of this.skillLoadedBySeq.values()) loadedTokens += v
+    return { catalogTokens, loadedTokens }
+  }
+
+  telemetry(): SessionTelemetrySnapshot {
+    const usage = this.tokenUsage()
+    const rhythm = this.sessionRhythm()
+    return {
+      ...(usage === undefined ? {} : { tokenUsage: usage }),
+      ...(rhythm === undefined ? {} : { sessionRhythm: rhythm }),
+      compactionCount: this.compactions,
+      ...(this.latestToolSplit === undefined ? {} : { toolSchemaSplit: this.latestToolSplit }),
+      skillTokens: this.skillTokenUsage(),
+    }
+  }
+
   /**
    * Apply one durable session event. Returns exact turn metrics on `turn/end`
    * when that turn reported both a first token and provider output tokens.
@@ -205,6 +347,51 @@ export class SessionMetricsTracker {
   onEvent(event: DshSessionEvent): TurnMetrics | undefined {
     const data = eventData(event)
     const type = event.type
+
+    if (type === 'request/header') {
+      this.trackRequestHeader(data)
+      return undefined
+    }
+
+    if (type === 'compaction/summary' || type === 'compaction/prune') {
+      if (type === 'compaction/summary') this.compactions += 1
+      const shadowed = data?.shadowedSeqs
+      if (Array.isArray(shadowed)) {
+        for (const seq of shadowed) {
+          if (typeof seq === 'number') {
+            this.skillCatalogBySeq.delete(seq)
+            this.skillLoadedBySeq.delete(seq)
+          }
+        }
+      }
+      return undefined
+    }
+
+    if (type === 'tool/call') {
+      const callId = typeof data?.callId === 'string' ? data.callId : undefined
+      const time = eventTime(event)
+      if (callId !== undefined && time !== undefined) this.openTools.set(callId, time)
+      return undefined
+    }
+
+    if (type === 'tool/result') {
+      const callId = typeof data?.callId === 'string' ? data.callId : undefined
+      const time = eventTime(event)
+      if (callId !== undefined) {
+        const started = this.openTools.get(callId)
+        this.openTools.delete(callId)
+        if (started !== undefined && time !== undefined) {
+          this.totalToolMs += Math.max(0, time - started)
+        }
+      }
+      this.trackSkillBlocks(event, data)
+      return undefined
+    }
+
+    if (type === 'system/message' || type === 'user/message' || type === 'context/inject') {
+      this.trackSkillBlocks(event, data)
+      return undefined
+    }
 
     if (type === 'turn/start') {
       this.openStep = undefined
@@ -233,6 +420,10 @@ export class SessionMetricsTracker {
     }
 
     if (type === 'step/end') {
+      this.closedSteps += 1
+      if (typeof data?.turn === 'number' || typeof data?.turn === 'string') {
+        this.closedTurns.add(data.turn)
+      }
       this.openStep = undefined
       return undefined
     }
@@ -253,6 +444,34 @@ export class SessionMetricsTracker {
       this.trackUsage(event, data, type)
     }
     return undefined
+  }
+
+  private trackRequestHeader(data: UnknownRecord | undefined): void {
+    const header = record(data?.header)
+    const tools = header?.tools
+    if (!Array.isArray(tools)) return
+    const builtin: unknown[] = []
+    const mcp: unknown[] = []
+    for (const tool of tools) {
+      const entry = record(tool)
+      const name = typeof entry?.name === 'string' ? entry.name : ''
+      if (name.startsWith('mcp__')) mcp.push(tool)
+      else builtin.push(tool)
+    }
+    this.latestToolSplit = {
+      builtinToolsTokens: estimateJsonToolsTokens(builtin),
+      mcpToolsTokens: estimateJsonToolsTokens(mcp),
+    }
+  }
+
+  private trackSkillBlocks(event: DshSessionEvent, data: UnknownRecord | undefined): void {
+    const texts = extractMessageTexts(data)
+    if (texts.length === 0) return
+    const seq = typeof event.seq === 'number' ? event.seq : (this.syntheticSeq -= 1)
+    const catalogTokens = estimateTagTokens(texts, AVAILABLE_SKILLS_RE)
+    if (catalogTokens > 0) this.skillCatalogBySeq.set(seq, catalogTokens)
+    const loadedTokens = estimateTagTokens(texts, SKILL_CONTENT_RE)
+    if (loadedTokens > 0) this.skillLoadedBySeq.set(seq, loadedTokens)
   }
 
   private buildTurnMetrics(): TurnMetrics | undefined {
@@ -278,9 +497,19 @@ export class SessionMetricsTracker {
     const usage = record(data.usage)
     const outputTokens = finiteNonNegative(usage?.outputTokens)
     const finishTime = eventTime(event)
+    if (open.startTime !== undefined && finishTime !== undefined) {
+      this.totalLlmMs += Math.max(0, finishTime - open.startTime)
+    }
+    if (open.startTime !== undefined && open.firstTokenTime !== undefined) {
+      this.totalTtftMs += Math.max(0, open.firstTokenTime - open.startTime)
+      this.totalTtftSteps += 1
+    }
     if (open.firstTokenTime !== undefined && outputTokens !== undefined && finishTime !== undefined) {
-      this.turnDecodeMs += Math.max(0, finishTime - open.firstTokenTime)
+      const decodeMs = Math.max(0, finishTime - open.firstTokenTime)
+      this.turnDecodeMs += decodeMs
       this.turnDecodeTokens += outputTokens
+      this.totalDecodeMs += decodeMs
+      this.totalDecodeTokens += outputTokens
     }
     this.openStep = undefined
   }
