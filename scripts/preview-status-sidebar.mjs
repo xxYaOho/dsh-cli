@@ -725,11 +725,14 @@ function allocateCells(values, totalCells) {
   const raw = values.map((v) => (Math.max(0, v) / sum) * totalCells)
   const floors = raw.map((r) => Math.floor(r))
   let used = floors.reduce((a, b) => a + b, 0)
-  for (let i = 0; i < values.length; i += 1) {
-    if (values[i] > 0 && floors[i] === 0 && used < totalCells) {
-      floors[i] = 1
-      used += 1
-    }
+  const zeroFloorIndices = values
+    .map((v, i) => ({ i, v: Math.max(0, v) }))
+    .filter((entry) => entry.v > 0 && floors[entry.i] === 0)
+    .sort((a, b) => b.v - a.v)
+  for (const entry of zeroFloorIndices) {
+    if (used >= totalCells) break
+    floors[entry.i] = 1
+    used += 1
   }
   const remainders = raw
     .map((r, i) => ({ i, rem: r - floors[i] }))
@@ -1281,10 +1284,9 @@ class PreviewSidebarPanel {
 
     rows.push({ text: '' })
     for (const seg of segments) {
-      const share = Math.round((seg.raw / bdSum) * 100)
       const left = `${fgHex(seg.color)}●${FG_DEFAULT} ${ANSI_MUTED}${seg.label}${FG_DEFAULT}`
-      const right = `~${formatCompactTok(seg.raw)} ${ANSI_MUTED}${String(share).padStart(2, ' ')}%${FG_DEFAULT}`
-      const rightShort = `~${formatCompactNumber(seg.raw)} ${ANSI_MUTED}${String(share).padStart(2, ' ')}%${FG_DEFAULT}`
+      const right = `~${formatCompactTok(seg.raw)}`
+      const rightShort = `~${formatCompactNumber(seg.raw)}`
       const chosenRight = visibleWidth(left) + visibleWidth(right) + 2 <= w ? right : rightShort
       rows.push({ text: joinLeftRight(left, chosenRight, w, 2) })
     }

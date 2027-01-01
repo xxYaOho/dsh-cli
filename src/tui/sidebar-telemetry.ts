@@ -231,11 +231,14 @@ function allocateCells(values: readonly number[], totalCells: number): number[] 
   const raw = values.map((v) => (Math.max(0, v) / sum) * totalCells)
   const floors = raw.map((r) => Math.floor(r))
   let used = floors.reduce((a, b) => a + b, 0)
-  for (let i = 0; i < values.length; i += 1) {
-    if ((values[i] ?? 0) > 0 && floors[i] === 0 && used < totalCells) {
-      floors[i] = 1
-      used += 1
-    }
+  const zeroFloorIndices = values
+    .map((v, i) => ({ i, v: Math.max(0, v) }))
+    .filter((entry) => entry.v > 0 && floors[entry.i] === 0)
+    .sort((a, b) => b.v - a.v)
+  for (const entry of zeroFloorIndices) {
+    if (used >= totalCells) break
+    floors[entry.i] = 1
+    used += 1
   }
   const remainders = raw
     .map((r, i) => ({ i, rem: r - (floors[i] ?? 0) }))
@@ -488,10 +491,9 @@ function buildContextWindowSection(
   if (rawItems.length > 0 && bdSum > 0) {
     rows.push({ text: '' })
     for (const item of rawItems) {
-      const share = Math.round((item.raw / bdSum) * 100)
       const left = `${fgHex(item.color)}●${FG_DEFAULT} ${ANSI_MUTED}${item.label}${FG_DEFAULT}`
-      const fullRight = `~${formatCompactTok(item.raw)} ${ANSI_MUTED}${String(share).padStart(2, ' ')}%${FG_DEFAULT}`
-      const shortRight = `~${formatCompactNumber(item.raw)} ${ANSI_MUTED}${String(share).padStart(2, ' ')}%${FG_DEFAULT}`
+      const fullRight = `~${formatCompactTok(item.raw)}`
+      const shortRight = `~${formatCompactNumber(item.raw)}`
       const right = visibleWidth(left) + visibleWidth(fullRight) + 2 <= w ? fullRight : shortRight
       rows.push({ text: joinLeftRight(left, right, w, 2) })
     }

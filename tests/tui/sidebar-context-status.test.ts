@@ -190,12 +190,35 @@ test('Context tab renders 5-way breakdown, uppercase K/M/B tok units, continuous
   assert.ok(!text.includes('自动压缩区'), 'must not include removed threshold caption')
   assert.ok(!text.includes('下轮预计'), 'must not include removed next-turn line')
 
-  // 5-way breakdown rows
+  // 5-way breakdown rows show estimated token counts without internal share percentages
   assert.ok(text.includes('系统提示'), text)
   assert.ok(text.includes('内置工具'), text)
   assert.ok(text.includes('MCP 工具'), text)
   assert.ok(text.includes('技能'), text)
   assert.ok(text.includes('对话历史'), text)
+  const historyRow = lines.find((l) => l.includes('对话历史'))
+  assert.ok(historyRow && historyRow.includes('~49K tok') && !historyRow.includes('%'), historyRow)
+
+  // Low-occupancy 1-cell bar prioritizes the largest breakdown segment (messages teal) instead of index 0 (system blue).
+  const lowOcc = makePanel({
+    locale: 'zh',
+    status: baseStatus({
+      contextTokens: 38_100,
+      contextWindow: 1_050_000,
+      contextPercent: 3.6,
+      contextBreakdown: {
+        systemTokens: 1_300,
+        builtinToolsTokens: 6_300,
+        mcpToolsTokens: 0,
+        skillsTokens: 0,
+        messageTokens: 23_800,
+      },
+    }),
+  })
+  lowOcc.panel.open('context')
+  const lowAnsi = lowOcc.panel.render(42).find((l) => l.includes('⣿') && l.includes('⢕')) ?? ''
+  assert.ok(lowAnsi.includes('\x1b[38;2;45;212;191m⣿'), `expected dominant messages color (#2dd4bf) on 1-cell bar: ${JSON.stringify(lowAnsi)}`)
+  assert.ok(!lowAnsi.includes('\x1b[38;2;59;130;246m⣿'), `must not color 1-cell bar with smallest system segment (#3b82f6): ${JSON.stringify(lowAnsi)}`)
 
   // Token Usage + Session Rhythm with aligned 2-col icon gutter
   assert.ok(text.includes('Token 用量'), text)
